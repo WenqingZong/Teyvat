@@ -288,3 +288,17 @@ Stop patrolling when the user says so. Services are the user's to keep running o
 DSH itself runs on the user's Ubuntu Server as the systemd user service `dsh-web` (linger
 enabled), so sessions, scheduled patrols and agent turns keep running when no browser is
 connected; closing the web page on another machine does not stop them.
+
+### Network (development machine)
+
+The development machine is in mainland China and cannot reach the venues directly. A VPN proxy
+listens on port 8080 (HTTP) and port 1080 (SOCKS5); export these before any command that fetches a
+venue page or API:
+
+```bash
+export http_proxy="http://127.0.0.1:8080"
+export https_proxy="http://127.0.0.1:8080"
+export all_proxy="socks5://127.0.0.1:1080"
+```
+
+This applies to the development machine only. Trading hosts reach the venues without a proxy.
