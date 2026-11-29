@@ -8,8 +8,6 @@ use crate::types::{Instrument, LatencyMetric};
 
 /// The number of levels kept on each side; strategies need only the top of the book.
 pub const ORDER_BOOK_DEPTH: u8 = 10;
-/// `bid_count` and `ask_count` are `u8`, so a full side must fit one.
-const _: () = assert!(ORDER_BOOK_DEPTH <= u8::MAX);
 
 #[derive(Archive, Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct PriceLevel {
