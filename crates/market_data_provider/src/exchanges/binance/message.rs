@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::error;
+use tracing::{error, warn};
 
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
 use crate::time::milliseconds_to_nanoseconds;
@@ -194,8 +194,14 @@ pub(super) fn classify_text_frame(text: &str) -> Result<TextFrame<'_>> {
             error: None,
         }));
     }
-    error!("the hand-written JSON parser does not recognise {text}; falling back to serde_json");
-    parse_with_serde(text)
+    warn!("the hand-written JSON parser does not recognise {text}; falling back to serde_json");
+    match parse_with_serde(text) {
+        Ok(frame) => Ok(frame),
+        Err(error) => {
+            error!("serde_json cannot parse the frame either: {error:#}: {text}");
+            panic!("serde_json cannot parse the frame either: {error:#}");
+        }
+    }
 }
 
 fn compact_stream(text: &str) -> Option<&str> {
@@ -626,21 +632,20 @@ mod tests {
         let asks: Vec<Value> = (0..ask_count)
             .map(|index| json!([(101 + index).to_string(), "1"]))
             .collect();
-        json!({
-            "stream": "btcusdt@depth10@100ms",
-            "data": {
-                "e": "depthUpdate",
-                "E": DEPTH_EVENT_TIME_MILLISECONDS,
-                "T": DEPTH_TRANSACTION_TIME_MILLISECONDS,
-                "s": "BTCUSDT",
-                "U": 1,
-                "u": DEPTH_UPDATE_ID,
-                "pu": 0,
-                "b": bids,
-                "a": asks,
-            }
-        })
-        .to_string()
+        let data = json!({
+            "e": "depthUpdate",
+            "E": DEPTH_EVENT_TIME_MILLISECONDS,
+            "T": DEPTH_TRANSACTION_TIME_MILLISECONDS,
+            "s": "BTCUSDT",
+            "U": 1,
+            "u": DEPTH_UPDATE_ID,
+            "pu": 0,
+            "b": bids,
+            "a": asks,
+        });
+        // `json!` sorts keys, so build the compact stream-first frame Binance sends; otherwise the
+        // fast parser declines it and the depth path is never exercised.
+        format!(r#"{{"stream":"btcusdt@depth10@100ms","data":{data}}}"#)
     }
 
     fn parse_depth(text: &str) -> OrderBook {
@@ -683,12 +688,10 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "serde_json cannot parse the frame either")]
     fn a_diff_depth_stream_is_not_read_as_a_snapshot() {
         let diff = depth_event(1, 1).replace("btcusdt@depth10@100ms", "btcusdt@depth@100ms");
-        assert!(
-            classify_text_frame(&diff).is_err(),
-            "a diff stream must not become an order book"
-        );
+        let _ = classify_text_frame(&diff);
     }
 
     #[test]
@@ -746,7 +749,7 @@ mod tests {
 
     #[test]
     fn a_depth_frame_without_data_is_refused() {
-        let text = "{ \"stream\": \"btcusdt@depth10@100ms\" }";
+        let text = r#"{"stream":"btcusdt@depth10@100ms"}"#;
         assert!(classify_text_frame(text).is_err());
     }
 
@@ -921,9 +924,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_frames_are_refused() {
-        assert!(classify_text_frame("{}").is_err());
-        assert!(classify_text_frame("not json").is_err());
+    #[should_panic(expected = "serde_json cannot parse the frame either")]
+    fn an_unknown_json_object_is_fatal() {
+        let _ = classify_text_frame("{}");
+    }
+
+    #[test]
+    #[should_panic(expected = "serde_json cannot parse the frame either")]
+    fn non_json_text_is_fatal() {
+        let _ = classify_text_frame("not json");
     }
 
     #[test]
