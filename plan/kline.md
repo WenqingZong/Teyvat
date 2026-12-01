@@ -1,6 +1,6 @@
 # K 线订阅与历史回填
 
-状态：设计已定，暂不实现。前置是交易所 REST 的 rate limiter；rate limiter 先在另一个 session 做，本页只记录 K 线对它的依赖，不展开 limiter 的实现。
+状态：设计已定，暂不实现。前置的交易所 REST rate limiter 已实现，K 线的请求加到 `exchanges/binance/endpoint.rs` 的权重表即可。
 
 ## 范围
 
@@ -128,10 +128,11 @@ else:
 
 ## 前置：交易所 REST rate limiter
 
-- K 线回填会对每个 K 线 instrument 发一次 REST 请求；启动时可能有 n 个 instrument，必须统一走 rate limiter，不能同时打交易所。
-- 本页只记录必要性：K 线回填的 REST 请求必须经过 limiter；limiter 的具体实现、放在哪个 crate、速率和分桶在另一个 session 决定。
-- 所有交易所 REST（instrument rules、spot depth snapshot、klines 及它们的重试）最终都应走同一个 limiter。
-- REST 拉取不能运行在交易所 worker 的热循环里，否则 limiter 的等待会阻塞所有策略的实时行情。
+已实现，见 [`architecture/overview.md`](../architecture/overview.md) 的 `rate_limit` 和 `rest`。
+
+- K 线回填对每个 K 线 instrument 发一次 REST 请求，全部走 `layline::rest::Client` 的 host 预算。
+- 加 `RestEndpoint` 到 `exchanges/binance/endpoint.rs`（host、权重、URL）；实测权重：现货 `klines` limit=1000 是 2，合约 limit=1500 是 10、1000 是 5、500 是 2。
+- REST 拉取放在 `/subscribe` 的 handler 里，不在交易所 worker 的 connector 循环里：worker 的 runtime 是 current_thread，`await` 本身不会停住 WS 循环，但回填是 n 个串行请求，属于请求路径，失败要能直接回 503。
 
 ## 测试
 

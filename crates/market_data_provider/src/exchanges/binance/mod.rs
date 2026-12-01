@@ -36,6 +36,7 @@ use crate::order_book_state::{
     OrderBookSnapshot, OrderBookState, OrderBookUpdate, OrderBookUpdateOutcome,
 };
 use crate::utils::{Clock, RealClock, to_pretty_json};
+pub(crate) use endpoint::host_budgets;
 use endpoint::{API_KEY_HEADER, BinanceEndpoint};
 use layline::bark::Notifier;
 use layline::gnosis::binance::BinanceSbeApiKey;
@@ -2188,7 +2189,7 @@ mod tests {
                 context.gnosis_client,
                 context.notifier,
                 RealClock,
-                HttpDepthSnapshots::new(demo),
+                HttpDepthSnapshots::new(demo, context.rest_client),
             );
             let topics = HashSet::from([
                 perpetual_bbo(),

@@ -16,11 +16,12 @@ use tokio::time::interval;
 
 use crate::DEFAULT_ROOT_DIRECTORY;
 use crate::config::MarketDataProviderConfig;
-use crate::exchanges::{ConnectorContext, ExchangeRouter};
+use crate::exchanges::{ConnectorContext, ExchangeRouter, rest_budgets};
 use crate::gnosis_client::GnosisClient;
 use coordinator::Coordinator;
 use layline::bark::Notifier;
 use layline::build::RELEASE_BUILD;
+use layline::rest::RestClient;
 use layline::types::Topic;
 
 const LEASE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -52,16 +53,18 @@ pub async fn serve(
     root_directory: PathBuf,
     lease_duration: Duration,
 ) -> Result<()> {
+    let rest = RestClient::new(rest_budgets());
     let context = ConnectorContext {
         gnosis_client: GnosisClient::new(config.gnosis_client)?,
         notifier: Notifier::new(RELEASE_BUILD, config.bark)?,
+        rest_client: rest.clone(),
     };
     create_dir_all(&root_directory)
         .with_context(|| format!("failed to create {}", root_directory.display()))?;
     let router = ExchangeRouter::new(&root_directory, config.demo, context);
     let coordinator = Arc::new(Mutex::new(Coordinator::new(router, lease_duration)));
     select! {
-        serve_result = http::serve(listener, coordinator.clone(), config.demo) => serve_result,
+        serve_result = http::serve(listener, coordinator.clone(), config.demo, rest) => serve_result,
         () = expire_leases_periodically(coordinator) => Ok(()),
     }
 }

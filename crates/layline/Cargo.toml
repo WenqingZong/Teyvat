@@ -36,6 +36,8 @@ url.workspace = true
 
 [dev-dependencies]
 layline-testing.workspace = true
+# Paused tokio time and a local socket for the rate-limited client's tests.
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 tempfile.workspace = true
 
 [lints]

@@ -4,19 +4,16 @@ use std::collections::HashSet;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
-use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tracing::info;
 use url::Url;
 
-use super::endpoint::{
-    FUTURES_EXCHANGE_INFO_DEMO, FUTURES_EXCHANGE_INFO_LIVE, SPOT_EXCHANGE_INFO_DEMO,
-    SPOT_EXCHANGE_INFO_LIVE,
-};
+use super::endpoint::exchange_info;
 use super::venue_stream::venue_symbol;
 use crate::utils::to_pretty_json;
-use layline::http::REQUEST_TIMEOUT;
+use layline::rate_limit::FixedWindow;
+use layline::rest::RestClient;
 use layline::types::{Instrument, InstrumentRule, InstrumentRules, UnderlyingType};
 
 const TRADING_STATUS: &str = "TRADING";
@@ -27,13 +24,10 @@ const TRADING_HALT_STATUS: &str = "TRADING_HALT";
 /// panics; a failed HTTP request is returned to the caller, which decides whether the request
 /// fails or a refresh backs off.
 pub(crate) async fn fetch_instrument_rules(
+    rest_client: &RestClient<FixedWindow>,
     demo: bool,
     instruments: &HashSet<Instrument>,
 ) -> Result<InstrumentRules> {
-    let client = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("a reqwest client with a timeout always builds");
     let mut rules = InstrumentRules::new();
     for underlying_type in [UnderlyingType::Spot, UnderlyingType::Perpetual] {
         let same_type: HashSet<Instrument> = instruments
@@ -44,7 +38,9 @@ pub(crate) async fn fetch_instrument_rules(
         if same_type.is_empty() {
             continue;
         }
-        rules.extend(rules_from_exchange_info(&client, demo, underlying_type, &same_type).await?);
+        rules.extend(
+            rules_from_exchange_info(rest_client, demo, underlying_type, &same_type).await?,
+        );
     }
     Ok(rules)
 }
@@ -53,24 +49,26 @@ pub(crate) async fn fetch_instrument_rules(
 /// the request by symbol; futures has no such filter and lists every symbol (about 905 KiB). So
 /// neither answer is logged whole: `build_rules` logs the object of each requested instrument.
 async fn rules_from_exchange_info(
-    client: &Client,
+    rest_client: &RestClient<FixedWindow>,
     demo: bool,
     underlying_type: UnderlyingType,
     instruments: &HashSet<Instrument>,
 ) -> Result<InstrumentRules> {
-    let endpoint = exchange_info_url(demo, underlying_type);
-    log_request(&endpoint, instruments);
-    let url = match underlying_type {
-        UnderlyingType::Spot => with_symbols(endpoint.clone(), instruments),
-        UnderlyingType::Perpetual => endpoint.clone(),
-    };
-    let response = client
-        .get(url.clone())
-        .send()
+    let endpoint = exchange_info(demo, underlying_type);
+    let endpoint_url = endpoint.url;
+    let mut url = Url::parse(endpoint_url).expect("the exchange info URLs are valid");
+    if underlying_type == UnderlyingType::Spot {
+        let symbols =
+            serde_json::to_string(&symbols(instruments)).expect("a list of strings is valid JSON");
+        url.query_pairs_mut().append_pair("symbols", &symbols);
+    }
+    log_request(&url, instruments);
+    let response = rest_client
+        .get(endpoint.host, endpoint.weight, url.as_str())
         .await
         .with_context(|| format!("request to {url} failed"))?;
     let status = response.status();
-    info!("{endpoint} answered {status}");
+    info!("{endpoint_url} answered {status}");
     let response = response
         .error_for_status()
         .with_context(|| format!("{url} refused the request"))?;
@@ -79,30 +77,20 @@ async fn rules_from_exchange_info(
         .await
         .with_context(|| format!("{url} returned unexpected JSON"))?;
     let listed = exchange_info["symbols"].as_array().map_or(0, Vec::len);
-    info!("{endpoint} listed {listed} symbols");
-    Ok(build_rules(instruments, &exchange_info, &endpoint))
+    info!("{endpoint_url} listed {listed} symbols");
+    Ok(build_rules(instruments, &exchange_info, endpoint_url))
 }
 
 /// Logs a request the way `jq` prints it. `symbols` is the spot endpoint's query parameter and,
 /// since the futures endpoint has no such filter, what the provider looks for in the full answer.
-fn log_request(endpoint: &Url, instruments: &HashSet<Instrument>) {
+fn log_request(url: &Url, instruments: &HashSet<Instrument>) {
     let request = json!({
         "method": "GET",
-        "url": endpoint.as_str(),
+        "url": url.as_str(),
         "symbols": symbols(instruments),
     });
     let pretty = to_pretty_json(&request);
     info!("requesting:\n{pretty}");
-}
-
-fn exchange_info_url(demo: bool, underlying_type: UnderlyingType) -> Url {
-    let url = match (demo, underlying_type) {
-        (true, UnderlyingType::Spot) => SPOT_EXCHANGE_INFO_DEMO,
-        (false, UnderlyingType::Spot) => SPOT_EXCHANGE_INFO_LIVE,
-        (true, UnderlyingType::Perpetual) => FUTURES_EXCHANGE_INFO_DEMO,
-        (false, UnderlyingType::Perpetual) => FUTURES_EXCHANGE_INFO_LIVE,
-    };
-    Url::parse(url).expect("the exchange info URLs are valid")
 }
 
 /// The venue symbols of `instruments`, sorted so a log line does not move between runs.
@@ -115,18 +103,11 @@ fn symbols(instruments: &HashSet<Instrument>) -> Vec<String> {
     symbols
 }
 
-fn with_symbols(mut url: Url, instruments: &HashSet<Instrument>) -> Url {
-    let symbols =
-        serde_json::to_string(&symbols(instruments)).expect("a list of strings is valid JSON");
-    url.query_pairs_mut().append_pair("symbols", &symbols);
-    url
-}
-
 /// Parses one `exchangeInfo` answer into rules, logging the object of every instrument it matches.
 fn build_rules(
     instruments: &HashSet<Instrument>,
     exchange_info: &Value,
-    endpoint: &Url,
+    endpoint: &str,
 ) -> InstrumentRules {
     let symbols = exchange_info["symbols"]
         .as_array()
@@ -222,8 +203,8 @@ mod tests {
         }
     }
 
-    fn endpoint() -> Url {
-        Url::parse(SPOT_EXCHANGE_INFO_LIVE).expect("The endpoint is a valid URL")
+    fn endpoint() -> &'static str {
+        exchange_info(false, UnderlyingType::Spot).url
     }
 
     fn filters(notional_filter: Value) -> Value {
@@ -244,7 +225,7 @@ mod tests {
             }],
         });
         let stock = instrument(Currency::Aapl, UnderlyingType::Spot);
-        let rules = build_rules(&HashSet::from([stock]), &exchange_info, &endpoint());
+        let rules = build_rules(&HashSet::from([stock]), &exchange_info, endpoint());
         assert_eq!(
             InstrumentRule {
                 exchange_symbol: "AAPLBUSDT".to_owned(),
@@ -267,7 +248,7 @@ mod tests {
             }],
         });
         let stock = instrument(Currency::Googl, UnderlyingType::Perpetual);
-        let rules = build_rules(&HashSet::from([stock]), &exchange_info, &endpoint());
+        let rules = build_rules(&HashSet::from([stock]), &exchange_info, endpoint());
         assert_eq!(dec!(5), rules[&stock].minimum_notional_size);
     }
 
@@ -278,7 +259,7 @@ mod tests {
         build_rules(
             &HashSet::from([instrument(Currency::Aapl, UnderlyingType::Spot)]),
             &exchange_info,
-            &endpoint(),
+            endpoint(),
         );
     }
 
@@ -295,7 +276,7 @@ mod tests {
         build_rules(
             &HashSet::from([instrument(Currency::Aapl, UnderlyingType::Spot)]),
             &exchange_info,
-            &endpoint(),
+            endpoint(),
         );
     }
 
