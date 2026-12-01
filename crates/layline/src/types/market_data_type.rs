@@ -27,6 +27,11 @@ pub enum MarketDataType {
     AggregateTrade = 3,
     /// The top `ORDER_BOOK_DEPTH` price levels of each side, as one snapshot.
     OrderBook = 4,
+    /// The venue's mark price, which only derivatives have.
+    MarkPrice = 5,
+    /// The underlying index a mark price is computed from; a spot instrument's index comes from its
+    /// perpetual's mark-price stream.
+    IndexPrice = 6,
 }
 
 #[cfg(test)]
@@ -42,6 +47,22 @@ mod tests {
         assert_eq!(
             MarketDataType::AggregateTrade,
             serde_json::from_str::<MarketDataType>("\"AGGREGATE_TRADE\"")
+                .expect("deserialization is expected to not fail")
+        );
+    }
+
+    #[test]
+    fn prices_are_spelled_with_an_underscore() {
+        assert_eq!("MARK_PRICE", MarketDataType::MarkPrice.to_string());
+        assert_eq!("INDEX_PRICE", MarketDataType::IndexPrice.to_string());
+        assert_eq!(
+            MarketDataType::MarkPrice,
+            serde_json::from_str::<MarketDataType>("\"MARK_PRICE\"")
+                .expect("deserialization is expected to not fail")
+        );
+        assert_eq!(
+            MarketDataType::IndexPrice,
+            serde_json::from_str::<MarketDataType>("\"INDEX_PRICE\"")
                 .expect("deserialization is expected to not fail")
         );
     }

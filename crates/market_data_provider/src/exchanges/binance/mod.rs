@@ -689,7 +689,10 @@ where
                             )));
                     }
                 }
-                Err(error) => warn!("unexpected text from {endpoint}: {error:#}: {text}"),
+                Err(error) => {
+                    error!("unexpected text from {endpoint}: {error:#}: {text}");
+                    panic!("unexpected text from {endpoint}: {error:#}");
+                }
             },
             Message::Binary(frame) => {
                 self.handle_sbe_frame(endpoint, received_time_nanoseconds, &frame)
@@ -1763,7 +1766,6 @@ mod tests {
         futures.send(Message::text(
             "{\"stream\":\"ethusdt@bookTicker\",\"data\":{}}",
         ));
-        futures.send(Message::text("not json"));
         futures.send(Message::text("{\"result\":null,\"id\":99}"));
         futures.send(Message::text(
             "{\"error\":{\"code\":3,\"msg\":\"Invalid JSON\"}}",

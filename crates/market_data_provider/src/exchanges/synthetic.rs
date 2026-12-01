@@ -7,8 +7,8 @@ use tokio::time::{Duration, Interval, MissedTickBehavior, interval};
 
 use crate::utils::Clock;
 use layline::types::{
-    Bbo, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, PriceLevel, Side,
-    Topic, Trade,
+    Bbo, Instrument, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price,
+    PriceLevel, Side, Topic, Trade,
 };
 
 const SYNTHETIC_INTERVAL: Duration = Duration::from_millis(10);
@@ -110,6 +110,22 @@ fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: usize) 
             ask_count: ORDER_BOOK_DEPTH,
             sequence,
         }),
+        MarketDataType::MarkPrice => {
+            MarketData::MarkPrice(synthetic_price(topic.instrument, latency_metric))
+        }
+        MarketDataType::IndexPrice => {
+            MarketData::IndexPrice(synthetic_price(topic.instrument, latency_metric))
+        }
+    }
+}
+
+/// A synthetic event happens now, so its exchange time is the provider's receive time.
+fn synthetic_price(instrument: Instrument, latency_metric: LatencyMetric) -> Price {
+    Price {
+        instrument,
+        exchange_time_nanoseconds: latency_metric.provider_receive_time_nanoseconds,
+        latency_metric,
+        price: SYNTHETIC_BID_PRICE,
     }
 }
 

@@ -4,14 +4,14 @@ use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use tracing::info;
 
 use layline::celestia::client::CelestiaClientConfig;
 use layline::provider_api::SortedTopics;
 use layline::secrets::read_secret_toml;
-use layline::types::StrategyName;
+use layline::types::{MarketDataType, StrategyName, UnderlyingType};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +39,14 @@ impl StrategyConfig {
             "{} subscribes to no topics",
             path.display()
         );
+        // Only derivatives have a mark price; a spot instrument's index price comes from its
+        // perpetual, so `Spot + MarkPrice` has no stream to subscribe to.
+        if let Some(topic) = config.topics.iter().find(|topic| {
+            topic.instrument.underlying_type == UnderlyingType::Spot
+                && topic.market_data_type == MarketDataType::MarkPrice
+        }) {
+            bail!("{topic} is invalid: spot has no mark price");
+        }
         let path = path.display();
         info!("loaded {path}: {config:#?}");
         Ok(config)
@@ -147,6 +155,19 @@ ETH-USDC-PERP = ["TRADE"]
         let misspelled = MINIMAL_CONFIG.replace("ETH-USDC-PERP", "ETH-USDC-PERPETUAL");
         let error = load(&misspelled).expect_err("an unknown underlying type is refused");
         assert!(error.to_string().contains("PERPETUAL"), "{error}");
+    }
+
+    #[test]
+    fn spot_mark_price_is_refused() {
+        let spot_mark_price = MINIMAL_CONFIG.replace(
+            "ETH-USDC-PERP = [\"TRADE\"]",
+            "ETH-USDC-SPOT = [\"MARK_PRICE\"]",
+        );
+        let error = load(&spot_mark_price).expect_err("spot has no mark price");
+        assert!(
+            error.to_string().contains("spot has no mark price"),
+            "{error}"
+        );
     }
 
     #[test]

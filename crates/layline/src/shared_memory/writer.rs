@@ -38,6 +38,11 @@ impl SerializedMarketData {
                     provider_write_time_nanoseconds;
                 rkyv::to_bytes::<RkyvError>(&order_book).expect("an OrderBook always serializes")
             }
+            MarketData::MarkPrice(mut price) | MarketData::IndexPrice(mut price) => {
+                price.latency_metric.provider_write_time_nanoseconds =
+                    provider_write_time_nanoseconds;
+                rkyv::to_bytes::<RkyvError>(&price).expect("a Price always serializes")
+            }
         };
         Self {
             topic: data.topic(),
@@ -123,6 +128,7 @@ mod tests {
     use std::num::NonZeroU64;
     use std::slice;
 
+    use rust_decimal::{Decimal, dec};
     use tempfile::{TempDir, tempdir};
 
     use super::*;
@@ -130,7 +136,8 @@ mod tests {
     use crate::shared_memory::MarketDataReader;
     use crate::shared_memory::ring_format::RING_CAPACITY;
     use crate::testing::{
-        test_bbo, test_instrument, test_order_book, test_subscription, test_topic, test_trade,
+        test_bbo, test_instrument, test_order_book, test_price, test_subscription, test_topic,
+        test_trade,
     };
     use crate::types::Subscription;
     use crate::types::{
@@ -146,6 +153,8 @@ mod tests {
         trade_sequences: Vec<usize>,
         aggregate_trade_sequences: Vec<usize>,
         order_book_sequences: Vec<usize>,
+        mark_prices: Vec<Decimal>,
+        index_prices: Vec<Decimal>,
     }
 
     impl Collector {
@@ -159,6 +168,8 @@ mod tests {
                 MarketData::OrderBook(order_book) => {
                     self.order_book_sequences.push(order_book.sequence)
                 }
+                MarketData::MarkPrice(price) => self.mark_prices.push(price.price),
+                MarketData::IndexPrice(price) => self.index_prices.push(price.price),
             }
         }
     }
@@ -210,6 +221,14 @@ mod tests {
 
     fn order_book(sequence: usize) -> MarketData {
         MarketData::OrderBook(test_order_book(instrument(), sequence))
+    }
+
+    fn mark_price() -> MarketData {
+        MarketData::MarkPrice(test_price(instrument()))
+    }
+
+    fn index_price() -> MarketData {
+        MarketData::IndexPrice(test_price(instrument()))
     }
 
     fn ether_instrument() -> Instrument {
@@ -270,6 +289,25 @@ mod tests {
         assert_eq!(vec![9], collector.trade_sequences);
         assert_eq!(vec![10], collector.aggregate_trade_sequences);
         assert_eq!(vec![11], collector.order_book_sequences);
+    }
+
+    #[test]
+    fn reader_dispatches_mark_and_index_price() {
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let mark_price_subscription = subscription(&directory, MarketDataType::MarkPrice);
+        let index_price_subscription = subscription(&directory, MarketDataType::IndexPrice);
+        let mark_price_writer = writer(&directory, MarketDataType::MarkPrice);
+        let index_price_writer = writer(&directory, MarketDataType::IndexPrice);
+        let market_data_reader =
+            market_data_reader(&[mark_price_subscription, index_price_subscription]);
+        let mut collector = Collector::default();
+
+        publish(&mark_price_writer, mark_price());
+        publish(&index_price_writer, index_price());
+
+        assert_eq!(2, poll(&market_data_reader, &mut collector));
+        assert_eq!(vec![dec!(101.5)], collector.mark_prices);
+        assert_eq!(vec![dec!(101.5)], collector.index_prices);
     }
 
     #[test]

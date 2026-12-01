@@ -23,7 +23,7 @@ use layline::testing::test_order_book;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{
     Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, OrderBook,
-    Side, StrategyName, Topic, Trade, UnderlyingType,
+    Price, Side, StrategyName, Topic, Trade, UnderlyingType,
 };
 
 const SHARED_MEMORY_DIRECTORY: &str = "/dev/shm";
@@ -115,6 +115,15 @@ fn bbo(instrument: Instrument, sequence: usize) -> Bbo {
     }
 }
 
+fn price(instrument: Instrument) -> Price {
+    Price {
+        instrument,
+        exchange_time_nanoseconds: get_current_timestamp_nanoseconds(),
+        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        price: dec!(101.5),
+    }
+}
+
 fn trade(instrument: Instrument, sequence: usize) -> Trade {
     Trade {
         instrument,
@@ -137,6 +146,8 @@ fn market_data(topic: Topic, sequence: usize) -> MarketData {
         MarketDataType::OrderBook => {
             MarketData::OrderBook(test_order_book(topic.instrument, sequence))
         }
+        MarketDataType::MarkPrice => MarketData::MarkPrice(price(topic.instrument)),
+        MarketDataType::IndexPrice => MarketData::IndexPrice(price(topic.instrument)),
     }
 }
 
@@ -154,6 +165,9 @@ fn write_time(data: &MarketData) -> NonZeroU64 {
         }
         MarketData::OrderBook(order_book) => {
             order_book.latency_metric.provider_write_time_nanoseconds
+        }
+        MarketData::MarkPrice(price) | MarketData::IndexPrice(price) => {
+            price.latency_metric.provider_write_time_nanoseconds
         }
     }
 }

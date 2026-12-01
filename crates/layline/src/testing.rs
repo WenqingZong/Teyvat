@@ -13,7 +13,7 @@ use crate::process_metrics::{MemoryUsage, ProcessSample, ThreadSample};
 use crate::time::get_current_timestamp_nanoseconds;
 use crate::types::{
     Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketDataType, ORDER_BOOK_DEPTH,
-    OrderBook, PriceLevel, Side, StrategyName, Subscription, Topic, Trade, UnderlyingType,
+    OrderBook, Price, PriceLevel, Side, StrategyName, Subscription, Topic, Trade, UnderlyingType,
 };
 
 pub fn test_instrument(
@@ -105,6 +105,16 @@ pub fn test_trade(instrument: Instrument, sequence: usize) -> Trade {
         size: dec!(0.25),
         taker_side: Side::Buy,
         sequence,
+    }
+}
+
+pub fn test_price(instrument: Instrument) -> Price {
+    let now_nanoseconds = get_current_timestamp_nanoseconds();
+    Price {
+        instrument,
+        exchange_time_nanoseconds: now_nanoseconds,
+        latency_metric: LatencyMetric::received(now_nanoseconds),
+        price: dec!(101.5),
     }
 }
 

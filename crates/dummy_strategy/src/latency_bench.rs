@@ -10,7 +10,7 @@ use tracing::info;
 
 use crate::strategy::Strategy;
 use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{Bbo, LatencyMetric, MarketDataType, OrderBook, Topic, Trade};
+use layline::types::{Bbo, LatencyMetric, MarketDataType, OrderBook, Price, Topic, Trade};
 
 const PERCENTILES: [f64; 4] = [0.5, 0.9, 0.99, 0.999];
 const NANOSECONDS_PER_MICROSECOND: f64 = 1_000.0;
@@ -236,6 +236,22 @@ impl Strategy for LatencyBench {
             market_data_type: MarketDataType::OrderBook,
         };
         self.record(topic, order_book.latency_metric, received_at_nanoseconds);
+    }
+
+    fn on_mark_price(&mut self, price: &Price, received_at_nanoseconds: NonZeroU64) {
+        let topic = Topic {
+            instrument: price.instrument,
+            market_data_type: MarketDataType::MarkPrice,
+        };
+        self.record(topic, price.latency_metric, received_at_nanoseconds);
+    }
+
+    fn on_index_price(&mut self, price: &Price, received_at_nanoseconds: NonZeroU64) {
+        let topic = Topic {
+            instrument: price.instrument,
+            market_data_type: MarketDataType::IndexPrice,
+        };
+        self.record(topic, price.latency_metric, received_at_nanoseconds);
     }
 }
 
