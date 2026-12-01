@@ -1,11 +1,10 @@
 # 行情服务计划
 
-状态：以下各项均未实现。K 线、mark/index 已有设计，见各自文件；其余尚未展开，动手前需要先讨论。已实现部分见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)。
+状态：以下各项均未实现。K 线已有设计，见该文件；其余尚未展开，动手前需要先讨论。已实现部分见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)。
 
 ## 功能
 
 - **K 线订阅与历史回填**：只做 5m，启动时一次性订阅；`/subscribe` 触发 REST 回填，K 线 reader 从 ring 0 开始读。见 [`kline.md`](kline.md)。
-- **Mark price / index price**：现货只订 index，永续可订 index/mark；从永续 `@markPrice@1s` 取 `p`/`i`。见 [`mark_price_index_price.md`](mark_price_index_price.md)。
 - **Coindesk mapped / unmapped 检查**：具体内容待讨论。
 - **跨重启保留订阅集合**：目前行情服务重启后靠策略每 10 秒一次的 `/resubscribe` 恢复订阅；以后由行情服务自己持久化。
 - **OKX connector**：`OkxConnector` 目前是 dummy，每 10 ms 发合成数据；换成真实实现后删除 `exchanges/synthetic.rs`。

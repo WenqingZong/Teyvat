@@ -13,7 +13,7 @@ use super::MAX_PAYLOAD_LENGTH;
 use super::ring_format::{METADATA_RANGE, RING_FILE_LENGTH, read_market_data_type};
 use crate::time::get_current_timestamp_nanoseconds;
 use crate::types::Subscription;
-use crate::types::{Bbo, MarketData, MarketDataType, OrderBook, Trade};
+use crate::types::{Bbo, MarketData, MarketDataType, OrderBook, Price, Trade};
 
 // rkyv requires the archived bytes to be aligned.
 #[repr(C, align(16))]
@@ -98,6 +98,12 @@ impl RingReader {
                 }
                 MarketDataType::OrderBook => {
                     MarketData::OrderBook(rkyv::from_bytes::<OrderBook, RkyvError>(payload)?)
+                }
+                MarketDataType::MarkPrice => {
+                    MarketData::MarkPrice(rkyv::from_bytes::<Price, RkyvError>(payload)?)
+                }
+                MarketDataType::IndexPrice => {
+                    MarketData::IndexPrice(rkyv::from_bytes::<Price, RkyvError>(payload)?)
                 }
             };
             on_data(data, received_at_nanoseconds);

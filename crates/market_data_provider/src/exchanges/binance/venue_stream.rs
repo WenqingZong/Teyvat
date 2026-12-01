@@ -16,6 +16,7 @@ pub(super) const SBE_DEPTH_CHANNEL: &str = "depth";
 pub(super) const TRADE_CHANNEL: &str = "trade";
 const BOOK_TICKER_CHANNEL: &str = "bookTicker";
 const AGGREGATE_TRADE_CHANNEL: &str = "aggTrade";
+const MARK_PRICE_CHANNEL: &str = "markPrice@1s";
 /// The perpetual partial-depth stream; `message.rs` matches it exactly to read whole levels.
 pub(super) const FUTURES_DEPTH_CHANNEL: &str = "depth10@100ms";
 
@@ -32,6 +33,13 @@ pub(super) fn route(topic: &Topic) -> (BinanceEndpoint, String) {
         (UnderlyingType::Spot, MarketDataType::OrderBook) => {
             (BinanceEndpoint::SpotSbe, SBE_DEPTH_CHANNEL)
         }
+        // A strategy's config never asks for this; the venue has no such stream.
+        (UnderlyingType::Spot, MarketDataType::MarkPrice) => {
+            unreachable!("spot has no mark price")
+        }
+        (UnderlyingType::Spot, MarketDataType::IndexPrice) => {
+            (BinanceEndpoint::FuturesMarket, MARK_PRICE_CHANNEL)
+        }
         (UnderlyingType::Perpetual, MarketDataType::Bbo) => {
             (BinanceEndpoint::FuturesPublic, BOOK_TICKER_CHANNEL)
         }
@@ -44,8 +52,20 @@ pub(super) fn route(topic: &Topic) -> (BinanceEndpoint, String) {
         (UnderlyingType::Perpetual, MarketDataType::OrderBook) => {
             (BinanceEndpoint::FuturesPublic, FUTURES_DEPTH_CHANNEL)
         }
+        (UnderlyingType::Perpetual, MarketDataType::MarkPrice | MarketDataType::IndexPrice) => {
+            (BinanceEndpoint::FuturesMarket, MARK_PRICE_CHANNEL)
+        }
     };
-    let symbol = venue_symbol(topic.instrument).to_lowercase();
+    // A spot instrument's index price comes from its perpetual's stream, so a stock's spot index
+    // uses `AAPLUSDT`, not the spot bStock spelling `AAPLBUSDT`.
+    let instrument = match (topic.instrument.underlying_type, topic.market_data_type) {
+        (UnderlyingType::Spot, MarketDataType::IndexPrice) => Instrument {
+            underlying_type: UnderlyingType::Perpetual,
+            ..topic.instrument
+        },
+        _ => topic.instrument,
+    };
+    let symbol = venue_symbol(instrument).to_lowercase();
     (endpoint, format!("{symbol}@{channel}"))
 }
 
@@ -163,6 +183,21 @@ mod tests {
                 MarketDataType::OrderBook,
                 BinanceEndpoint::FuturesPublic,
             ),
+            (
+                UnderlyingType::Spot,
+                MarketDataType::IndexPrice,
+                BinanceEndpoint::FuturesMarket,
+            ),
+            (
+                UnderlyingType::Perpetual,
+                MarketDataType::MarkPrice,
+                BinanceEndpoint::FuturesMarket,
+            ),
+            (
+                UnderlyingType::Perpetual,
+                MarketDataType::IndexPrice,
+                BinanceEndpoint::FuturesMarket,
+            ),
         ];
         for (underlying_type, market_data_type, endpoint) in cases {
             assert_eq!(endpoint, route(&topic(underlying_type, market_data_type)).0);
@@ -232,6 +267,22 @@ mod tests {
             route(&topic(UnderlyingType::Perpetual, MarketDataType::OrderBook)).1
         );
         assert_eq!(
+            "btcusdt@markPrice@1s",
+            route(&topic(UnderlyingType::Spot, MarketDataType::IndexPrice)).1
+        );
+        assert_eq!(
+            "btcusdt@markPrice@1s",
+            route(&topic(UnderlyingType::Perpetual, MarketDataType::MarkPrice)).1
+        );
+        assert_eq!(
+            "btcusdt@markPrice@1s",
+            route(&topic(
+                UnderlyingType::Perpetual,
+                MarketDataType::IndexPrice
+            ))
+            .1
+        );
+        assert_eq!(
             "aaplbusdt@bestBidAsk",
             route(&stock_topic(UnderlyingType::Spot, MarketDataType::Bbo)).1
         );
@@ -247,5 +298,28 @@ mod tests {
             ))
             .1
         );
+        // The bStock spot pair `AAPLBUSDT` has no mark-price stream; its perpetual `AAPLUSDT` does.
+        assert_eq!(
+            "aaplusdt@markPrice@1s",
+            route(&stock_topic(
+                UnderlyingType::Spot,
+                MarketDataType::IndexPrice
+            ))
+            .1
+        );
+        assert_eq!(
+            "aaplusdt@markPrice@1s",
+            route(&stock_topic(
+                UnderlyingType::Perpetual,
+                MarketDataType::MarkPrice
+            ))
+            .1
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "spot has no mark price")]
+    fn spot_mark_price_has_no_stream() {
+        route(&topic(UnderlyingType::Spot, MarketDataType::MarkPrice));
     }
 }

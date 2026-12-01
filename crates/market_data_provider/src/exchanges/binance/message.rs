@@ -16,8 +16,8 @@ use tracing::error;
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
 use crate::time::milliseconds_to_nanoseconds;
 use layline::types::{
-    Bbo, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, PriceLevel, Side,
-    Topic, Trade,
+    Bbo, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel,
+    Side, Topic, Trade,
 };
 
 /// Futures `@trade` also reports insurance fund and ADL fills, which are not market prints.
@@ -100,6 +100,12 @@ struct Envelope<'a> {
 }
 
 /// Every field any parsed event uses, so one pass reads the frame whatever its stream.
+///
+/// Binance reuses a key with different meanings across event types: `a` is an ask price in
+/// `bookTicker` but an aggregate id in `aggTrade`, and `T` is a transaction time in `trade` but the
+/// next funding time in `markPrice`. Each `event_to_market_data` branch reads only the fields its own event defines,
+/// never another event's; a value that does not fit its declared type rejects the frame, and
+/// `classify_text_frame` then falls back to serde_json instead of guessing.
 #[derive(Default, Deserialize)]
 pub(super) struct EventData<'a> {
     /// Book update id of a `bookTicker`. Each field is optional because one frame carries only its
@@ -115,7 +121,11 @@ pub(super) struct EventData<'a> {
     ask_price: Option<Decimal>,
     #[serde(rename = "A")]
     ask_size: Option<Decimal>,
-    /// Transaction time in milliseconds; spot `bookTicker` has none.
+    /// Event time in milliseconds, the market time of a mark-price event.
+    #[serde(rename = "E")]
+    event_time_milliseconds: Option<u64>,
+    /// Transaction time in milliseconds; spot `bookTicker` has none, and a mark-price event's `T` is
+    /// the next funding time, not a market time.
     #[serde(rename = "T")]
     transaction_time_milliseconds: Option<u64>,
     #[serde(rename = "t")]
@@ -125,6 +135,9 @@ pub(super) struct EventData<'a> {
     last_trade_id: Option<u64>,
     #[serde(rename = "p")]
     price: Option<Decimal>,
+    /// Index price of a `markPrice` event; `p` is its mark price.
+    #[serde(rename = "i")]
+    index_price: Option<Decimal>,
     #[serde(rename = "q")]
     size: Option<Decimal>,
     #[serde(rename = "m")]
@@ -142,10 +155,12 @@ impl<'a> EventData<'a> {
             "B" => self.bid_size = Some(value.parse().ok()?),
             "a" => self.ask_price = Some(value.parse().ok()?),
             "A" => self.ask_size = Some(value.parse().ok()?),
+            "E" => self.event_time_milliseconds = Some(value.parse().ok()?),
             "T" => self.transaction_time_milliseconds = Some(value.parse().ok()?),
             "t" => self.trade_id = Some(value.parse().ok()?),
             "l" => self.last_trade_id = Some(value.parse().ok()?),
             "p" => self.price = Some(value.parse().ok()?),
+            "i" => self.index_price = Some(value.parse().ok()?),
             "q" => self.size = Some(value.parse().ok()?),
             "m" => self.buyer_is_maker = Some(value.parse().ok()?),
             "X" => self.order_type = Some(Cow::Borrowed(value)),
@@ -356,6 +371,25 @@ pub(super) fn event_to_market_data(
         MarketDataType::OrderBook => {
             return Err(anyhow!("an order book arrives on its own depth event"));
         }
+        // `E`, not `T`: a mark-price event's `T` is the next funding time.
+        MarketDataType::MarkPrice => MarketData::MarkPrice(Price {
+            instrument: topic.instrument,
+            exchange_time_nanoseconds: milliseconds_to_nanoseconds(required(
+                data.event_time_milliseconds,
+                "E",
+            )?),
+            latency_metric,
+            price: required(data.price, "p")?,
+        }),
+        MarketDataType::IndexPrice => MarketData::IndexPrice(Price {
+            instrument: topic.instrument,
+            exchange_time_nanoseconds: milliseconds_to_nanoseconds(required(
+                data.event_time_milliseconds,
+                "E",
+            )?),
+            latency_metric,
+            price: required(data.index_price, "i")?,
+        }),
     };
     Ok(Some(market_data))
 }
@@ -428,6 +462,8 @@ mod tests {
     const LIVE_FUTURES_DEPTH: &str = r#"{"stream":"btcusdt@depth10@100ms","data":{"e":"depthUpdate","E":1795723910613,"T":1795723910611,"s":"BTCUSDT","ps":"BTCUSDT","U":12250879510569,"u":12250879517064,"pu":12250879510448,"b":[["60726.20","10.649"],["60726.10","0.198"],["60726.00","0.009"],["60725.70","0.001"],["60725.60","0.051"],["60725.50","0.002"],["60725.40","0.002"],["60725.00","0.001"],["60724.90","0.001"],["60724.80","0.003"]],"a":[["60726.30","2.686"],["60726.40","0.027"],["60726.50","0.001"],["60726.90","0.003"],["60727.00","0.001"],["60727.10","0.001"],["60727.30","0.003"],["60727.50","0.003"],["60727.60","0.007"],["60727.70","0.004"]],"st":1}}"#;
     /// Captured on the live `/market` endpoint.
     const FUTURES_AGGREGATE_TRADE: &str = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1794415042275,"a":3516577516,"s":"BTCUSDT","p":"74306.60","q":"0.033","nq":"0.033","f":8256744487,"l":8256744489,"T":1794415042160,"m":true,"st":1}}"#;
+    /// The mark-price stream shape from Binance's docs; `T` is the next funding time.
+    const FUTURES_MARK_PRICE: &str = r#"{"stream":"btcusdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1795723910613,"s":"BTCUSDT","p":"9131.72","i":"9131.60","P":"9131.72","r":"0.00010000","T":1795724700000}}"#;
 
     fn topic(underlying_type: UnderlyingType, market_data_type: MarketDataType) -> Topic {
         Topic {
@@ -531,6 +567,52 @@ mod tests {
         assert_eq!(dec!(0.033), trade.size);
         assert_eq!(Side::Sell, trade.taker_side);
         assert_eq!(8_256_744_489, trade.sequence);
+    }
+
+    #[test]
+    fn mark_price_uses_the_event_time_and_not_the_next_funding_time() {
+        let topic = topic(UnderlyingType::Perpetual, MarketDataType::MarkPrice);
+        let Some(MarketData::MarkPrice(price)) =
+            parse_event(FUTURES_MARK_PRICE, topic).expect("a valid event")
+        else {
+            panic!("a mark price is expected");
+        };
+        assert_eq!(topic.instrument, price.instrument);
+        assert_eq!(
+            NonZeroU64::new(1_795_723_910_613_000_000).expect("not zero"),
+            price.exchange_time_nanoseconds
+        );
+        assert_eq!(dec!(9131.72), price.price);
+        assert_eq!(
+            RECEIVED_TIME_NANOSECONDS,
+            price.latency_metric.provider_receive_time_nanoseconds
+        );
+    }
+
+    #[test]
+    fn index_price_reads_i_while_the_same_event_carries_the_mark_price_in_p() {
+        let topic = topic(UnderlyingType::Perpetual, MarketDataType::IndexPrice);
+        let Some(MarketData::IndexPrice(price)) =
+            parse_event(FUTURES_MARK_PRICE, topic).expect("a valid event")
+        else {
+            panic!("an index price is expected");
+        };
+        assert_eq!(dec!(9131.60), price.price);
+        assert_eq!(
+            NonZeroU64::new(1_795_723_910_613_000_000).expect("not zero"),
+            price.exchange_time_nanoseconds
+        );
+    }
+
+    #[test]
+    fn a_spot_instruments_index_price_keeps_the_spot_instrument() {
+        let topic = topic(UnderlyingType::Spot, MarketDataType::IndexPrice);
+        let Some(MarketData::IndexPrice(price)) =
+            parse_event(FUTURES_MARK_PRICE, topic).expect("a valid event")
+        else {
+            panic!("an index price is expected");
+        };
+        assert_eq!(topic.instrument, price.instrument);
     }
 
     const DEPTH_EVENT_TIME_MILLISECONDS: u64 = 1_792_881_786_571;

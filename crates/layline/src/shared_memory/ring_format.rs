@@ -17,13 +17,15 @@
 //!        | magic    | u32 LE        | u8 (1 BBO,      |                                     |
 //!        |          |               |     2 Trade, 3  |                                     |
 //!        |          |               |     Aggregate-  |                                     |
-//!        |          |               |     Trade,      |                                     |
-//!        |          |               |     4 OrderBook)|                                     |
+//!        |          |               |     Trade, 4    |                                     |
+//!        |          |               |     OrderBook,  |                                     |
+//!        |          |               |     5 MarkPrice,|                                     |
+//!        |          |               |     6 IndexPrice|                                     |
 //!        +----------+---------------+-----------------+-------------------------------------+
 //!
 //! data: one frame per message, 8-byte aligned; a frame that would cross the end is preceded by a padding frame.
 //!        +--------------------------+------------------+---------------------+---------+----------
-//!        | fields: u32              | user_defined: u32| rkyv Bbo/Trade/Book | pad to  | next
+//!        | fields: u32              | user_defined: u32| rkyv Bbo/Trade/Book/Price | pad to  | next
 //!        | bit 31 fin, 30 continued,| (unused, 0)      | (at most 1024 B)    | 8 bytes | frame ...
 //!        | 29 padding, 28 heartbeat,|                  |                     |         |
 //!        | bits 0-27 payload length |                  |                     |         |
@@ -87,6 +89,8 @@ mod tests {
             MarketDataType::Trade,
             MarketDataType::AggregateTrade,
             MarketDataType::OrderBook,
+            MarketDataType::MarkPrice,
+            MarketDataType::IndexPrice,
         ] {
             let mut metadata = [0; METADATA_BUFFER_SIZE];
             write_metadata(&mut metadata, market_data_type);

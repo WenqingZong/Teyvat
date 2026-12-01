@@ -65,6 +65,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dummy_connector_serves_mark_and_index_prices() {
+        let topics = HashSet::from([
+            Topic {
+                instrument: instrument(UnderlyingType::Perpetual),
+                market_data_type: MarketDataType::MarkPrice,
+            },
+            Topic {
+                instrument: instrument(UnderlyingType::Perpetual),
+                market_data_type: MarketDataType::IndexPrice,
+            },
+            Topic {
+                instrument: instrument(UnderlyingType::Spot),
+                market_data_type: MarketDataType::IndexPrice,
+            },
+        ]);
+        let mut connector = OkxConnector::new();
+        connector
+            .subscribe(&topics)
+            .await
+            .expect("subscribe is expected to not fail");
+        let mut received = HashSet::new();
+        for _ in 0..topics.len() {
+            received.insert(connector.next_event().await.topic());
+        }
+        assert_eq!(topics, received);
+    }
+
+    #[tokio::test]
     async fn dummy_connector_serves_subscribed_topics() {
         let topic = Topic {
             instrument: instrument(UnderlyingType::Spot),
