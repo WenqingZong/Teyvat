@@ -4,7 +4,6 @@
 
 ## 功能
 
-- **交易所 REST rate limiter**：K 线回填的前置；所有交易所 REST（instrument rules、depth snapshot、klines 及重试）最终都走它。实现细节另议，见 [`kline.md`](kline.md)「前置」。
 - **K 线订阅与历史回填**：只做 5m，启动时一次性订阅；`/subscribe` 触发 REST 回填，K 线 reader 从 ring 0 开始读。见 [`kline.md`](kline.md)。
 - **Mark price / index price**：现货只订 index，永续可订 index/mark；从永续 `@markPrice@1s` 取 `p`/`i`。见 [`mark_price_index_price.md`](mark_price_index_price.md)。
 - **Coindesk mapped / unmapped 检查**：具体内容待讨论。

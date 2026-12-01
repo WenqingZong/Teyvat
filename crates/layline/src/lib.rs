@@ -12,6 +12,8 @@ pub mod logging;
 pub mod noise;
 pub mod process_metrics;
 pub mod provider_api;
+pub mod rate_limit;
+pub mod rest;
 pub mod secrets;
 pub mod shared_memory;
 pub mod shutdown;

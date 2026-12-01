@@ -1,9 +1,13 @@
 //! Hardcoded facts about the Binance APIs this connector calls: what each is, where, and its docs.
 //! `/connected_apis` serves them so an agent can watch the venue's changelogs; no logic belongs here.
 
+use std::time::Duration;
+
 use strum::{Display, EnumCount, EnumIter, FromRepr};
 
-use layline::types::ConnectedApi;
+use layline::rate_limit::{FixedWindow, RequestWeight};
+use layline::rest::{Host, HostBudget};
+use layline::types::{ConnectedApi, UnderlyingType};
 
 /// One websocket connection each, opened in declaration order.
 #[derive(
@@ -31,17 +35,104 @@ const SPOT_SBE_DOC: &str =
     "https://developers.binance.com/docs/binance-spot-api-docs/sbe-market-data-streams";
 const FUTURES_DOC: &str = "https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams";
 
-pub(super) const SPOT_EXCHANGE_INFO_LIVE: &str = "https://api.binance.com/api/v3/exchangeInfo";
+// IP-scoped weight limits, as `exchangeInfo` reports them (2026-12-01): `api.binance.com` and
+// `demo-api.binance.com` 6000/min, `fapi.binance.com` 2400/min, `demo-fapi.binance.com` 6000/min.
+// Spot also allows 300000 raw requests per 5 minutes; this provider stays far below that, so only
+// weight is modelled.
+// https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md#ip-limits
+pub(super) const SPOT_HOST_LIVE: Host = Host::new("api.binance.com");
+pub(super) const SPOT_HOST_DEMO: Host = Host::new("demo-api.binance.com");
+pub(super) const FUTURES_HOST_LIVE: Host = Host::new("fapi.binance.com");
+pub(super) const FUTURES_HOST_DEMO: Host = Host::new("demo-fapi.binance.com");
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A REST endpoint and the host budget it spends. Weights are read from the venue's REST docs.
+pub(super) struct RestEndpoint {
+    pub(super) host: Host,
+    pub(super) weight: RequestWeight,
+    pub(super) url: &'static str,
+}
+
+pub(super) const SPOT_EXCHANGE_INFO_LIVE: RestEndpoint = RestEndpoint {
+    host: SPOT_HOST_LIVE,
+    // 20 with `symbols`, which is how this connector asks.
+    weight: weight(20),
+    url: "https://api.binance.com/api/v3/exchangeInfo",
+};
 /// Demo Mode, the same environment as the demo SBE websocket; the Spot testnet is another book.
-pub(super) const SPOT_EXCHANGE_INFO_DEMO: &str = "https://demo-api.binance.com/api/v3/exchangeInfo";
-pub(super) const SPOT_DEPTH_LIVE: &str = "https://api.binance.com/api/v3/depth";
-pub(super) const SPOT_DEPTH_DEMO: &str = "https://demo-api.binance.com/api/v3/depth";
-pub(super) const SPOT_DEPTH_DOC: &str = "https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#depth";
-pub(super) const FUTURES_EXCHANGE_INFO_LIVE: &str = "https://fapi.binance.com/fapi/v1/exchangeInfo";
-pub(super) const FUTURES_EXCHANGE_INFO_DEMO: &str =
-    "https://demo-fapi.binance.com/fapi/v1/exchangeInfo";
-pub(super) const SPOT_EXCHANGE_INFO_DOC: &str = "https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/general#exchange-info";
-pub(super) const FUTURES_EXCHANGE_INFO_DOC: &str = "https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information";
+pub(super) const SPOT_EXCHANGE_INFO_DEMO: RestEndpoint = RestEndpoint {
+    host: SPOT_HOST_DEMO,
+    weight: weight(20),
+    url: "https://demo-api.binance.com/api/v3/exchangeInfo",
+};
+pub(super) const SPOT_DEPTH_LIVE: RestEndpoint = RestEndpoint {
+    host: SPOT_HOST_LIVE,
+    // 5 at the 50 levels this connector asks for.
+    weight: weight(5),
+    url: "https://api.binance.com/api/v3/depth",
+};
+pub(super) const SPOT_DEPTH_DEMO: RestEndpoint = RestEndpoint {
+    host: SPOT_HOST_DEMO,
+    weight: weight(5),
+    url: "https://demo-api.binance.com/api/v3/depth",
+};
+pub(super) const FUTURES_EXCHANGE_INFO_LIVE: RestEndpoint = RestEndpoint {
+    host: FUTURES_HOST_LIVE,
+    // 1: the futures endpoint has no symbol filter, so the whole list is one cheap answer.
+    weight: weight(1),
+    url: "https://fapi.binance.com/fapi/v1/exchangeInfo",
+};
+pub(super) const FUTURES_EXCHANGE_INFO_DEMO: RestEndpoint = RestEndpoint {
+    host: FUTURES_HOST_DEMO,
+    weight: weight(1),
+    url: "https://demo-fapi.binance.com/fapi/v1/exchangeInfo",
+};
+
+const SPOT_DEPTH_DOC: &str = "https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#depth";
+const SPOT_EXCHANGE_INFO_DOC: &str = "https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/general#exchange-info";
+const FUTURES_EXCHANGE_INFO_DOC: &str = "https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information";
+
+/// The documented weight limits, one fixed window per host of the window the venue documents; all
+/// four Binance hosts count per minute.
+pub(crate) fn host_budgets() -> Vec<HostBudget<FixedWindow>> {
+    [
+        (SPOT_HOST_LIVE, 6000),
+        (SPOT_HOST_DEMO, 6000),
+        (FUTURES_HOST_LIVE, 2400),
+        (FUTURES_HOST_DEMO, 6000),
+    ]
+    .into_iter()
+    .map(|(host, capacity)| HostBudget {
+        host,
+        limiter: FixedWindow::new(weight(capacity), MINUTE),
+    })
+    .collect()
+}
+
+pub(super) fn exchange_info(demo: bool, underlying_type: UnderlyingType) -> &'static RestEndpoint {
+    match (demo, underlying_type) {
+        (true, UnderlyingType::Spot) => &SPOT_EXCHANGE_INFO_DEMO,
+        (false, UnderlyingType::Spot) => &SPOT_EXCHANGE_INFO_LIVE,
+        (true, UnderlyingType::Perpetual) => &FUTURES_EXCHANGE_INFO_DEMO,
+        (false, UnderlyingType::Perpetual) => &FUTURES_EXCHANGE_INFO_LIVE,
+    }
+}
+
+pub(super) fn spot_depth(demo: bool) -> &'static RestEndpoint {
+    if demo {
+        &SPOT_DEPTH_DEMO
+    } else {
+        &SPOT_DEPTH_LIVE
+    }
+}
+
+const fn weight(value: u32) -> RequestWeight {
+    match RequestWeight::new(value) {
+        Some(weight) => weight,
+        None => panic!("a request weight is not zero"),
+    }
+}
 
 impl BinanceEndpoint {
     /// Position in declaration order, which indexes per-endpoint arrays.
@@ -94,32 +185,32 @@ pub(super) const CONNECTED_APIS: &[ConnectedApi] = &[
     },
     ConnectedApi {
         description: "Spot exchange information, live",
-        api: SPOT_EXCHANGE_INFO_LIVE,
+        api: SPOT_EXCHANGE_INFO_LIVE.url,
         doc: SPOT_EXCHANGE_INFO_DOC,
     },
     ConnectedApi {
         description: "Spot exchange information, demo",
-        api: SPOT_EXCHANGE_INFO_DEMO,
+        api: SPOT_EXCHANGE_INFO_DEMO.url,
         doc: SPOT_EXCHANGE_INFO_DOC,
     },
     ConnectedApi {
         description: "Spot order book snapshot, live",
-        api: SPOT_DEPTH_LIVE,
+        api: SPOT_DEPTH_LIVE.url,
         doc: SPOT_DEPTH_DOC,
     },
     ConnectedApi {
         description: "Spot order book snapshot, demo",
-        api: SPOT_DEPTH_DEMO,
+        api: SPOT_DEPTH_DEMO.url,
         doc: SPOT_DEPTH_DOC,
     },
     ConnectedApi {
         description: "USDⓈ-M futures exchange information, live",
-        api: FUTURES_EXCHANGE_INFO_LIVE,
+        api: FUTURES_EXCHANGE_INFO_LIVE.url,
         doc: FUTURES_EXCHANGE_INFO_DOC,
     },
     ConnectedApi {
         description: "USDⓈ-M futures exchange information, demo",
-        api: FUTURES_EXCHANGE_INFO_DEMO,
+        api: FUTURES_EXCHANGE_INFO_DEMO.url,
         doc: FUTURES_EXCHANGE_INFO_DOC,
     },
 ];
@@ -141,20 +232,28 @@ mod tests {
 
     #[test]
     fn exchange_info_urls_are_listed_in_connected_apis() {
-        for url in [
+        for endpoint in [
             SPOT_EXCHANGE_INFO_LIVE,
             SPOT_EXCHANGE_INFO_DEMO,
             FUTURES_EXCHANGE_INFO_LIVE,
             FUTURES_EXCHANGE_INFO_DEMO,
         ] {
-            assert!(CONNECTED_APIS.iter().any(|api| api.api == url), "{url}");
+            assert!(
+                CONNECTED_APIS.iter().any(|api| api.api == endpoint.url),
+                "{}",
+                endpoint.url
+            );
         }
     }
 
     #[test]
     fn depth_urls_are_listed_in_connected_apis() {
-        for url in [SPOT_DEPTH_LIVE, SPOT_DEPTH_DEMO] {
-            assert!(CONNECTED_APIS.iter().any(|api| api.api == url), "{url}");
+        for endpoint in [SPOT_DEPTH_LIVE, SPOT_DEPTH_DEMO] {
+            assert!(
+                CONNECTED_APIS.iter().any(|api| api.api == endpoint.url),
+                "{}",
+                endpoint.url
+            );
         }
     }
 
@@ -170,5 +269,31 @@ mod tests {
                 assert!(CONNECTED_APIS.iter().any(|api| api.api == url), "{url}");
             }
         }
+    }
+
+    #[test]
+    fn every_rest_endpoint_has_one_host_budget() {
+        let budgets = host_budgets();
+        for endpoint in [
+            SPOT_EXCHANGE_INFO_LIVE,
+            SPOT_EXCHANGE_INFO_DEMO,
+            FUTURES_EXCHANGE_INFO_LIVE,
+            FUTURES_EXCHANGE_INFO_DEMO,
+            SPOT_DEPTH_LIVE,
+            SPOT_DEPTH_DEMO,
+        ] {
+            assert!(
+                budgets.iter().any(|budget| budget.host == endpoint.host),
+                "{} has no budget",
+                endpoint.url
+            );
+        }
+        let mut hosts: Vec<String> = budgets
+            .iter()
+            .map(|budget| budget.host.to_string())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        assert_eq!(budgets.len(), hosts.len(), "a host has one budget");
     }
 }

@@ -92,6 +92,10 @@ pub struct BarkNotifier {
     config: BarkConfig,
 }
 
+// The Bark relay limits errors, not requests: >1000 error responses or >5 `405`s in 5 minutes ban
+// the IP for 24 hours, and >1000 open connections are refused. A push per incident never nears
+// that, so pushes do not go through the exchange rate limiter.
+// https://github.com/Finb/Bark/blob/master/docs/faq.md
 impl BarkNotifier {
     /// Validates the config up front so a bad key fails at startup, not at the first push.
     pub fn new(config: BarkConfig) -> Result<Self, BarkError> {

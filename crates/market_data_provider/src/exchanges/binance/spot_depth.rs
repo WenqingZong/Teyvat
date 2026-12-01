@@ -3,14 +3,15 @@
 use std::future::Future;
 
 use anyhow::{Context, Result};
-use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use tracing::info;
 
-use crate::exchanges::binance::endpoint::{SPOT_DEPTH_DEMO, SPOT_DEPTH_LIVE};
+use crate::exchanges::binance::endpoint::spot_depth;
 use crate::exchanges::binance::venue_stream::venue_symbol;
 use crate::order_book_state::OrderBookSnapshot;
-use layline::http::REQUEST_TIMEOUT;
+use layline::rate_limit::FixedWindow;
+use layline::rest::RestClient;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{Instrument, PriceLevel};
 
@@ -25,7 +26,7 @@ pub(crate) trait DepthSnapshotSource: Clone + Send + 'static {
 
 #[derive(Clone)]
 pub(crate) struct HttpDepthSnapshots {
-    client: Client,
+    rest_client: RestClient<FixedWindow>,
     demo: bool,
 }
 
@@ -38,12 +39,8 @@ struct SnapshotBody {
 }
 
 impl HttpDepthSnapshots {
-    pub(crate) fn new(demo: bool) -> Self {
-        let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .expect("a reqwest client with a timeout always builds");
-        Self { client, demo }
+    pub(crate) fn new(demo: bool, rest_client: RestClient<FixedWindow>) -> Self {
+        Self { rest_client, demo }
     }
 }
 
@@ -52,27 +49,31 @@ impl DepthSnapshotSource for HttpDepthSnapshots {
         &self,
         instrument: Instrument,
     ) -> impl Future<Output = Result<OrderBookSnapshot>> + Send {
-        let client = self.client.clone();
-        let url = if self.demo {
-            SPOT_DEPTH_DEMO
-        } else {
-            SPOT_DEPTH_LIVE
-        };
+        let rest_client = self.rest_client.clone();
+        let endpoint = spot_depth(self.demo);
         async move {
             let symbol = venue_symbol(instrument);
-            let url = format!("{url}?symbol={symbol}&limit={SNAPSHOT_LIMIT}");
-            let body: SnapshotBody = client
-                .get(url)
-                .send()
+            let base = endpoint.url;
+            let url = format!("{base}?symbol={symbol}&limit={SNAPSHOT_LIMIT}");
+            info!("requesting spot depth snapshot: {url}");
+            let response = rest_client
+                .get(endpoint.host, endpoint.weight, &url)
                 .await
-                .context("failed to request a spot depth snapshot")?
+                .context("failed to request a spot depth snapshot")?;
+            let status = response.status();
+            info!("{url} answered {status}");
+            let body: SnapshotBody = response
                 .error_for_status()
                 .context("spot depth snapshot returned an error status")?
                 .json()
                 .await
                 .context("failed to parse a spot depth snapshot")?;
+            let sequence = body.last_update_id;
+            let bids = body.bids.len();
+            let asks = body.asks.len();
+            info!("{url}: sequence {sequence}, {bids} bids, {asks} asks");
             Ok(OrderBookSnapshot {
-                sequence: body.last_update_id,
+                sequence,
                 exchange_time_nanoseconds: None,
                 received_time_nanoseconds: get_current_timestamp_nanoseconds(),
                 bids: body.bids.into_iter().map(PriceLevel::from).collect(),

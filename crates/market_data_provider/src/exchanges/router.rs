@@ -98,7 +98,7 @@ fn spawn_exchange_worker(
                     context.gnosis_client,
                     context.notifier,
                     RealClock,
-                    HttpDepthSnapshots::new(demo),
+                    HttpDepthSnapshots::new(demo, context.rest_client),
                 )
             })
         }

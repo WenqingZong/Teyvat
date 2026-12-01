@@ -14,6 +14,8 @@ use strum::IntoEnumIterator;
 use crate::gnosis_client::GnosisClient;
 use binance::BinanceConnector;
 use layline::bark::Notifier;
+use layline::rate_limit::FixedWindow;
+use layline::rest::{HostBudget, RestClient};
 use layline::types::{ConnectedApi, ConnectedApis};
 use layline::types::{Exchange, Instrument, InstrumentRules, MarketData, Topic};
 use okx::OkxConnector;
@@ -22,6 +24,7 @@ pub(crate) use router::ExchangeRouter;
 /// Fetches the rules for `instruments` from their exchanges. OKX is still synthetic and has no
 /// rules; its dummy arm keeps this dispatch exchange-agnostic until the real connector lands.
 pub(crate) async fn fetch_instrument_rules(
+    rest: &RestClient<FixedWindow>,
     demo: bool,
     instruments: &HashSet<Instrument>,
 ) -> Result<InstrumentRules> {
@@ -36,7 +39,7 @@ pub(crate) async fn fetch_instrument_rules(
     for (exchange, instruments) in instruments_by_exchange {
         let fetched = match exchange {
             Exchange::Binance => {
-                binance::instrument_rules::fetch_instrument_rules(demo, &instruments).await
+                binance::instrument_rules::fetch_instrument_rules(rest, demo, &instruments).await
             }
             Exchange::Okx => Ok(InstrumentRules::new()),
         };
@@ -50,6 +53,12 @@ pub(crate) async fn fetch_instrument_rules(
 pub(crate) struct ConnectorContext {
     pub(crate) gnosis_client: GnosisClient,
     pub(crate) notifier: Notifier,
+    pub(crate) rest_client: RestClient<FixedWindow>,
+}
+
+/// Every exchange's REST budgets; the synthetic OKX feed calls no REST.
+pub(crate) fn rest_budgets() -> Vec<HostBudget<FixedWindow>> {
+    binance::host_budgets()
 }
 
 /// One venue connection, driven by its exchange's dedicated single-threaded runtime, so it need not be `Send`.
@@ -100,8 +109,9 @@ pub(crate) mod tests {
             Currency::Usdt,
             UnderlyingType::Spot,
         );
+        let context = test_connector_context();
         assert!(
-            fetch_instrument_rules(false, &HashSet::from([instrument]))
+            fetch_instrument_rules(&context.rest_client, false, &HashSet::from([instrument]))
                 .await
                 .expect("the OKX dummy never fails")
                 .is_empty()
@@ -113,6 +123,7 @@ pub(crate) mod tests {
         ConnectorContext {
             gnosis_client: unreachable_gnosis_client(),
             notifier: Notifier::Log,
+            rest_client: RestClient::new(Vec::new()),
         }
     }
 }

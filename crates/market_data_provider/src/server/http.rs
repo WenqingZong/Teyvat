@@ -21,6 +21,8 @@ use layline::provider_api::{
     ProviderInfo, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH, SubscribedResponse,
     SubscriptionRequest, SubscriptionResponse, SubscriptionResult, UNSUBSCRIBE_PATH,
 };
+use layline::rate_limit::FixedWindow;
+use layline::rest::RestClient;
 use layline::time::server_time;
 use layline::types::{Instrument, InstrumentRules, Topic};
 
@@ -97,6 +99,7 @@ struct ServerState {
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
     rules: Arc<RwLock<RulesCache>>,
+    rest_client: RestClient<FixedWindow>,
 }
 
 impl ServerState {
@@ -118,11 +121,13 @@ pub(crate) async fn serve(
     listener: TcpListener,
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
+    rest_client: RestClient<FixedWindow>,
 ) -> Result<()> {
     let state = ServerState {
         coordinator,
         demo,
         rules: Arc::new(RwLock::new(RulesCache::default())),
+        rest_client,
     };
     let routes = Router::new()
         .route(HEALTH_PATH, get(health))
@@ -253,7 +258,7 @@ async fn fetch_needed_instrument_rules(
     if wanted.is_empty() {
         return Ok(());
     }
-    let fetched = match fetch_instrument_rules(state.demo, &wanted).await {
+    let fetched = match fetch_instrument_rules(&state.rest_client, state.demo, &wanted).await {
         Ok(fetched) => fetched,
         Err(error) if must_answer => {
             let reason = format!("failed to fetch the instrument rules: {error:#}");
