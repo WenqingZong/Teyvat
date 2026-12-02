@@ -25,17 +25,34 @@ impl Coordinator {
         }
     }
 
+    /// Installs `topics`; k line history is written beforehand by `backfill_klines`.
     pub(crate) async fn subscribe(
         &mut self,
         strategy_name: &StrategyName,
         topics: &HashSet<Topic>,
-        // AI TODO: Why must we provide kline history when subscribing? This is very counter intuitive. Explain to me why you make these changes.
-        kline_history: &HashMap<Topic, Vec<Kline>>,
         now: Instant,
     ) -> HashMap<Topic, SubscriptionResult> {
         let target = &self.registry.held_by(strategy_name) | topics;
-        self.apply(strategy_name, &target, topics, kline_history, now)
-            .await
+        self.apply(strategy_name, &target, topics, now).await
+    }
+
+    /// Resets the strategy's k line rings and writes the history `/subscribe` fetched. It runs
+    /// before the subscription changes state, so a failed backfill is answered without installing a
+    /// topic whose ring is incomplete.
+    pub(crate) async fn backfill_klines(
+        &mut self,
+        strategy_name: &StrategyName,
+        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
+    ) -> HashMap<Topic, String> {
+        let failures = self
+            .router
+            .backfill_klines(strategy_name, klines_by_topic)
+            .await;
+        for (reason, topics) in group_by_reason(&failures) {
+            let formatted_topics = format_topics(&topics);
+            warn!("failed to backfill {formatted_topics} of {strategy_name}: {reason}");
+        }
+        failures
     }
 
     /// Makes `topics` the strategy's whole set, releasing whatever else it held. Silent unless the set changed.
@@ -53,8 +70,7 @@ impl Coordinator {
                 "{strategy_name} resubscribed with a different set: added {added_topics}, dropped {dropped_topics}"
             );
         }
-        self.apply(strategy_name, topics, topics, &HashMap::new(), now)
-            .await
+        self.apply(strategy_name, topics, topics, now).await
     }
 
     pub(crate) async fn unsubscribe(
@@ -64,19 +80,13 @@ impl Coordinator {
         now: Instant,
     ) {
         let target = &self.registry.held_by(strategy_name) - topics;
-        self.apply(
-            strategy_name,
-            &target,
-            &HashSet::new(),
-            &HashMap::new(),
-            now,
-        )
-        .await;
+        self.apply(strategy_name, &target, &HashSet::new(), now)
+            .await;
     }
 
     pub(crate) async fn expire_leases(&mut self, now: Instant) {
         for (strategy_name, held) in self.registry.expire_leases(now) {
-            self.move_topics(&strategy_name, &held, &HashSet::new(), &HashMap::new())
+            self.move_topics(&strategy_name, &held, &HashSet::new())
                 .await;
         }
     }
@@ -96,13 +106,10 @@ impl Coordinator {
         strategy_name: &StrategyName,
         target: &HashSet<Topic>,
         requested: &HashSet<Topic>,
-        kline_history: &HashMap<Topic, Vec<Kline>>,
         now: Instant,
     ) -> HashMap<Topic, SubscriptionResult> {
         let held = self.registry.held_by(strategy_name);
-        let failures = self
-            .move_topics(strategy_name, &held, target, kline_history)
-            .await;
+        let failures = self.move_topics(strategy_name, &held, target).await;
         // A held topic a new worker refused stays held, so the next request sends it again.
         let new_held = target
             .iter()
@@ -131,12 +138,8 @@ impl Coordinator {
         strategy_name: &StrategyName,
         held: &HashSet<Topic>,
         target: &HashSet<Topic>,
-        kline_history: &HashMap<Topic, Vec<Kline>>,
     ) -> HashMap<Topic, String> {
-        let failures = self
-            .router
-            .set_topics(strategy_name, held, target, kline_history)
-            .await;
+        let failures = self.router.set_topics(strategy_name, held, target).await;
         let (refused, unreleased): (HashMap<Topic, String>, HashMap<Topic, String>) = failures
             .clone()
             .into_iter()

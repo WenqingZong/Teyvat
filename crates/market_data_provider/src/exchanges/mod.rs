@@ -48,9 +48,8 @@ pub(crate) async fn fetch_instrument_rules(
     Ok(rules)
 }
 
-// AI TODO: Again, do not repeat 5 minutes everywhere in comment.
-/// Fetches the completed five-minute bars of `instruments`, oldest first per instrument. One
-/// request per instrument: the venue's batch limit is the whole history this provider keeps.
+/// Fetches the completed k lines of `instruments`, oldest first per instrument. One request per
+/// instrument: the venue's batch limit is the whole history this provider keeps.
 pub(crate) async fn fetch_klines(
     rest: &RestClient<FixedWindow>,
     demo: bool,

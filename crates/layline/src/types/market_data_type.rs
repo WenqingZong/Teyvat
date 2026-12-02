@@ -32,10 +32,9 @@ pub enum MarketDataType {
     /// The underlying index a mark price is computed from; a spot instrument's index comes from its
     /// perpetual's mark-price stream.
     IndexPrice = 6,
-    // AI TODO: I don't link you keeping saying this is a 5 minute k line everywhere. Just say it's a k line.
-    // We might subscribe to other internal k lines in the future, so the comments should be generic to reduce
-    // future git diff size.
-    /// One completed five-minute bar; `Kline` defines the interval.
+    /// One completed k line; `Kline` defines the interval.
+    #[serde(rename = "K_LINE")]
+    #[strum(serialize = "K_LINE")]
     Kline = 7,
 }
 
@@ -73,12 +72,11 @@ mod tests {
     }
 
     #[test]
-    // AI TODO: I think it's best to spell it as K_LINE
-    fn kline_is_spelled_without_an_underscore() {
-        assert_eq!("KLINE", MarketDataType::Kline.to_string());
+    fn kline_is_spelled_with_an_underscore() {
+        assert_eq!("K_LINE", MarketDataType::Kline.to_string());
         assert_eq!(
             MarketDataType::Kline,
-            serde_json::from_str::<MarketDataType>("\"KLINE\"")
+            serde_json::from_str::<MarketDataType>("\"K_LINE\"")
                 .expect("deserialization is expected to not fail")
         );
     }

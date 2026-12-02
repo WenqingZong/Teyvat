@@ -1,5 +1,4 @@
-// AI TODO: As said elsewhere, do not say this is a 5 minute k line in comment everywhere, keep it generic.
-//! Binance's `klines` REST call: the completed five-minute bars a subscribing strategy starts with.
+//! Binance's `klines` REST call: the completed bars a subscribing strategy starts with.
 
 use std::collections::HashSet;
 use std::num::NonZeroU64;
@@ -7,6 +6,7 @@ use std::num::NonZeroU64;
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use tracing::info;
 
 use super::endpoint::{kline as kline_endpoint, kline_limit};
@@ -19,35 +19,113 @@ use layline::types::{Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetri
 
 const INTERVAL: &str = "5m";
 
-/// One array as Binance sends it: twelve fields, of which this connector reads the first nine.
-/// `1..=5` are open, high, low, close and volume; `7` and `8` are quote volume and trade count.
-// AI TODO: This is a horrible design. In this way you only specify each element's type, but not their symatic meaning.
-// A static analysis cannot make sure the second decimal is mapped correctly to high, at least cannot verify this straight forwardly.
-// Just use a normal struct with field is good enough.
-// AI TODO: Actually, I want to question the neccissary of this RawKline structure. We already have KLinePayload in message.rs, why must we have another
-// raw k line structure here?
+/// A k line's prices and volumes plus its completion flag. Binance sends this as a websocket object
+/// with named fields; a REST array holds the same values positionally and has no `x`, so it is
+/// adapted by `RawKlineArray` below.
+#[derive(Clone, Copy, Deserialize)]
+pub(super) struct KlinePayload {
+    #[serde(rename = "t")]
+    pub(super) open_time_milliseconds: u64,
+    #[serde(rename = "o")]
+    pub(super) open_price: Decimal,
+    #[serde(rename = "h")]
+    pub(super) high_price: Decimal,
+    #[serde(rename = "l")]
+    pub(super) low_price: Decimal,
+    #[serde(rename = "c")]
+    pub(super) close_price: Decimal,
+    #[serde(rename = "v")]
+    pub(super) base_volume: Decimal,
+    #[serde(rename = "q")]
+    pub(super) quote_volume: Decimal,
+    #[serde(rename = "x")]
+    pub(super) is_closed: bool,
+}
+
+/// The positional form of `KlinePayload` in a REST array. Only the values this connector uses are
+/// named; the rest are ignored. `From` below is the one place the positions are interpreted, so the
+/// tuple never leaves this module.
 #[derive(Deserialize)]
-pub(super) struct RawKline(
+struct RawKlineArray(
     u64,
     Decimal,
     Decimal,
     Decimal,
     Decimal,
     Decimal,
-    u64,
+    IgnoredAny,
     Decimal,
-    u64,
-    /// Taker buy base volume, unused.
-    Decimal,
-    /// Taker buy quote volume, unused.
-    Decimal,
-    /// The venue's `ignore` field, unused.
-    Decimal,
+    IgnoredAny,
+    IgnoredAny,
+    IgnoredAny,
+    IgnoredAny,
 );
 
-// AI TODO: Here, please say we fetch the latest 1000 k lines for spot and 1500 k lines for perp: this is the max number binance api allows for. (Correct me if I'm wrong)
-/// Fetches the newest bars Binance keeps for `instruments`, oldest first per instrument, keeping only
-/// the bars that have finished.
+impl From<RawKlineArray> for KlinePayload {
+    fn from(raw_kline: RawKlineArray) -> Self {
+        let RawKlineArray(
+            open_time_milliseconds,
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            base_volume,
+            _venue_close_time,
+            quote_volume,
+            _trade_count,
+            _taker_buy_base_volume,
+            _taker_buy_quote_volume,
+            _ignore,
+        ) = raw_kline;
+        Self {
+            open_time_milliseconds,
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            base_volume,
+            quote_volume,
+            is_closed: false,
+        }
+    }
+}
+
+impl KlinePayload {
+    /// The completed wire bar, or `None` while it is still forming. Both paths pass their own
+    /// completion decision (the venue's `x`, or a close time compared with now), so the closed check
+    /// and the construction exist only once.
+    pub(super) fn into_kline(
+        self,
+        instrument: Instrument,
+        exchange_time_nanoseconds: Option<NonZeroU64>,
+        latency_metric: LatencyMetric,
+        is_closed: bool,
+    ) -> Option<Kline> {
+        if !is_closed {
+            return None;
+        }
+        let open_time_nanoseconds = round_timestamp_to_interval(self.open_time_milliseconds);
+        let close_time_nanoseconds =
+            NonZeroU64::new(open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS)
+                .expect("a bar closes after it opens");
+        Some(Kline {
+            instrument,
+            exchange_time_nanoseconds,
+            latency_metric,
+            open_time_nanoseconds,
+            close_time_nanoseconds,
+            open_price: self.open_price,
+            high_price: self.high_price,
+            low_price: self.low_price,
+            close_price: self.close_price,
+            base_volume: self.base_volume,
+            quote_volume: self.quote_volume,
+        })
+    }
+}
+
+/// Fetches the latest 1000 k lines for spot and 1500 for perpetual, the largest batch Binance
+/// allows, oldest first per instrument and keeping only the bars that have finished.
 pub(crate) async fn fetch_klines(
     rest_client: &RestClient<FixedWindow>,
     demo: bool,
@@ -80,13 +158,18 @@ async fn fetch_instrument_klines(
         .with_context(|| format!("request to {url} failed"))?;
     let status = response.status();
     info!("{url} answered {status}");
-    let raw_klines: Vec<RawKline> = response
+    let raw_klines: Vec<RawKlineArray> = response
         .error_for_status()
         .with_context(|| format!("{url} refused the request"))?
         .json()
         .await
         .with_context(|| format!("{url} returned unexpected JSON"))?;
-    let mut klines = completed_klines(instrument, raw_klines, get_current_timestamp_nanoseconds());
+    let kline_payloads: Vec<KlinePayload> = raw_klines.into_iter().map(Into::into).collect();
+    let mut klines = completed_klines(
+        instrument,
+        kline_payloads,
+        get_current_timestamp_nanoseconds(),
+    );
     // The venue answers oldest first; sorting makes the ring's history order a property of this
     // code rather than of an answer shape no test can pin down.
     klines.sort_by_key(|kline| kline.open_time_nanoseconds);
@@ -100,55 +183,30 @@ async fn fetch_instrument_klines(
 /// in the future.
 pub(super) fn completed_klines(
     instrument: Instrument,
-    raw_klines: Vec<RawKline>,
+    raw_klines: Vec<KlinePayload>,
     now_nanoseconds: NonZeroU64,
 ) -> Vec<Kline> {
     raw_klines
         .into_iter()
-        .filter_map(|raw_kline| {
-            let RawKline(
-                open_time_milliseconds,
-                open_price,
-                high_price,
-                low_price,
-                close_price,
-                base_volume,
-                venue_close_time_milliseconds,
-                quote_volume,
-                _trade_count,
-                _taker_buy_base_volume,
-                _taker_buy_quote_volume,
-                _ignore,
-            ) = raw_kline;
-            if milliseconds_to_nanoseconds(venue_close_time_milliseconds) >= now_nanoseconds {
-                return None;
-            }
-            let open_time_nanoseconds = open_time_nanoseconds(open_time_milliseconds);
-            Some(Kline {
+        .filter_map(|payload| {
+            let open_time_nanoseconds = round_timestamp_to_interval(payload.open_time_milliseconds);
+            let close_time_nanoseconds =
+                NonZeroU64::new(open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS)
+                    .expect("a bar closes after it opens");
+            let is_closed = close_time_nanoseconds <= now_nanoseconds;
+            payload.into_kline(
                 instrument,
-                exchange_time_nanoseconds: None,
-                latency_metric: LatencyMetric::received(now_nanoseconds),
-                open_time_nanoseconds,
-                close_time_nanoseconds: NonZeroU64::new(
-                    open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
-                )
-                .expect("a bar closes after it opens"),
-                open_price,
-                high_price,
-                low_price,
-                close_price,
-                base_volume,
-                quote_volume,
-            })
+                None,
+                LatencyMetric::received(now_nanoseconds),
+                is_closed,
+            )
         })
         .collect()
 }
 
-// AI TODO: rename this function as round_timestamp_to_1s. Do not mention 5 minutes here, just say we round the
-// timestamp to the nearest 1s.
-/// Rounds to the nearest five-minute boundary rather than flooring: a venue timestamp a few hundred
+/// Rounds to the nearest k line interval rather than flooring: a venue timestamp a few hundred
 /// milliseconds early would otherwise land on the bar before the one it belongs to.
-pub(super) fn open_time_nanoseconds(open_time_milliseconds: u64) -> NonZeroU64 {
+pub(super) fn round_timestamp_to_interval(open_time_milliseconds: u64) -> NonZeroU64 {
     let open_time_nanoseconds = milliseconds_to_nanoseconds(open_time_milliseconds).get();
     let remainder = open_time_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     let rounded = if remainder * 2 < KLINE_INTERVAL_NANOSECONDS {
@@ -181,8 +239,10 @@ mod tests {
         [1796203500000,"59972.30000000","59990.00000000","59950.00000000","59980.00000000","1.00000000",1796203799999,"59980.00000000",1,"0.50000000","29990.00000000","0"]
     ]"#;
 
-    fn parsed() -> Vec<RawKline> {
-        serde_json::from_str(KLINE_BODY).expect("the captured body parses")
+    fn parsed() -> Vec<KlinePayload> {
+        let raw_klines: Vec<RawKlineArray> =
+            serde_json::from_str(KLINE_BODY).expect("the captured body parses");
+        raw_klines.into_iter().map(Into::into).collect()
     }
 
     /// Long after both captured bars closed.
@@ -193,14 +253,15 @@ mod tests {
     fn bars_are_read_from_the_captured_body() {
         let raw_klines = parsed();
         assert_eq!(2, raw_klines.len());
-        assert_eq!(1_796_203_200_000, raw_klines[0].0);
-        assert_eq!(dec!(59992.94), raw_klines[0].1);
-        assert_eq!(dec!(60002.04), raw_klines[0].2);
-        assert_eq!(dec!(59921.66), raw_klines[0].3);
-        assert_eq!(dec!(59972.30), raw_klines[0].4);
-        assert_eq!(dec!(19.1033), raw_klines[0].5);
-        assert_eq!(1_796_203_499_999, raw_klines[0].6);
-        assert_eq!(dec!(1145492.5622174), raw_klines[0].7);
+        let raw_kline = &raw_klines[0];
+        assert_eq!(1_796_203_200_000, raw_kline.open_time_milliseconds);
+        assert_eq!(dec!(59992.94), raw_kline.open_price);
+        assert_eq!(dec!(60002.04), raw_kline.high_price);
+        assert_eq!(dec!(59921.66), raw_kline.low_price);
+        assert_eq!(dec!(59972.30), raw_kline.close_price);
+        assert_eq!(dec!(19.1033), raw_kline.base_volume);
+        assert!(!raw_kline.is_closed);
+        assert_eq!(dec!(1145492.5622174), raw_kline.quote_volume);
     }
 
     #[test]
@@ -223,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bar_is_half_open_and_five_minutes_long() {
+    fn a_bar_is_half_open_and_one_interval_long() {
         let klines = completed_klines(instrument(), parsed(), NOW_NANOSECONDS);
         let kline = klines[0];
         assert_eq!(
@@ -253,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn open_times_round_to_the_nearest_boundary() {
+    fn open_times_round_to_the_nearest_interval() {
         let boundary = 1_796_203_200_000;
         for (milliseconds, expected) in [
             (boundary, 1_796_203_200_000_000_000),
@@ -264,8 +325,23 @@ mod tests {
         ] {
             assert_eq!(
                 NonZeroU64::new(expected).expect("not zero"),
-                open_time_nanoseconds(milliseconds)
+                round_timestamp_to_interval(milliseconds)
             );
         }
+    }
+
+    #[test]
+    fn a_websocket_object_is_read_and_keeps_its_closed_flag() {
+        let payload: KlinePayload = serde_json::from_str(
+            r#"{"t":1796203200000,"o":"1","h":"2","l":"0.5","c":"1.5","v":"3","q":"4","x":true,"T":1}"#,
+        )
+        .expect("a websocket k line object parses");
+        assert!(payload.is_closed);
+        assert_eq!(dec!(1.5), payload.close_price);
+    }
+
+    #[test]
+    fn a_short_array_is_refused() {
+        assert!(serde_json::from_str::<RawKlineArray>(r#"[1796203200000,"1"]"#).is_err());
     }
 }

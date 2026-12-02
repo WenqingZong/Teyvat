@@ -16,12 +16,24 @@ use super::ExchangeConnector;
 use layline::shared_memory::{MarketDataWriter, SerializedMarketData};
 use layline::types::{Exchange, Kline, MarketData, MarketDataType, RingKey, StrategyName, Topic};
 
-/// Makes `topics` the strategy's whole set on this exchange.
+/// A command to one exchange worker.
+enum WorkerCommand {
+    /// Makes `topics` the strategy's whole set on this exchange.
+    SetTopics(SetTopics),
+    /// Resets the strategy's k line rings and writes the history `/subscribe` fetched, before the
+    /// subscription itself is installed.
+    BackfillKlines(BackfillKlines),
+}
+
 struct SetTopics {
     strategy_name: StrategyName,
     topics: HashSet<Topic>,
-    /// The completed bars to write into a newly subscribed Kline ring before its live feed starts.
-    kline_history: HashMap<Topic, Vec<Kline>>,
+    reply_sender: oneshot::Sender<WorkerReply>,
+}
+
+struct BackfillKlines {
+    strategy_name: StrategyName,
+    klines_by_topic: HashMap<Topic, Vec<Kline>>,
     reply_sender: oneshot::Sender<WorkerReply>,
 }
 
@@ -40,7 +52,7 @@ const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Thread-safe entry point to one exchange worker; dropping it stops the worker.
 pub(super) struct WorkerHandle {
     exchange: Exchange,
-    commands: UnboundedSender<SetTopics>,
+    commands: UnboundedSender<WorkerCommand>,
 }
 
 impl WorkerHandle {
@@ -49,24 +61,47 @@ impl WorkerHandle {
         &self,
         strategy_name: &StrategyName,
         topics: &HashSet<Topic>,
-        kline_history: &HashMap<Topic, Vec<Kline>>,
     ) -> WorkerReply {
         let (reply_sender, reply_receiver) = oneshot::channel();
-        let command = SetTopics {
+        let command = WorkerCommand::SetTopics(SetTopics {
             strategy_name: strategy_name.clone(),
             topics: topics.clone(),
-            kline_history: kline_history.clone(),
             reply_sender,
-        };
+        });
+        self.send(command, topics.clone(), reply_receiver).await
+    }
+
+    /// Resets the strategy's k line rings and writes the fetched history, before the subscription is installed.
+    pub(super) async fn backfill_klines(
+        &self,
+        strategy_name: &StrategyName,
+        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
+    ) -> WorkerReply {
+        let (reply_sender, reply_receiver) = oneshot::channel();
+        let topics: HashSet<Topic> = klines_by_topic.keys().copied().collect();
+        let command = WorkerCommand::BackfillKlines(BackfillKlines {
+            strategy_name: strategy_name.clone(),
+            klines_by_topic: klines_by_topic.clone(),
+            reply_sender,
+        });
+        self.send(command, topics, reply_receiver).await
+    }
+
+    async fn send(
+        &self,
+        command: WorkerCommand,
+        failure_topics: HashSet<Topic>,
+        reply_receiver: oneshot::Receiver<WorkerReply>,
+    ) -> WorkerReply {
         let exchange = self.exchange;
         if self.commands.send(command).is_err() {
-            return failed_reply(topics, &format!("{exchange} worker has stopped"));
+            return failed_reply(&failure_topics, &format!("{exchange} worker has stopped"));
         }
         match timeout(WORKER_REPLY_TIMEOUT, reply_receiver).await {
             Ok(Ok(worker_reply)) => worker_reply,
-            Ok(Err(_)) => failed_reply(topics, &format!("{exchange} worker has stopped")),
+            Ok(Err(_)) => failed_reply(&failure_topics, &format!("{exchange} worker has stopped")),
             Err(_) => failed_reply(
-                topics,
+                &failure_topics,
                 &format!("{exchange} worker did not answer within {WORKER_REPLY_TIMEOUT:?}"),
             ),
         }
@@ -104,7 +139,7 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
 async fn run_worker<Connector: ExchangeConnector>(
     root_directory: PathBuf,
     new_connector: impl FnOnce() -> Connector,
-    commands: UnboundedReceiver<SetTopics>,
+    commands: UnboundedReceiver<WorkerCommand>,
 ) {
     let worker = ExchangeWorker {
         connector: new_connector(),
@@ -128,15 +163,33 @@ struct StrategyRings {
     writers: HashMap<RingKey, MarketDataWriter>,
 }
 
+/// Writes every bar of `entries` into `writer`, which already points at the ring.
+fn write_klines(writer: &MarketDataWriter, entries: &[(Topic, &Vec<Kline>)]) {
+    for (_, klines) in entries {
+        for kline in *klines {
+            writer.publish(&SerializedMarketData::new(&MarketData::Kline(*kline)));
+        }
+    }
+}
+
 impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
-    async fn run(mut self, mut commands: UnboundedReceiver<SetTopics>) {
+    async fn run(mut self, mut commands: UnboundedReceiver<WorkerCommand>) {
         loop {
             select! {
                 command_option = commands.recv() => {
-                    let Some(SetTopics { strategy_name, topics, kline_history, reply_sender }) = command_option else {
+                    let Some(command) = command_option else {
                         break;
                     };
-                    let failures = self.set_topics(&strategy_name, &topics, &kline_history).await;
+                    let (reply_sender, failures) = match command {
+                        WorkerCommand::SetTopics(SetTopics { strategy_name, topics, reply_sender }) => {
+                            let failures = self.set_topics(&strategy_name, &topics).await;
+                            (reply_sender, failures)
+                        }
+                        WorkerCommand::BackfillKlines(BackfillKlines { strategy_name, klines_by_topic, reply_sender }) => {
+                            let failures = self.backfill_klines(&strategy_name, &klines_by_topic);
+                            (reply_sender, failures)
+                        }
+                    };
                     if reply_sender.send(failures).is_err() {
                         warn!("{} requester went away before the reply", Connector::EXCHANGE);
                     }
@@ -150,30 +203,25 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
         self.connector.disconnect().await;
     }
 
-    /// Opens the rings of the added topics, then has the exchange send the topics no strategy wanted
-    /// before and stop the ones no strategy wants any more.
-    async fn set_topics(
+    /// Resets each k line ring once, then writes every backfilled bar into it. A strategy that
+    /// already holds the topic reuses its writer; a new one writes through a temporary writer, and
+    /// `set_topics` then joins the ring after it. Resetting per topic would erase the history written
+    /// for the topics before it, because one ring holds every instrument of the same underlying type.
+    fn backfill_klines(
         &mut self,
         strategy_name: &StrategyName,
-        topics: &HashSet<Topic>,
-        kline_history: &HashMap<Topic, Vec<Kline>>,
+        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
     ) -> WorkerReply {
-        // AI TODO: why should you modify these? please explain to me what these code does.
         let mut failures = WorkerReply::new();
-        // Topics of one exchange, underlying type and market data type share a ring, so reset each
-        // such ring once and then write every instrument's history into it. Resetting per topic
-        // would erase the history of the topics written before it.
-        let mut history_by_ring: HashMap<RingKey, Vec<(Topic, &Vec<Kline>)>> = HashMap::new();
-        for (topic, klines) in kline_history {
+        let mut klines_by_ring: HashMap<RingKey, Vec<(Topic, &Vec<Kline>)>> = HashMap::new();
+        for (topic, klines) in klines_by_topic {
             debug_assert_eq!(topic.market_data_type, MarketDataType::Kline);
-            if topics.contains(topic) {
-                history_by_ring
-                    .entry(topic.ring_key())
-                    .or_default()
-                    .push((*topic, klines));
-            }
+            klines_by_ring
+                .entry(topic.ring_key())
+                .or_default()
+                .push((*topic, klines));
         }
-        for (ring_key, entries) in history_by_ring {
+        for (ring_key, entries) in klines_by_ring {
             let rings = self.strategies.entry(strategy_name.clone()).or_default();
             if let Entry::Vacant(entry) = rings.writers.entry(ring_key) {
                 match MarketDataWriter::open(&self.root_directory, strategy_name, ring_key) {
@@ -194,13 +242,28 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                 .get_mut(&ring_key)
                 .expect("the writer was opened above");
             writer.reset();
-            for (_, klines) in &entries {
-                for kline in *klines {
-                    writer.publish(&SerializedMarketData::new(&MarketData::Kline(*kline)));
-                }
-            }
+            write_klines(writer, &entries);
         }
+        // A backfill always precedes its subscription on the same command channel. If every ring
+        // failed, leave no empty strategy behind so the worker can stop as usual.
+        if self
+            .strategies
+            .get(strategy_name)
+            .is_some_and(|rings| rings.topics.is_empty() && rings.writers.is_empty())
+        {
+            self.strategies.remove(strategy_name);
+        }
+        failures
+    }
 
+    /// Opens the rings of the added topics, then has the exchange send the topics no strategy wanted
+    /// before and stop the ones no strategy wants any more.
+    async fn set_topics(
+        &mut self,
+        strategy_name: &StrategyName,
+        topics: &HashSet<Topic>,
+    ) -> WorkerReply {
+        let mut failures = WorkerReply::new();
         let rings = self.strategies.entry(strategy_name.clone()).or_default();
         let dropped: Vec<Topic> = rings.topics.difference(topics).copied().collect();
         let mut opened = HashSet::new();
@@ -418,9 +481,7 @@ pub(super) mod tests {
             bitcoin_topic(MarketDataType::Trade),
         ]);
 
-        let reply = worker
-            .set_topics(&first_strategy_name, &topics, &HashMap::new())
-            .await;
+        let reply = worker.set_topics(&first_strategy_name, &topics).await;
         assert!(reply.is_empty(), "{reply:?}");
         assert!(topics.iter().all(|topic| {
             topic
@@ -430,19 +491,19 @@ pub(super) mod tests {
         }));
         assert!(
             worker
-                .set_topics(&first_strategy_name, &topics, &HashMap::new())
+                .set_topics(&first_strategy_name, &topics)
                 .await
                 .is_empty()
         );
         assert!(
             worker
-                .set_topics(&first_strategy_name, &bbo, &HashMap::new())
+                .set_topics(&first_strategy_name, &bbo)
                 .await
                 .is_empty()
         );
         assert!(
             worker
-                .set_topics(&first_strategy_name, &HashSet::new(), &HashMap::new())
+                .set_topics(&first_strategy_name, &HashSet::new())
                 .await
                 .is_empty()
         );
@@ -458,21 +519,13 @@ pub(super) mod tests {
         let ether = ether_topic(MarketDataType::Bbo);
         assert!(
             worker
-                .set_topics(
-                    &first_strategy_name,
-                    &HashSet::from([bitcoin, ether]),
-                    &HashMap::new()
-                )
+                .set_topics(&first_strategy_name, &HashSet::from([bitcoin, ether]))
                 .await
                 .is_empty()
         );
         assert!(
             worker
-                .set_topics(
-                    &second_strategy_name,
-                    &HashSet::from([bitcoin]),
-                    &HashMap::new()
-                )
+                .set_topics(&second_strategy_name, &HashSet::from([bitcoin]))
                 .await
                 .is_empty()
         );
@@ -488,11 +541,7 @@ pub(super) mod tests {
 
         assert!(
             worker
-                .set_topics(
-                    &first_strategy_name,
-                    &HashSet::from([ether]),
-                    &HashMap::new()
-                )
+                .set_topics(&first_strategy_name, &HashSet::from([ether]))
                 .await
                 .is_empty()
         );
@@ -511,13 +560,13 @@ pub(super) mod tests {
         let worker = spawn(directory.path(), || ScriptedConnector::<true>);
         assert!(
             worker
-                .set_topics(&first_strategy_name, &bbo, &HashMap::new())
+                .set_topics(&first_strategy_name, &bbo)
                 .await
                 .is_empty()
         );
         assert!(
             worker
-                .set_topics(&second_strategy_name, &bbo, &HashMap::new())
+                .set_topics(&second_strategy_name, &bbo)
                 .await
                 .is_empty()
         );
@@ -525,14 +574,14 @@ pub(super) mod tests {
         // The connector rejects every unsubscription, so a reply without failures means it was never asked.
         assert!(
             worker
-                .set_topics(&first_strategy_name, &HashSet::new(), &HashMap::new())
+                .set_topics(&first_strategy_name, &HashSet::new())
                 .await
                 .is_empty()
         );
         assert_eq!(
             bbo.len(),
             worker
-                .set_topics(&second_strategy_name, &HashSet::new(), &HashMap::new())
+                .set_topics(&second_strategy_name, &HashSet::new())
                 .await
                 .len()
         );
@@ -582,10 +631,14 @@ pub(super) mod tests {
 
         assert!(
             worker
-                .set_topics(&strategy_name, &HashSet::from([topic]), &history)
+                .backfill_klines(&strategy_name, &history)
                 .await
                 .is_empty()
         );
+        let reply = worker
+            .set_topics(&strategy_name, &HashSet::from([topic]))
+            .await;
+        assert!(reply.is_empty(), "{reply:?}");
         let open_times = next_kline_open_times(directory.path(), &strategy_name, 3).await;
         assert_eq!(vec![1_000, 2_000], open_times[..2]);
         assert!(open_times[2] > 2_000);
@@ -618,11 +671,13 @@ pub(super) mod tests {
 
         assert!(
             worker
-                .set_topics(
-                    &strategy_name,
-                    &HashSet::from([bitcoin_topic, ether_topic]),
-                    &history,
-                )
+                .backfill_klines(&strategy_name, &history)
+                .await
+                .is_empty()
+        );
+        assert!(
+            worker
+                .set_topics(&strategy_name, &HashSet::from([bitcoin_topic, ether_topic]))
                 .await
                 .is_empty()
         );
@@ -631,20 +686,17 @@ pub(super) mod tests {
         assert!(open_times.contains(&2_000), "{open_times:?}");
     }
 
+    /// A strategy that still holds the topic when `/subscribe` repeats it (a restart inside the
+    /// lease) must get the ring reset and the history rewritten, not a second live subscription.
     #[tokio::test]
-    async fn kline_history_reaches_only_the_subscribing_strategy() {
-        let first_strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
-        let second_strategy_name = StrategyName::from(SECOND_STRATEGY_NAME);
+    async fn backfilling_an_already_held_kline_ring_resets_and_refills_it() {
+        let strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
         let directory = tempdir().expect("temp dir creation is expected to not fail");
         let worker = spawn(directory.path(), OkxConnector::new);
         let topic = okx_spot_topic(Currency::Btc, MarketDataType::Kline);
         assert!(
             worker
-                .set_topics(
-                    &first_strategy_name,
-                    &HashSet::from([topic]),
-                    &HashMap::new()
-                )
+                .set_topics(&strategy_name, &HashSet::from([topic]))
                 .await
                 .is_empty()
         );
@@ -658,7 +710,52 @@ pub(super) mod tests {
         )]);
         assert!(
             worker
-                .set_topics(&second_strategy_name, &HashSet::from([topic]), &history)
+                .backfill_klines(&strategy_name, &history)
+                .await
+                .is_empty()
+        );
+        let open_times = next_kline_open_times(directory.path(), &strategy_name, 1).await;
+        assert_eq!(1_000, open_times[0]);
+        // The live topic is still held, so subsequent messages are the synthetic feed, not a second
+        // subscription or a replay.
+        assert!(
+            worker
+                .set_topics(&strategy_name, &HashSet::from([topic]))
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn kline_history_reaches_only_the_subscribing_strategy() {
+        let first_strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
+        let second_strategy_name = StrategyName::from(SECOND_STRATEGY_NAME);
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let worker = spawn(directory.path(), OkxConnector::new);
+        let topic = okx_spot_topic(Currency::Btc, MarketDataType::Kline);
+        assert!(
+            worker
+                .set_topics(&first_strategy_name, &HashSet::from([topic]))
+                .await
+                .is_empty()
+        );
+
+        let history = HashMap::from([(
+            topic,
+            vec![test_kline(
+                topic.instrument,
+                NonZeroU64::new(1_000).expect("not zero"),
+            )],
+        )]);
+        assert!(
+            worker
+                .backfill_klines(&second_strategy_name, &history)
+                .await
+                .is_empty()
+        );
+        assert!(
+            worker
+                .set_topics(&second_strategy_name, &HashSet::from([topic]))
                 .await
                 .is_empty()
         );
@@ -678,23 +775,18 @@ pub(super) mod tests {
         let worker = spawn(directory.path(), OkxConnector::new);
         let bbo = HashSet::from([bitcoin_topic(MarketDataType::Bbo)]);
         for strategy_name in [&first_strategy_name, &second_strategy_name] {
-            assert!(
-                worker
-                    .set_topics(strategy_name, &bbo, &HashMap::new())
-                    .await
-                    .is_empty()
-            );
+            assert!(worker.set_topics(strategy_name, &bbo).await.is_empty());
         }
         assert!(
             worker
-                .set_topics(&first_strategy_name, &HashSet::new(), &HashMap::new())
+                .set_topics(&first_strategy_name, &HashSet::new())
                 .await
                 .is_empty()
         );
         assert!(!worker.has_stopped());
         assert!(
             worker
-                .set_topics(&second_strategy_name, &HashSet::new(), &HashMap::new())
+                .set_topics(&second_strategy_name, &HashSet::new())
                 .await
                 .is_empty()
         );
@@ -720,11 +812,7 @@ pub(super) mod tests {
             market_data_type: MarketDataType::Bbo,
         };
         worker
-            .set_topics(
-                &first_strategy_name,
-                &HashSet::from([binance_topic]),
-                &HashMap::new(),
-            )
+            .set_topics(&first_strategy_name, &HashSet::from([binance_topic]))
             .await;
     }
 
@@ -740,7 +828,7 @@ pub(super) mod tests {
         .expect("creating the ring path as a directory is expected to not fail");
         let worker = spawn(directory.path(), OkxConnector::new);
         let reply = worker
-            .set_topics(&first_strategy_name, &HashSet::from([bbo]), &HashMap::new())
+            .set_topics(&first_strategy_name, &HashSet::from([bbo]))
             .await;
         assert!(reply.contains_key(&bbo));
     }
@@ -753,27 +841,19 @@ pub(super) mod tests {
         let trade = bitcoin_topic(MarketDataType::Trade);
         let rejecting = spawn(directory.path(), || ScriptedConnector::<false>);
         let reply = rejecting
-            .set_topics(&first_strategy_name, &HashSet::from([bbo]), &HashMap::new())
+            .set_topics(&first_strategy_name, &HashSet::from([bbo]))
             .await;
         assert!(reply.contains_key(&bbo));
 
         let sticky = spawn(directory.path(), || ScriptedConnector::<true>);
         assert!(
             sticky
-                .set_topics(
-                    &first_strategy_name,
-                    &HashSet::from([bbo, trade]),
-                    &HashMap::new()
-                )
+                .set_topics(&first_strategy_name, &HashSet::from([bbo, trade]))
                 .await
                 .is_empty()
         );
         let reply = sticky
-            .set_topics(
-                &first_strategy_name,
-                &HashSet::from([trade]),
-                &HashMap::new(),
-            )
+            .set_topics(&first_strategy_name, &HashSet::from([trade]))
             .await;
         assert!(reply.contains_key(&bbo));
         assert!(!reply.contains_key(&trade));
@@ -788,9 +868,7 @@ pub(super) mod tests {
             commands,
         };
         let topics = HashSet::from([bitcoin_topic(MarketDataType::Bbo)]);
-        let reply = worker
-            .set_topics(&first_strategy_name, &topics, &HashMap::new())
-            .await;
+        let reply = worker.set_topics(&first_strategy_name, &topics).await;
         assert!(
             reply
                 .values()
@@ -807,14 +885,12 @@ pub(super) mod tests {
             bitcoin_topic(MarketDataType::Bbo),
             bitcoin_topic(MarketDataType::Trade),
         ]);
-        let reply = worker
-            .set_topics(&first_strategy_name, &topics, &HashMap::new())
-            .await;
+        let reply = worker.set_topics(&first_strategy_name, &topics).await;
         assert_eq!(topics.len(), reply.len());
         assert!(reply.values().all(|reason| reason.contains("has stopped")));
         assert!(
             worker
-                .set_topics(&first_strategy_name, &HashSet::new(), &HashMap::new())
+                .set_topics(&first_strategy_name, &HashSet::new())
                 .await
                 .is_empty()
         );

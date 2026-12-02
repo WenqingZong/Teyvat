@@ -64,10 +64,9 @@ impl SerializedMarketData {
 pub struct MarketDataWriter {
     ring_key: RingKey,
     writer: Writer,
-    // AI TODO: now this memory map is read, so this comment is wrong, and field name should not start with _ now.
-    // Never read, only kept alive: `writer` points into this mapping, and dropping it would unmap the
-    // ring under the writer. Declared after `writer`, so it is dropped after it.
-    _memory_map: MmapMut,
+    // `reset` re-reads it, and it must stay alive: `writer` points into this mapping, and dropping it
+    // would unmap the ring under the writer. Declared after `writer`, so it is dropped after it.
+    memory_map: MmapMut,
 }
 
 impl MarketDataWriter {
@@ -110,7 +109,7 @@ impl MarketDataWriter {
         Ok(Self {
             ring_key,
             writer,
-            _memory_map: memory_map,
+            memory_map,
         })
     }
 
@@ -118,7 +117,7 @@ impl MarketDataWriter {
     /// subscription writes next instead of an earlier producer position.
     pub fn reset(&mut self) {
         let market_data_type = self.ring_key.market_data_type;
-        self.writer = RingBuffer::new(self._memory_map.as_ref())
+        self.writer = RingBuffer::new(self.memory_map.as_ref())
             .into_writer_with_metadata(|metadata| write_metadata(metadata, market_data_type));
     }
 

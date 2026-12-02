@@ -123,8 +123,8 @@ fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) ->
     }
 }
 
-/// The current five-minute bar, completed in this stand-in even though a real venue sends it only
-/// after it closes.
+/// The current k line bar, completed in this stand-in even though a real venue sends it only after
+/// it closes.
 fn synthetic_kline(instrument: Instrument, latency_metric: LatencyMetric, size: Decimal) -> Kline {
     let now_nanoseconds = latency_metric.provider_receive_time_nanoseconds.get();
     let open_time_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_kline_is_a_completed_five_minute_bar() {
+    fn synthetic_kline_is_a_completed_bar() {
         let MarketData::Kline(kline) = synthetic_data(
             topic(MarketDataType::Kline),
             LatencyMetric::received(get_current_timestamp_nanoseconds()),

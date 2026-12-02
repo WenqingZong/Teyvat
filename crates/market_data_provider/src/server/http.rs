@@ -172,16 +172,21 @@ async fn subscribe(
     validate(&request, state.demo)?;
     fetch_needed_instrument_rules(&state, &request.topics).await?;
     let kline_history = fetch_kline_history(&state, &request.topics).await?;
-    let results = state
-        .coordinator
-        .lock()
-        .await
-        .subscribe(
-            &request.strategy_name,
-            &request.topics,
-            &kline_history,
-            Instant::now(),
-        )
+    let mut coordinator = state.coordinator.lock().await;
+    let backfill_failures = coordinator
+        .backfill_klines(&request.strategy_name, &kline_history)
+        .await;
+    if !backfill_failures.is_empty() {
+        let reason = backfill_failures
+            .into_values()
+            .next()
+            .expect("a nonempty failure map has a reason");
+        let reason = format!("failed to prepare the k line history: {reason}");
+        warn!("{reason}");
+        return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
+    }
+    let results = coordinator
+        .subscribe(&request.strategy_name, &request.topics, Instant::now())
         .await;
     Ok(respond(&state, results))
 }

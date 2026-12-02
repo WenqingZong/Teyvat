@@ -689,12 +689,10 @@ where
                 }
                 Ok(TextFrame::Kline { stream, data }) => {
                     for topic in json_topics(&self.endpoint_set, endpoint, &stream) {
-                        match kline_event_to_market_data(*topic, &data, received_time_nanoseconds) {
-                            Ok(Some(market_data)) => self.pending.push_back(market_data),
-                            Ok(None) => {}
-                            Err(error) => {
-                                warn!("failed to parse {stream} from {endpoint}: {error:#}: {text}")
-                            }
+                        if let Some(market_data) =
+                            kline_event_to_market_data(*topic, &data, received_time_nanoseconds)
+                        {
+                            self.pending.push_back(market_data);
                         }
                     }
                 }
