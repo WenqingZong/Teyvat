@@ -1,14 +1,15 @@
 //! TEMPORARY, development only: synthetic data standing in for venue feeds.
 //! Never human-reviewed; the whole module will be deleted once real connectors land.
 use std::collections::{HashSet, VecDeque};
+use std::num::NonZeroU64;
 
 use rust_decimal::{Decimal, dec};
 use tokio::time::{Duration, Interval, MissedTickBehavior, interval};
 
 use crate::utils::Clock;
 use layline::types::{
-    Bbo, Instrument, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price,
-    PriceLevel, Side, Topic, Trade,
+    Bbo, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric, MarketData, MarketDataType,
+    ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, Topic, Trade,
 };
 
 const SYNTHETIC_INTERVAL: Duration = Duration::from_millis(10);
@@ -116,6 +117,31 @@ fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) ->
         MarketDataType::IndexPrice => {
             MarketData::IndexPrice(synthetic_price(topic.instrument, latency_metric))
         }
+        MarketDataType::Kline => {
+            MarketData::Kline(synthetic_kline(topic.instrument, latency_metric, size))
+        }
+    }
+}
+
+/// The current five-minute bar, completed in this stand-in even though a real venue sends it only
+/// after it closes.
+fn synthetic_kline(instrument: Instrument, latency_metric: LatencyMetric, size: Decimal) -> Kline {
+    let now_nanoseconds = latency_metric.provider_receive_time_nanoseconds.get();
+    let open_time_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
+    Kline {
+        instrument,
+        exchange_time_nanoseconds: Some(latency_metric.provider_receive_time_nanoseconds),
+        latency_metric,
+        open_time_nanoseconds: NonZeroU64::new(open_time_nanoseconds)
+            .expect("a synthetic bar opens after the epoch"),
+        close_time_nanoseconds: NonZeroU64::new(open_time_nanoseconds + KLINE_INTERVAL_NANOSECONDS)
+            .expect("a synthetic bar closes after it opens"),
+        open_price: SYNTHETIC_BID_PRICE,
+        high_price: SYNTHETIC_BID_PRICE + TICK_SIZE,
+        low_price: SYNTHETIC_BID_PRICE,
+        close_price: SYNTHETIC_BID_PRICE + TICK_SIZE,
+        base_volume: size,
+        quote_volume: (SYNTHETIC_BID_PRICE + TICK_SIZE) * size,
     }
 }
 
@@ -219,6 +245,29 @@ mod tests {
             order_book.asks()[1].price - order_book.asks()[0].price
         );
         assert_eq!(dec!(1), order_book.bids()[0].size);
+    }
+
+    #[test]
+    fn synthetic_kline_is_a_completed_five_minute_bar() {
+        let MarketData::Kline(kline) = synthetic_data(
+            topic(MarketDataType::Kline),
+            LatencyMetric::received(get_current_timestamp_nanoseconds()),
+            1,
+        ) else {
+            panic!("a kline topic is expected to produce a kline");
+        };
+        assert_eq!(
+            kline.open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
+            kline.close_time_nanoseconds.get()
+        );
+        assert_eq!(
+            0,
+            kline.open_time_nanoseconds.get() % KLINE_INTERVAL_NANOSECONDS
+        );
+        assert!(kline.high_price >= kline.open_price);
+        assert!(kline.low_price <= kline.close_price);
+        assert!(kline.base_volume > Decimal::ZERO);
+        assert!(kline.quote_volume > Decimal::ZERO);
     }
 
     #[test]

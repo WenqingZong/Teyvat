@@ -7,7 +7,7 @@ use super::format_topics;
 use super::registry::SubscriptionRegistry;
 use crate::exchanges::ExchangeRouter;
 use layline::provider_api::{SubscriptionResult, group_by_reason};
-use layline::types::{StrategyName, Topic};
+use layline::types::{Kline, StrategyName, Topic};
 
 /// Owns all subscription state; the server serialises calls through one lock.
 pub(crate) struct Coordinator {
@@ -29,10 +29,13 @@ impl Coordinator {
         &mut self,
         strategy_name: &StrategyName,
         topics: &HashSet<Topic>,
+        // AI TODO: Why must we provide kline history when subscribing? This is very counter intuitive. Explain to me why you make these changes.
+        kline_history: &HashMap<Topic, Vec<Kline>>,
         now: Instant,
     ) -> HashMap<Topic, SubscriptionResult> {
         let target = &self.registry.held_by(strategy_name) | topics;
-        self.apply(strategy_name, &target, topics, now).await
+        self.apply(strategy_name, &target, topics, kline_history, now)
+            .await
     }
 
     /// Makes `topics` the strategy's whole set, releasing whatever else it held. Silent unless the set changed.
@@ -50,7 +53,8 @@ impl Coordinator {
                 "{strategy_name} resubscribed with a different set: added {added_topics}, dropped {dropped_topics}"
             );
         }
-        self.apply(strategy_name, topics, topics, now).await
+        self.apply(strategy_name, topics, topics, &HashMap::new(), now)
+            .await
     }
 
     pub(crate) async fn unsubscribe(
@@ -60,13 +64,19 @@ impl Coordinator {
         now: Instant,
     ) {
         let target = &self.registry.held_by(strategy_name) - topics;
-        self.apply(strategy_name, &target, &HashSet::new(), now)
-            .await;
+        self.apply(
+            strategy_name,
+            &target,
+            &HashSet::new(),
+            &HashMap::new(),
+            now,
+        )
+        .await;
     }
 
     pub(crate) async fn expire_leases(&mut self, now: Instant) {
         for (strategy_name, held) in self.registry.expire_leases(now) {
-            self.move_topics(&strategy_name, &held, &HashSet::new())
+            self.move_topics(&strategy_name, &held, &HashSet::new(), &HashMap::new())
                 .await;
         }
     }
@@ -86,10 +96,13 @@ impl Coordinator {
         strategy_name: &StrategyName,
         target: &HashSet<Topic>,
         requested: &HashSet<Topic>,
+        kline_history: &HashMap<Topic, Vec<Kline>>,
         now: Instant,
     ) -> HashMap<Topic, SubscriptionResult> {
         let held = self.registry.held_by(strategy_name);
-        let failures = self.move_topics(strategy_name, &held, target).await;
+        let failures = self
+            .move_topics(strategy_name, &held, target, kline_history)
+            .await;
         // A held topic a new worker refused stays held, so the next request sends it again.
         let new_held = target
             .iter()
@@ -118,8 +131,12 @@ impl Coordinator {
         strategy_name: &StrategyName,
         held: &HashSet<Topic>,
         target: &HashSet<Topic>,
+        kline_history: &HashMap<Topic, Vec<Kline>>,
     ) -> HashMap<Topic, String> {
-        let failures = self.router.set_topics(strategy_name, held, target).await;
+        let failures = self
+            .router
+            .set_topics(strategy_name, held, target, kline_history)
+            .await;
         let (refused, unreleased): (HashMap<Topic, String>, HashMap<Topic, String>) = failures
             .clone()
             .into_iter()

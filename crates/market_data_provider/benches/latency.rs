@@ -19,7 +19,7 @@ use layline::provider_api::Subscription;
 use layline::shared_memory::{
     MAX_PAYLOAD_LENGTH, MarketDataReader, MarketDataWriter, SerializedMarketData,
 };
-use layline::testing::test_order_book;
+use layline::testing::{test_kline, test_order_book};
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{
     Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, OrderBook,
@@ -148,6 +148,10 @@ fn market_data(topic: Topic, sequence: u64) -> MarketData {
         }
         MarketDataType::MarkPrice => MarketData::MarkPrice(price(topic.instrument)),
         MarketDataType::IndexPrice => MarketData::IndexPrice(price(topic.instrument)),
+        MarketDataType::Kline => MarketData::Kline(test_kline(
+            topic.instrument,
+            NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
+        )),
     }
 }
 
@@ -169,6 +173,7 @@ fn write_time(data: &MarketData) -> NonZeroU64 {
         MarketData::MarkPrice(price) | MarketData::IndexPrice(price) => {
             price.latency_metric.provider_write_time_nanoseconds
         }
+        MarketData::Kline(kline) => kline.latency_metric.provider_write_time_nanoseconds,
     }
 }
 

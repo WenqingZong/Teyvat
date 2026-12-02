@@ -45,10 +45,15 @@ struct DataSnapshots {
 impl DataSnapshots {
     fn print_if_due(&mut self, data: &MarketData, now: Instant) {
         let topic = data.topic();
-        if self
-            .last_printed_at
-            .get(&topic)
-            .is_none_or(|last| now.duration_since(*last) >= SNAPSHOT_INTERVAL)
+        // AI TODO: Always print k line is only needed when you are doing local testing, it's not a business requirement. Please change it back.
+        // A completed bar is rare (one per five minutes) and every one must reach the log to check
+        // the backfill and the live feed by hand; the high-frequency topics stay one per minute.
+        let print_always = matches!(data, MarketData::Kline(_));
+        if print_always
+            || self
+                .last_printed_at
+                .get(&topic)
+                .is_none_or(|last| now.duration_since(*last) >= SNAPSHOT_INTERVAL)
         {
             info!("{topic}: {data:?}");
             self.last_printed_at.insert(topic, now);
@@ -159,7 +164,7 @@ fn run(config_path: &Path, report_interval: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::testing::{test_bbo, test_instrument, test_topic};
+    use layline::testing::{test_bbo, test_instrument, test_kline, test_topic};
     use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
 
     #[test]
@@ -186,5 +191,30 @@ mod tests {
         let due = start + SNAPSHOT_INTERVAL;
         snapshots.print_if_due(&data, due);
         assert_eq!(Some(&due), snapshots.last_printed_at.get(&topic));
+    }
+
+    #[test]
+    fn every_kline_is_printed() {
+        let topic = test_topic(
+            test_instrument(
+                Exchange::Binance,
+                Currency::Btc,
+                Currency::Usdt,
+                UnderlyingType::Perpetual,
+            ),
+            MarketDataType::Kline,
+        );
+        let kline = MarketData::Kline(test_kline(
+            topic.instrument,
+            std::num::NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
+        ));
+        let mut snapshots = DataSnapshots::default();
+        let start = Instant::now();
+        snapshots.print_if_due(&kline, start);
+        snapshots.print_if_due(&kline, start + Duration::from_secs(1));
+        assert_eq!(
+            Some(&(start + Duration::from_secs(1))),
+            snapshots.last_printed_at.get(&topic)
+        );
     }
 }

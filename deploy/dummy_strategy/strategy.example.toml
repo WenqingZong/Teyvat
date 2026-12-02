@@ -24,15 +24,19 @@ phanes_celestia_public_key = "<copied from /etc/market_data_provider/market_data
 # snapshot, so the provider needs the SBE key and the depth snapshot endpoint.
 # MARK_PRICE only exists on perpetuals; INDEX_PRICE exists on both, and a spot instrument's index
 # price comes from its perpetual's stream, so `AAPL-USDT-SPOT` uses `AAPLUSDT`, not `AAPLBUSDT`.
+# KLINE is a completed five-minute bar: the provider backfills one REST batch on /subscribe (1000
+# spot bars, 1500 perpetual bars) and then publishes each live bar once it closes. Subscribe to it
+# once at startup; /resubscribe only renews the lease and never resets the ring.
+# AI TODO: add k line for every topic here.
 [topics.Binance]
 AAPL-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
 AAPL-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "ORDER_BOOK", "TRADE"]
 AMZN-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
 AMZN-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "ORDER_BOOK", "TRADE"]
-BTC-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
-BTC-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "ORDER_BOOK", "TRADE"]
-ETH-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
-ETH-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "ORDER_BOOK", "TRADE"]
+BTC-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "KLINE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
+BTC-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "KLINE", "ORDER_BOOK", "TRADE"]
+ETH-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "KLINE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
+ETH-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "KLINE", "ORDER_BOOK", "TRADE"]
 GOOGL-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
 GOOGL-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "ORDER_BOOK", "TRADE"]
 META-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]

@@ -17,6 +17,8 @@ pub(super) const TRADE_CHANNEL: &str = "trade";
 const BOOK_TICKER_CHANNEL: &str = "bookTicker";
 const AGGREGATE_TRADE_CHANNEL: &str = "aggTrade";
 const MARK_PRICE_CHANNEL: &str = "markPrice@1s";
+/// The one interval this system trades, so `Kline` has no interval field.
+pub(super) const KLINE_CHANNEL: &str = "kline_5m";
 /// The perpetual partial-depth stream; `message.rs` matches it exactly to read whole levels.
 pub(super) const FUTURES_DEPTH_CHANNEL: &str = "depth10@100ms";
 
@@ -33,6 +35,8 @@ pub(super) fn route(topic: &Topic) -> (BinanceEndpoint, String) {
         (UnderlyingType::Spot, MarketDataType::OrderBook) => {
             (BinanceEndpoint::SpotSbe, SBE_DEPTH_CHANNEL)
         }
+        // Spot klines are JSON-only; the SBE streams do not carry them.
+        (UnderlyingType::Spot, MarketDataType::Kline) => (BinanceEndpoint::SpotJson, KLINE_CHANNEL),
         // A strategy's config never asks for this; the venue has no such stream.
         (UnderlyingType::Spot, MarketDataType::MarkPrice) => {
             unreachable!("spot has no mark price")
@@ -54,6 +58,9 @@ pub(super) fn route(topic: &Topic) -> (BinanceEndpoint, String) {
         }
         (UnderlyingType::Perpetual, MarketDataType::MarkPrice | MarketDataType::IndexPrice) => {
             (BinanceEndpoint::FuturesMarket, MARK_PRICE_CHANNEL)
+        }
+        (UnderlyingType::Perpetual, MarketDataType::Kline) => {
+            (BinanceEndpoint::FuturesMarket, KLINE_CHANNEL)
         }
     };
     // A spot instrument's index price comes from its perpetual's stream, so a stock's spot index
@@ -189,6 +196,16 @@ mod tests {
                 BinanceEndpoint::FuturesMarket,
             ),
             (
+                UnderlyingType::Spot,
+                MarketDataType::Kline,
+                BinanceEndpoint::SpotJson,
+            ),
+            (
+                UnderlyingType::Perpetual,
+                MarketDataType::Kline,
+                BinanceEndpoint::FuturesMarket,
+            ),
+            (
                 UnderlyingType::Perpetual,
                 MarketDataType::MarkPrice,
                 BinanceEndpoint::FuturesMarket,
@@ -273,6 +290,26 @@ mod tests {
         assert_eq!(
             "btcusdt@markPrice@1s",
             route(&topic(UnderlyingType::Perpetual, MarketDataType::MarkPrice)).1
+        );
+        assert_eq!(
+            "btcusdt@kline_5m",
+            route(&topic(UnderlyingType::Spot, MarketDataType::Kline)).1
+        );
+        assert_eq!(
+            "btcusdt@kline_5m",
+            route(&topic(UnderlyingType::Perpetual, MarketDataType::Kline)).1
+        );
+        assert_eq!(
+            "aaplbusdt@kline_5m",
+            route(&stock_topic(UnderlyingType::Spot, MarketDataType::Kline)).1
+        );
+        assert_eq!(
+            "aaplusdt@kline_5m",
+            route(&stock_topic(
+                UnderlyingType::Perpetual,
+                MarketDataType::Kline
+            ))
+            .1
         );
         assert_eq!(
             "btcusdt@markPrice@1s",

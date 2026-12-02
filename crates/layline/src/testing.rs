@@ -1,7 +1,7 @@
 //! Fixtures for the tests of every crate, so each test does not spell out the same instrument.
 //! Production code never calls these.
 use std::fs::{Permissions, set_permissions, write};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -12,8 +12,9 @@ use crate::noise::{StaticKey, generate_keypair};
 use crate::process_metrics::{MemoryUsage, ProcessSample, ThreadSample};
 use crate::time::get_current_timestamp_nanoseconds;
 use crate::types::{
-    Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketDataType, ORDER_BOOK_DEPTH,
-    OrderBook, Price, PriceLevel, Side, StrategyName, Subscription, Topic, Trade, UnderlyingType,
+    Bbo, Currency, Exchange, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
+    MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, StrategyName,
+    Subscription, Topic, Trade, UnderlyingType,
 };
 
 pub fn test_instrument(
@@ -115,6 +116,25 @@ pub fn test_price(instrument: Instrument) -> Price {
         exchange_time_nanoseconds: now_nanoseconds,
         latency_metric: LatencyMetric::received(now_nanoseconds),
         price: dec!(101.5),
+    }
+}
+
+pub fn test_kline(instrument: Instrument, open_time_nanoseconds: NonZeroU64) -> Kline {
+    Kline {
+        instrument,
+        exchange_time_nanoseconds: None,
+        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        open_time_nanoseconds,
+        close_time_nanoseconds: NonZeroU64::new(
+            open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
+        )
+        .expect("a bar closes after it opens"),
+        open_price: dec!(101),
+        high_price: dec!(102),
+        low_price: dec!(100),
+        close_price: dec!(101.5),
+        base_volume: dec!(3),
+        quote_volume: dec!(304.5),
     }
 }
 

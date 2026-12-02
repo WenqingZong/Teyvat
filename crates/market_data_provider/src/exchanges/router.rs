@@ -9,7 +9,7 @@ use super::websocket::TungsteniteClient;
 use super::worker::{WorkerHandle, failed_reply, spawn_worker};
 use super::{BinanceConnector, ConnectorContext, OkxConnector};
 use crate::utils::RealClock;
-use layline::types::{Exchange, StrategyName, Topic};
+use layline::types::{Exchange, Kline, StrategyName, Topic};
 
 /// Routes each topic to the worker of its exchange. A worker starts with its first topic and stops with its last.
 pub(crate) struct ExchangeRouter {
@@ -41,6 +41,7 @@ impl ExchangeRouter {
         strategy_name: &StrategyName,
         held: &HashSet<Topic>,
         target: &HashSet<Topic>,
+        kline_history: &HashMap<Topic, Vec<Kline>>,
     ) -> HashMap<Topic, String> {
         let mut held_by_exchange = group_by_exchange(held);
         let mut target_by_exchange = group_by_exchange(target);
@@ -48,12 +49,20 @@ impl ExchangeRouter {
         for exchange in Exchange::iter() {
             let held = held_by_exchange.remove(&exchange).unwrap_or_default();
             let target = target_by_exchange.remove(&exchange).unwrap_or_default();
+            let history: HashMap<Topic, Vec<Kline>> = kline_history
+                .iter()
+                .filter(|(topic, _)| topic.instrument.exchange == exchange)
+                .map(|(topic, klines)| (*topic, klines.clone()))
+                .collect();
             let running = self
                 .workers
                 .get(&exchange)
                 .is_some_and(|worker| !worker.has_stopped());
-            // A stopped worker took the strategy's rings with it, so a new one is sent the whole target.
-            if (running && held == target) || (!running && target.is_empty()) {
+            // A stopped worker took the strategy's rings with it, so a new one is sent the whole
+            // target. A nonempty history means `/subscribe` must reset and backfill again even when
+            // the strategy already holds the topic.
+            if (running && held == target && history.is_empty()) || (!running && target.is_empty())
+            {
                 continue;
             }
             if !running {
@@ -75,7 +84,7 @@ impl ExchangeRouter {
                 }
             }
             let worker = &self.workers[&exchange];
-            failures.extend(worker.set_topics(strategy_name, &target).await);
+            failures.extend(worker.set_topics(strategy_name, &target, &history).await);
         }
         failures
     }
@@ -194,7 +203,7 @@ mod tests {
         ]);
 
         let failures = router
-            .set_topics(&strategy_name, &HashSet::new(), &topics)
+            .set_topics(&strategy_name, &HashSet::new(), &topics, &HashMap::new())
             .await;
         assert!(failures.is_empty(), "{failures:?}");
         assert!(topics.iter().all(|topic| {
@@ -205,7 +214,7 @@ mod tests {
         }));
         assert!(
             router
-                .set_topics(&strategy_name, &topics, &HashSet::new())
+                .set_topics(&strategy_name, &topics, &HashSet::new(), &HashMap::new())
                 .await
                 .is_empty()
         );
@@ -223,7 +232,12 @@ mod tests {
         let okx_topics: HashSet<Topic> = okx_bbo.union(&okx_trade).copied().collect();
         assert!(
             router
-                .set_topics(&strategy_name, &HashSet::new(), &okx_topics)
+                .set_topics(
+                    &strategy_name,
+                    &HashSet::new(),
+                    &okx_topics,
+                    &HashMap::new()
+                )
                 .await
                 .is_empty()
         );
@@ -231,14 +245,14 @@ mod tests {
 
         assert!(
             router
-                .set_topics(&strategy_name, &okx_topics, &okx_trade)
+                .set_topics(&strategy_name, &okx_topics, &okx_trade, &HashMap::new())
                 .await
                 .is_empty()
         );
         assert_eq!(HashSet::from([Exchange::Okx]), running_exchanges(&router));
         assert!(
             router
-                .set_topics(&strategy_name, &okx_trade, &HashSet::new())
+                .set_topics(&strategy_name, &okx_trade, &HashSet::new(), &HashMap::new())
                 .await
                 .is_empty()
         );
@@ -247,7 +261,7 @@ mod tests {
         // Releasing from a stopped worker neither fails nor starts a new one.
         assert!(
             router
-                .set_topics(&strategy_name, &okx_bbo, &HashSet::new())
+                .set_topics(&strategy_name, &okx_bbo, &HashSet::new(), &HashMap::new())
                 .await
                 .is_empty()
         );
@@ -267,7 +281,7 @@ mod tests {
         let okx_trade = HashSet::from([topic(Exchange::Okx, MarketDataType::Trade)]);
         assert!(
             router
-                .set_topics(&strategy_name, &okx_trade, &okx_trade)
+                .set_topics(&strategy_name, &okx_trade, &okx_trade, &HashMap::new())
                 .await
                 .is_empty()
         );

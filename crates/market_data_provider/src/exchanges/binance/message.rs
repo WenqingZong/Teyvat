@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
 
+use super::kline::open_time_nanoseconds;
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
 use crate::time::milliseconds_to_nanoseconds;
 use layline::types::{
-    Bbo, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel,
-    Side, Topic, Trade,
+    Bbo, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric, MarketData, MarketDataType,
+    ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, Topic, Trade,
 };
 
 /// Futures `@trade` also reports insurance fund and ADL fills, which are not market prints.
@@ -47,6 +48,10 @@ pub(super) enum TextFrame<'a> {
         stream: Cow<'a, str>,
         data: DepthEventData,
     },
+    Kline {
+        stream: Cow<'a, str>,
+        data: KlineEventData,
+    },
     /// The venue is going down; reconnect at once.
     ServerShutdown,
 }
@@ -63,6 +68,42 @@ pub(super) struct DepthEventData {
     bids: Vec<(Decimal, Decimal)>,
     #[serde(rename = "a")]
     asks: Vec<(Decimal, Decimal)>,
+}
+
+/// A kline event's payload. Only completed bars are published; the bar still forming is ignored.
+#[derive(Deserialize)]
+pub(super) struct KlineEventData {
+    /// The venue's event time, which becomes the bar's `exchange_time_nanoseconds`.
+    #[serde(rename = "E")]
+    event_time_milliseconds: NonZeroU64,
+    #[serde(rename = "k")]
+    kline: KlinePayload,
+}
+
+#[derive(Deserialize)]
+struct KlinePayload {
+    /// The bar's opening time; the closing time is derived from it and the interval.
+    #[serde(rename = "t")]
+    open_time_milliseconds: u64,
+    #[serde(rename = "o")]
+    open_price: Decimal,
+    #[serde(rename = "h")]
+    high_price: Decimal,
+    #[serde(rename = "l")]
+    low_price: Decimal,
+    #[serde(rename = "c")]
+    close_price: Decimal,
+    #[serde(rename = "v")]
+    base_volume: Decimal,
+    #[serde(rename = "q")]
+    quote_volume: Decimal,
+    #[serde(rename = "x")]
+    is_closed: bool,
+}
+
+#[derive(Deserialize)]
+struct KlineEnvelope {
+    data: KlineEventData,
 }
 
 #[derive(Debug)]
@@ -182,6 +223,14 @@ pub(super) fn classify_text_frame(text: &str) -> Result<TextFrame<'_>> {
             data: depth_event_data(text)?,
         });
     }
+    if let Some(stream) = compact_stream(text)
+        && is_kline_stream(stream)
+    {
+        return Ok(TextFrame::Kline {
+            stream: Cow::Borrowed(stream),
+            data: kline_event_data(text)?,
+        });
+    }
     if let Some((stream, data)) = parse_compact_event(text) {
         return Ok(TextFrame::Event {
             stream: Cow::Borrowed(stream),
@@ -216,6 +265,19 @@ fn is_partial_depth_stream(stream: &str) -> bool {
     stream
         .split_once('@')
         .is_some_and(|(_, channel)| channel == FUTURES_DEPTH_CHANNEL)
+}
+
+/// A kline event carries its bar in a nested `k` object, so the flat hand-written parser declines it
+/// and this serde path reads it.
+fn is_kline_stream(stream: &str) -> bool {
+    stream
+        .split_once('@')
+        .is_some_and(|(_, channel)| channel == super::venue_stream::KLINE_CHANNEL)
+}
+
+fn kline_event_data(text: &str) -> Result<KlineEventData> {
+    let KlineEnvelope { data } = serde_json::from_str(text)?;
+    Ok(data)
 }
 
 /// A depth event's `data`, wherever the frame came from.
@@ -316,6 +378,14 @@ fn parse_with_serde(text: &str) -> Result<TextFrame<'_>> {
             data: depth_event_data(text)?,
         });
     }
+    if let Some(stream) = value.get("stream").and_then(Value::as_str)
+        && is_kline_stream(stream)
+    {
+        return Ok(TextFrame::Kline {
+            stream: Cow::Owned(stream.to_owned()),
+            data: kline_event_data(text)?,
+        });
+    }
     let envelope: Envelope = serde_json::from_str(text)?;
     match (envelope.stream, envelope.data) {
         (Some(stream), Some(data)) => Ok(TextFrame::Event { stream, data }),
@@ -396,8 +466,44 @@ pub(super) fn event_to_market_data(
             latency_metric,
             price: required(data.index_price, "i")?,
         }),
+        MarketDataType::Kline => {
+            // AI TODO: May I ask why?
+            return Err(anyhow!("a kline arrives on its own kline event"));
+        }
     };
     Ok(Some(market_data))
+}
+
+// AI TODO: Again, do not mention 5 minutes everywhere in comment.
+/// One completed five-minute bar; `None` while the bar is still forming. The venue's own close time
+/// is not stored: the interval makes it exactly the next bar's open, which strategies join on.
+pub(super) fn kline_event_to_market_data(
+    topic: Topic,
+    data: &KlineEventData,
+    received_time_nanoseconds: NonZeroU64,
+) -> Result<Option<MarketData>> {
+    if !data.kline.is_closed {
+        return Ok(None);
+    }
+    let open_time_nanoseconds = open_time_nanoseconds(data.kline.open_time_milliseconds);
+    let close_time_nanoseconds =
+        NonZeroU64::new(open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS)
+            .expect("a bar closes after it opens");
+    Ok(Some(MarketData::Kline(Kline {
+        instrument: topic.instrument,
+        exchange_time_nanoseconds: Some(milliseconds_to_nanoseconds(
+            data.event_time_milliseconds.get(),
+        )),
+        latency_metric: LatencyMetric::received(received_time_nanoseconds),
+        open_time_nanoseconds,
+        close_time_nanoseconds,
+        open_price: data.kline.open_price,
+        high_price: data.kline.high_price,
+        low_price: data.kline.low_price,
+        close_price: data.kline.close_price,
+        base_volume: data.kline.base_volume,
+        quote_volume: data.kline.quote_volume,
+    })))
 }
 
 /// A futures partial-depth event as one order book; only the top `ORDER_BOOK_DEPTH` levels are kept.
@@ -469,6 +575,8 @@ mod tests {
     const FUTURES_AGGREGATE_TRADE: &str = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1794415042275,"a":3516577516,"s":"BTCUSDT","p":"74306.60","q":"0.033","nq":"0.033","f":8256744487,"l":8256744489,"T":1794415042160,"m":true,"st":1}}"#;
     /// The mark-price stream shape from Binance's docs; `T` is the next funding time.
     const FUTURES_MARK_PRICE: &str = r#"{"stream":"btcusdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1795723910613,"s":"BTCUSDT","p":"9131.72","i":"9131.60","P":"9131.72","r":"0.00010000","T":1795724700000}}"#;
+    /// A completed five-minute bar; `t` and `T` are the venue's millisecond open and close times.
+    const SPOT_KLINE: &str = r#"{"stream":"btcusdt@kline_5m","data":{"e":"kline","E":1796203500123,"s":"BTCUSDT","k":{"t":1796203200000,"T":1796203499999,"s":"BTCUSDT","i":"5m","f":100,"L":200,"o":"59992.94","c":"59972.30","h":"60002.04","l":"59921.66","v":"19.1033","n":123,"x":true,"q":"1145492.5622174","V":"10.67047","Q":"639733.3600378","B":"0"}}}"#;
 
     fn topic(underlying_type: UnderlyingType, market_data_type: MarketDataType) -> Topic {
         Topic {
@@ -480,6 +588,16 @@ mod tests {
             },
             market_data_type,
         }
+    }
+
+    fn parse_kline(text: &str, topic: Topic) -> Result<Option<MarketData>> {
+        let TextFrame::Kline { stream, data } =
+            classify_text_frame(text).expect("the frame is expected to parse")
+        else {
+            panic!("a kline event is expected");
+        };
+        assert_eq!("btcusdt", stream.split('@').next().expect("named stream"));
+        kline_event_to_market_data(topic, &data, RECEIVED_TIME_NANOSECONDS)
     }
 
     fn parse_event(text: &str, topic: Topic) -> Result<Option<MarketData>> {
@@ -572,6 +690,61 @@ mod tests {
         assert_eq!(dec!(0.033), trade.size);
         assert_eq!(Side::Sell, trade.taker_side);
         assert_eq!(8_256_744_489, trade.sequence);
+    }
+
+    #[test]
+    fn a_completed_kline_carries_its_ohlcv_and_the_event_time() {
+        let topic = topic(UnderlyingType::Spot, MarketDataType::Kline);
+        let Some(MarketData::Kline(kline)) = parse_kline(SPOT_KLINE, topic).expect("a valid event")
+        else {
+            panic!("a kline is expected");
+        };
+        assert_eq!(topic.instrument, kline.instrument);
+        assert_eq!(
+            NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
+            kline.open_time_nanoseconds
+        );
+        assert_eq!(
+            NonZeroU64::new(1_796_203_500_000_000_000).expect("not zero"),
+            kline.close_time_nanoseconds
+        );
+        assert_eq!(
+            NonZeroU64::new(1_796_203_500_123_000_000).expect("not zero"),
+            kline
+                .exchange_time_nanoseconds
+                .expect("the event has a time")
+        );
+        assert_eq!(dec!(59992.94), kline.open_price);
+        assert_eq!(dec!(60002.04), kline.high_price);
+        assert_eq!(dec!(59921.66), kline.low_price);
+        assert_eq!(dec!(59972.30), kline.close_price);
+        assert_eq!(dec!(19.1033), kline.base_volume);
+        assert_eq!(dec!(1145492.5622174), kline.quote_volume);
+    }
+
+    #[test]
+    fn the_forming_kline_is_not_published() {
+        let forming = SPOT_KLINE.replace("\"x\":true", "\"x\":false");
+        assert!(
+            parse_kline(&forming, topic(UnderlyingType::Spot, MarketDataType::Kline))
+                .expect("a valid event")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_venue_close_time_is_not_stored_but_derived_from_the_interval() {
+        let altered = SPOT_KLINE.replace("\"T\":1796203499999", "\"T\":1");
+        let Some(MarketData::Kline(kline)) =
+            parse_kline(&altered, topic(UnderlyingType::Spot, MarketDataType::Kline))
+                .expect("a valid event")
+        else {
+            panic!("a kline is expected");
+        };
+        assert_eq!(
+            NonZeroU64::new(1_796_203_500_000_000_000).expect("not zero"),
+            kline.close_time_nanoseconds
+        );
     }
 
     #[test]

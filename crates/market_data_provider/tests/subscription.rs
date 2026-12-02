@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 use std::thread::sleep;
@@ -19,8 +20,8 @@ use layline::provider_api::{
     SUBSCRIBED_PATH, SubscribedResponse, Subscription, SubscriptionRequest, SubscriptionResponse,
     UNSUBSCRIBE_PATH,
 };
-use layline::shared_memory::MarketDataReader;
-use layline::testing::write_secret_file;
+use layline::shared_memory::{MarketDataReader, MarketDataWriter, SerializedMarketData};
+use layline::testing::{test_kline, write_secret_file};
 use layline::types::{
     Currency, Exchange, Instrument, MarketData, MarketDataType, StrategyName, Topic, UnderlyingType,
 };
@@ -57,6 +58,13 @@ fn okx_ether_spot_bbo() -> Topic {
     Topic {
         instrument: instrument(Exchange::Okx, Currency::Eth, UnderlyingType::Spot),
         market_data_type: MarketDataType::Bbo,
+    }
+}
+
+fn okx_bitcoin_spot_kline() -> Topic {
+    Topic {
+        market_data_type: MarketDataType::Kline,
+        ..okx_bitcoin_spot_bbo()
     }
 }
 
@@ -240,6 +248,53 @@ async fn strategy_receives_every_subscribed_topic_from_each_exchange() {
     .expect("strategy task is expected to not panic");
 
     assert_eq!(topics(), received);
+}
+
+/// A subscribe always resets a kline ring and backfills it, so a bar left by an earlier producer
+/// must not reach the new reader; OKX's synthetic live feed provides the bar that does.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscribing_to_klines_resets_the_ring_before_live_data() {
+    let strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
+    let directory = tempdir().expect("temp dir creation is expected to not fail");
+    let topic = okx_bitcoin_spot_kline();
+    let stale_open_time = NonZeroU64::new(1_000).expect("not zero");
+    let writer = MarketDataWriter::open(directory.path(), &strategy_name, topic.ring_key())
+        .expect("writer open is expected to not fail");
+    writer.publish(&SerializedMarketData::new(&MarketData::Kline(test_kline(
+        topic.instrument,
+        stale_open_time,
+    ))));
+    drop(writer);
+
+    let address = start_provider(directory.path(), LONG_LEASE).await;
+    spawn_blocking(move || {
+        let subscriptions: Vec<Subscription> = accepted_paths(post(
+            address,
+            SUBSCRIBE_PATH,
+            &strategy_name,
+            &HashSet::from([topic]),
+        ))
+        .into_iter()
+        .map(|(topic, path)| Subscription { topic, path })
+        .collect();
+        let market_data_reader = MarketDataReader::open(&subscriptions)
+            .expect("market_data_reader open is expected to not fail");
+        let mut open_time_option = None;
+        let deadline = Instant::now() + RECEIVE_TIMEOUT;
+        while open_time_option.is_none() && Instant::now() < deadline {
+            market_data_reader
+                .poll(|data: MarketData, _received_at_nanoseconds| {
+                    if let MarketData::Kline(kline) = data {
+                        open_time_option = Some(kline.open_time_nanoseconds);
+                    }
+                })
+                .expect("poll is expected to not fail");
+        }
+        assert_ne!(Some(stale_open_time), open_time_option);
+        assert!(open_time_option.is_some(), "a live kline is expected");
+    })
+    .await
+    .expect("strategy task is expected to not panic");
 }
 
 #[tokio::test(flavor = "multi_thread")]

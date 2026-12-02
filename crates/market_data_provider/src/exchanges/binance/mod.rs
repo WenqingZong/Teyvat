@@ -1,5 +1,6 @@
 mod endpoint;
 pub(crate) mod instrument_rules;
+pub(super) mod kline;
 mod message;
 mod sbe;
 mod spot_depth;
@@ -47,7 +48,7 @@ use layline::types::{
 };
 use message::{
     Request, Response, TextFrame, classify_text_frame, depth_event_to_order_book,
-    event_to_market_data, taker_side,
+    event_to_market_data, kline_event_to_market_data, taker_side,
 };
 use sbe::{SbeDepthDiff, SbeFrame, SbeTrades};
 use spot_depth::DepthSnapshotSource;
@@ -217,8 +218,10 @@ where
                 continue;
             }
             let clock = &self.clock;
-            let [spot_sbe, futures_public, futures_market] = self.endpoint_set.states_mut();
+            let [spot_sbe, spot_json, futures_public, futures_market] =
+                self.endpoint_set.states_mut();
             let spot_sbe_connected = spot_sbe.connection.is_connected();
+            let spot_json_connected = spot_json.connection.is_connected();
             let futures_public_connected = futures_public.connection.is_connected();
             let futures_market_connected = futures_market.connection.is_connected();
             let (endpoint, message_result, received_time_nanoseconds) = select! {
@@ -230,6 +233,9 @@ where
                 }
                 (message_result, received_time_nanoseconds) = read(spot_sbe, clock), if spot_sbe_connected => {
                     (BinanceEndpoint::SpotSbe, message_result, received_time_nanoseconds)
+                }
+                (message_result, received_time_nanoseconds) = read(spot_json, clock), if spot_json_connected => {
+                    (BinanceEndpoint::SpotJson, message_result, received_time_nanoseconds)
                 }
                 (message_result, received_time_nanoseconds) = read(futures_public, clock), if futures_public_connected => {
                     (BinanceEndpoint::FuturesPublic, message_result, received_time_nanoseconds)
@@ -560,7 +566,9 @@ where
                 name: API_KEY_HEADER,
                 value: self.sbe_api_key().await,
             }),
-            BinanceEndpoint::FuturesPublic | BinanceEndpoint::FuturesMarket => None,
+            BinanceEndpoint::SpotJson
+            | BinanceEndpoint::FuturesPublic
+            | BinanceEndpoint::FuturesMarket => None,
         };
         let url = endpoint.url(self.demo);
         self.endpoint_state_mut(endpoint)
@@ -673,6 +681,17 @@ where
                             Ok(None) => {
                                 debug!("skipping a fill that is not a market trade: {text}")
                             }
+                            Err(error) => {
+                                warn!("failed to parse {stream} from {endpoint}: {error:#}: {text}")
+                            }
+                        }
+                    }
+                }
+                Ok(TextFrame::Kline { stream, data }) => {
+                    for topic in json_topics(&self.endpoint_set, endpoint, &stream) {
+                        match kline_event_to_market_data(*topic, &data, received_time_nanoseconds) {
+                            Ok(Some(market_data)) => self.pending.push_back(market_data),
+                            Ok(None) => {}
                             Err(error) => {
                                 warn!("failed to parse {stream} from {endpoint}: {error:#}: {text}")
                             }

@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use layline::types::{Bbo, MarketData, OrderBook, Price, Trade};
+use layline::types::{Bbo, Kline, MarketData, OrderBook, Price, Trade};
 
 pub trait Strategy {
     fn on_bbo(&mut self, bbo: &Bbo, received_at_nanoseconds: NonZeroU64);
@@ -15,6 +15,8 @@ pub trait Strategy {
 
     fn on_index_price(&mut self, price: &Price, received_at_nanoseconds: NonZeroU64);
 
+    fn on_kline(&mut self, kline: &Kline, received_at_nanoseconds: NonZeroU64);
+
     fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
         match data {
             MarketData::Bbo(bbo) => self.on_bbo(bbo, received_at_nanoseconds),
@@ -27,6 +29,7 @@ pub trait Strategy {
             }
             MarketData::MarkPrice(price) => self.on_mark_price(price, received_at_nanoseconds),
             MarketData::IndexPrice(price) => self.on_index_price(price, received_at_nanoseconds),
+            MarketData::Kline(kline) => self.on_kline(kline, received_at_nanoseconds),
         }
     }
 }
@@ -36,7 +39,7 @@ mod tests {
     use rust_decimal::{Decimal, dec};
 
     use super::*;
-    use layline::testing::{test_order_book, test_price, test_trade};
+    use layline::testing::{test_kline, test_order_book, test_price, test_trade};
     use layline::time::get_current_timestamp_nanoseconds;
     use layline::types::{Currency, Exchange, Instrument, LatencyMetric, Side, UnderlyingType};
 
@@ -48,6 +51,7 @@ mod tests {
         order_book_sequences: Vec<u64>,
         mark_prices: Vec<Decimal>,
         index_prices: Vec<Decimal>,
+        kline_open_times: Vec<NonZeroU64>,
     }
 
     impl Strategy for Recorder {
@@ -73,6 +77,10 @@ mod tests {
 
         fn on_index_price(&mut self, price: &Price, _received_at_nanoseconds: NonZeroU64) {
             self.index_prices.push(price.price);
+        }
+
+        fn on_kline(&mut self, kline: &Kline, _received_at_nanoseconds: NonZeroU64) {
+            self.kline_open_times.push(kline.open_time_nanoseconds);
         }
     }
 
@@ -119,11 +127,20 @@ mod tests {
         recorder.on_market_data(&mark_price, now_nanoseconds);
         let index_price = MarketData::IndexPrice(test_price(instrument()));
         recorder.on_market_data(&index_price, now_nanoseconds);
+        let kline = MarketData::Kline(test_kline(
+            instrument(),
+            NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
+        ));
+        recorder.on_market_data(&kline, now_nanoseconds);
         assert_eq!(vec![1], recorder.bbo_sequences);
         assert_eq!(vec![2], recorder.trade_sequences);
         assert_eq!(vec![3], recorder.aggregate_trade_sequences);
         assert_eq!(vec![4], recorder.order_book_sequences);
         assert_eq!(vec![dec!(101.5)], recorder.mark_prices);
         assert_eq!(vec![dec!(101.5)], recorder.index_prices);
+        assert_eq!(
+            vec![NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero")],
+            recorder.kline_open_times
+        );
     }
 }

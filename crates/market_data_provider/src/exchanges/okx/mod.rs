@@ -79,6 +79,10 @@ mod tests {
                 instrument: instrument(UnderlyingType::Spot),
                 market_data_type: MarketDataType::IndexPrice,
             },
+            Topic {
+                instrument: instrument(UnderlyingType::Perpetual),
+                market_data_type: MarketDataType::Kline,
+            },
         ]);
         let mut connector = OkxConnector::new();
         connector
