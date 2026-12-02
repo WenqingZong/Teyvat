@@ -727,7 +727,7 @@ where
                     ask_size: best_bid_ask.ask_size,
                     bid_price: best_bid_ask.bid_price,
                     bid_size: best_bid_ask.bid_size,
-                    sequence: best_bid_ask.update_id as usize,
+                    sequence: best_bid_ask.update_id,
                 }));
             }
             Ok(SbeFrame::Trades(trades)) => {
@@ -755,7 +755,7 @@ where
                                 price: trade.price,
                                 size: trade.size,
                                 taker_side: taker_side(trade.buyer_is_maker),
-                                sequence: trade.id as usize,
+                                sequence: trade.id,
                             })),
                             Err(error) => {
                                 let symbol = trades.symbol;
@@ -927,7 +927,7 @@ fn merge_trades(
         price: average.price().context("no fill of nonzero size")?,
         size: average.size(),
         taker_side: taker_side_option.context("no fills")?,
-        sequence: last_trade_id_option.context("no fills")? as usize,
+        sequence: last_trade_id_option.context("no fills")?,
     })
 }
 
@@ -1885,7 +1885,7 @@ mod tests {
             vec![spot_trade(), spot_trade(), spot_aggregate_trade()],
             topics_of(&produced)
         );
-        let fills: Vec<(usize, Decimal, Decimal)> = produced[..2]
+        let fills: Vec<(u64, Decimal, Decimal)> = produced[..2]
             .iter()
             .map(expect_trade)
             .map(|trade| (trade.sequence, trade.price, trade.size))

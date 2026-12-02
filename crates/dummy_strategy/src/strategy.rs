@@ -42,10 +42,10 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder {
-        bbo_sequences: Vec<usize>,
-        trade_sequences: Vec<usize>,
-        aggregate_trade_sequences: Vec<usize>,
-        order_book_sequences: Vec<usize>,
+        bbo_sequences: Vec<u64>,
+        trade_sequences: Vec<u64>,
+        aggregate_trade_sequences: Vec<u64>,
+        order_book_sequences: Vec<u64>,
         mark_prices: Vec<Decimal>,
         index_prices: Vec<Decimal>,
     }

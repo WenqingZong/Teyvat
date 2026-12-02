@@ -16,5 +16,5 @@ pub struct Trade {
     #[rkyv(with = RkyvDecimal)]
     pub size: Decimal,
     pub taker_side: Side,
-    pub sequence: usize,
+    pub sequence: u64,
 }

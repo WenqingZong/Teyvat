@@ -348,7 +348,7 @@ pub(super) fn event_to_market_data(
             ask_size: required(data.ask_size, "A")?,
             bid_price: required(data.bid_price, "b")?,
             bid_size: required(data.bid_size, "B")?,
-            sequence: required(data.update_id, "u")? as usize,
+            sequence: required(data.update_id, "u")?,
         }),
         MarketDataType::Trade => {
             if data.order_type.as_deref() != Some(MARKET_ORDER_TYPE) {
@@ -361,7 +361,7 @@ pub(super) fn event_to_market_data(
                 price: required(data.price, "p")?,
                 size: required(data.size, "q")?,
                 taker_side: taker_side(required(data.buyer_is_maker, "m")?),
-                sequence: required(data.trade_id, "t")? as usize,
+                sequence: required(data.trade_id, "t")?,
             })
         }
         // Binance aggregates only market trades, so no order type is checked.
@@ -372,7 +372,7 @@ pub(super) fn event_to_market_data(
             price: required(data.price, "p")?,
             size: required(data.size, "q")?,
             taker_side: taker_side(required(data.buyer_is_maker, "m")?),
-            sequence: required(data.last_trade_id, "l")? as usize,
+            sequence: required(data.last_trade_id, "l")?,
         }),
         MarketDataType::OrderBook => {
             return Err(anyhow!("an order book arrives on its own depth event"));
@@ -419,8 +419,7 @@ pub(super) fn depth_event_to_order_book(
         ask_levels,
         bid_count,
         ask_count,
-        // Development, tests and production are all 64-bit, where every u64 id is a usize.
-        sequence: data.last_update_id as usize,
+        sequence: data.last_update_id,
     }
 }
 

@@ -149,10 +149,10 @@ mod tests {
 
     #[derive(Default)]
     struct Collector {
-        bbo_sequences: Vec<usize>,
-        trade_sequences: Vec<usize>,
-        aggregate_trade_sequences: Vec<usize>,
-        order_book_sequences: Vec<usize>,
+        bbo_sequences: Vec<u64>,
+        trade_sequences: Vec<u64>,
+        aggregate_trade_sequences: Vec<u64>,
+        order_book_sequences: Vec<u64>,
         mark_prices: Vec<Decimal>,
         index_prices: Vec<Decimal>,
     }
@@ -207,19 +207,19 @@ mod tests {
             .expect("market_data_reader open is expected to not fail")
     }
 
-    fn bbo(sequence: usize) -> MarketData {
+    fn bbo(sequence: u64) -> MarketData {
         MarketData::Bbo(test_bbo(instrument(), sequence))
     }
 
-    fn trade(sequence: usize) -> MarketData {
+    fn trade(sequence: u64) -> MarketData {
         MarketData::Trade(test_trade(instrument(), sequence))
     }
 
-    fn aggregate_trade(sequence: usize) -> MarketData {
+    fn aggregate_trade(sequence: u64) -> MarketData {
         MarketData::AggregateTrade(test_trade(instrument(), sequence))
     }
 
-    fn order_book(sequence: usize) -> MarketData {
+    fn order_book(sequence: u64) -> MarketData {
         MarketData::OrderBook(test_order_book(instrument(), sequence))
     }
 
@@ -240,7 +240,7 @@ mod tests {
         )
     }
 
-    fn ether_bbo(sequence: usize) -> MarketData {
+    fn ether_bbo(sequence: u64) -> MarketData {
         MarketData::Bbo(test_bbo(ether_instrument(), sequence))
     }
 
@@ -289,6 +289,36 @@ mod tests {
         assert_eq!(vec![9], collector.trade_sequences);
         assert_eq!(vec![10], collector.aggregate_trade_sequences);
         assert_eq!(vec![11], collector.order_book_sequences);
+    }
+
+    /// Binance's futures ids passed 2^32; the ring must carry them whole. `usize` does not: rkyv
+    /// archives it as a 32-bit integer without the `pointer_width_64` feature, which truncated
+    /// every sequence to its low 32 bits.
+    #[test]
+    fn sequences_above_u32_survive_the_ring() {
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let bbo_subscription = subscription(&directory, MarketDataType::Bbo);
+        let trade_subscription = subscription(&directory, MarketDataType::Trade);
+        let order_book_subscription = subscription(&directory, MarketDataType::OrderBook);
+        let bbo_writer = writer(&directory, MarketDataType::Bbo);
+        let trade_writer = writer(&directory, MarketDataType::Trade);
+        let order_book_writer = writer(&directory, MarketDataType::OrderBook);
+        let market_data_reader = market_data_reader(&[
+            bbo_subscription,
+            trade_subscription,
+            order_book_subscription,
+        ]);
+        let mut collector = Collector::default();
+        let above_u32 = u64::from(u32::MAX) + 1;
+
+        publish(&bbo_writer, bbo(above_u32));
+        publish(&trade_writer, trade(above_u32 + 1));
+        publish(&order_book_writer, order_book(above_u32 + 2));
+
+        assert_eq!(3, poll(&market_data_reader, &mut collector));
+        assert_eq!(vec![above_u32], collector.bbo_sequences);
+        assert_eq!(vec![above_u32 + 1], collector.trade_sequences);
+        assert_eq!(vec![above_u32 + 2], collector.order_book_sequences);
     }
 
     #[test]
@@ -439,7 +469,8 @@ mod tests {
         let market_data_reader = market_data_reader(slice::from_ref(&subscription));
         let mut collector = Collector::default();
 
-        let lapping_count = RING_CAPACITY / size_of::<Bbo>() * 2;
+        let lapping_count = u64::try_from(RING_CAPACITY / size_of::<Bbo>() * 2)
+            .expect("a ring's frame count fits u64");
         for sequence in 0..lapping_count {
             publish(&writer, bbo(sequence));
         }
