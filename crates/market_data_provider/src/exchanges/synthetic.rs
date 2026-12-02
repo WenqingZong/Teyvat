@@ -22,7 +22,7 @@ pub(super) struct SyntheticFeed {
     subscriptions: Vec<Topic>,
     pending: VecDeque<MarketData>,
     ticker: Interval,
-    sequence: usize,
+    sequence: u64,
 }
 
 impl SyntheticFeed {
@@ -68,7 +68,7 @@ impl SyntheticFeed {
 }
 
 /// Prices and sizes sit on the dummy trading rule's grid, as a venue's would.
-fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: usize) -> MarketData {
+fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) -> MarketData {
     let ask_price = SYNTHETIC_BID_PRICE + TICK_SIZE;
     let size = SYNTHETIC_LOTS * LOT_SIZE;
     match topic.market_data_type {

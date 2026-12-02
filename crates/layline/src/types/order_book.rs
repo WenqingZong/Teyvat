@@ -44,7 +44,7 @@ pub struct OrderBook {
     pub ask_levels: [PriceLevel; ORDER_BOOK_DEPTH as usize],
     pub bid_count: u8,
     pub ask_count: u8,
-    pub sequence: usize,
+    pub sequence: u64,
 }
 
 impl OrderBook {

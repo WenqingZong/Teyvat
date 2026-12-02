@@ -193,7 +193,7 @@ impl OrderBookState {
             ask_levels,
             bid_count,
             ask_count,
-            sequence: self.last_sequence as usize,
+            sequence: self.last_sequence,
         }
     }
 }

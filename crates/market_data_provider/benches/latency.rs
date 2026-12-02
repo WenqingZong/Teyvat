@@ -102,7 +102,7 @@ fn bbo_and_trade_topics() -> [Topic; 2] {
     })
 }
 
-fn bbo(instrument: Instrument, sequence: usize) -> Bbo {
+fn bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
@@ -124,7 +124,7 @@ fn price(instrument: Instrument) -> Price {
     }
 }
 
-fn trade(instrument: Instrument, sequence: usize) -> Trade {
+fn trade(instrument: Instrument, sequence: u64) -> Trade {
     Trade {
         instrument,
         exchange_time_nanoseconds: None,
@@ -136,7 +136,7 @@ fn trade(instrument: Instrument, sequence: usize) -> Trade {
     }
 }
 
-fn market_data(topic: Topic, sequence: usize) -> MarketData {
+fn market_data(topic: Topic, sequence: u64) -> MarketData {
     match topic.market_data_type {
         MarketDataType::Bbo => MarketData::Bbo(bbo(topic.instrument, sequence)),
         MarketDataType::Trade => MarketData::Trade(trade(topic.instrument, sequence)),
@@ -333,8 +333,8 @@ fn deliver(writer: &MarketDataWriter, subscription: &Subscription, iterations: u
             }
         });
         reader_ready.wait();
-        for (sequence, delivered) in (1..=iterations).enumerate() {
-            publish(writer, &market_data(subscription.topic, sequence));
+        for delivered in 1..=iterations {
+            publish(writer, &market_data(subscription.topic, delivered));
             while acknowledged.load(Ordering::Acquire) < delivered {
                 spin_loop();
             }

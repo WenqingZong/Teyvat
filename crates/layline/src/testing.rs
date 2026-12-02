@@ -83,7 +83,7 @@ pub fn test_process_sample() -> ProcessSample {
     }
 }
 
-pub fn test_bbo(instrument: Instrument, sequence: usize) -> Bbo {
+pub fn test_bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
@@ -96,7 +96,7 @@ pub fn test_bbo(instrument: Instrument, sequence: usize) -> Bbo {
     }
 }
 
-pub fn test_trade(instrument: Instrument, sequence: usize) -> Trade {
+pub fn test_trade(instrument: Instrument, sequence: u64) -> Trade {
     Trade {
         instrument,
         exchange_time_nanoseconds: None,
@@ -118,7 +118,7 @@ pub fn test_price(instrument: Instrument) -> Price {
     }
 }
 
-pub fn test_order_book(instrument: Instrument, sequence: usize) -> OrderBook {
+pub fn test_order_book(instrument: Instrument, sequence: u64) -> OrderBook {
     let mut bid_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
     let mut ask_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
     for (index, level) in bid_levels.iter_mut().enumerate() {

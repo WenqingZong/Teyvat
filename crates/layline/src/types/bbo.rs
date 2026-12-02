@@ -19,5 +19,5 @@ pub struct Bbo {
     pub bid_price: Decimal,
     #[rkyv(with = RkyvDecimal)]
     pub bid_size: Decimal,
-    pub sequence: usize,
+    pub sequence: u64,
 }
