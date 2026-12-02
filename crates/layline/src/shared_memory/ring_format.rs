@@ -20,7 +20,8 @@
 //!        |          |               |     Trade, 4    |                                     |
 //!        |          |               |     OrderBook,  |                                     |
 //!        |          |               |     5 MarkPrice,|                                     |
-//!        |          |               |     6 IndexPrice|                                     |
+//!        |          |               |     6 IndexPrice,                                    |
+//!        |          |               |     7 Kline)    |                                    |
 //!        +----------+---------------+-----------------+-------------------------------------+
 //!
 //! data: one frame per message, 8-byte aligned; a frame that would cross the end is preceded by a padding frame.
@@ -91,6 +92,7 @@ mod tests {
             MarketDataType::OrderBook,
             MarketDataType::MarkPrice,
             MarketDataType::IndexPrice,
+            MarketDataType::Kline,
         ] {
             let mut metadata = [0; METADATA_BUFFER_SIZE];
             write_metadata(&mut metadata, market_data_type);

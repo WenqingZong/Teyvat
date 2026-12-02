@@ -32,6 +32,10 @@ pub enum MarketDataType {
     /// The underlying index a mark price is computed from; a spot instrument's index comes from its
     /// perpetual's mark-price stream.
     IndexPrice = 6,
+    /// One completed k line; `Kline` defines the interval.
+    #[serde(rename = "K_LINE")]
+    #[strum(serialize = "K_LINE")]
+    Kline = 7,
 }
 
 #[cfg(test)]
@@ -63,6 +67,16 @@ mod tests {
         assert_eq!(
             MarketDataType::IndexPrice,
             serde_json::from_str::<MarketDataType>("\"INDEX_PRICE\"")
+                .expect("deserialization is expected to not fail")
+        );
+    }
+
+    #[test]
+    fn kline_is_spelled_with_an_underscore() {
+        assert_eq!("K_LINE", MarketDataType::Kline.to_string());
+        assert_eq!(
+            MarketDataType::Kline,
+            serde_json::from_str::<MarketDataType>("\"K_LINE\"")
                 .expect("deserialization is expected to not fail")
         );
     }

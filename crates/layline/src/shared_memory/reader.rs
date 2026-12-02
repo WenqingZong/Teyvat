@@ -13,7 +13,7 @@ use super::MAX_PAYLOAD_LENGTH;
 use super::ring_format::{METADATA_RANGE, RING_FILE_LENGTH, read_market_data_type};
 use crate::time::get_current_timestamp_nanoseconds;
 use crate::types::Subscription;
-use crate::types::{Bbo, MarketData, MarketDataType, OrderBook, Price, Trade};
+use crate::types::{Bbo, Kline, MarketData, MarketDataType, OrderBook, Price, Trade};
 
 // rkyv requires the archived bytes to be aligned.
 #[repr(C, align(16))]
@@ -54,6 +54,14 @@ impl RingReader {
             "{displayed_path} holds {actual_market_data_type}, expected {expected_market_data_type}"
         );
         let reader = RingBuffer::new(memory_map.as_ref()).into_reader();
+        // A Kline ring is reset before its history is written, and the strategy opens its reader
+        // after `/subscribe` answers, so it must start at 0 to still see that history. Every other
+        // ring continues from the producer's current position.
+        let reader = if expected_market_data_type == MarketDataType::Kline {
+            reader.with_initial_position(0)
+        } else {
+            reader
+        };
         Ok(Self {
             path: path.clone(),
             market_data_type: expected_market_data_type,
@@ -104,6 +112,9 @@ impl RingReader {
                 }
                 MarketDataType::IndexPrice => {
                     MarketData::IndexPrice(rkyv::from_bytes::<Price, RkyvError>(payload)?)
+                }
+                MarketDataType::Kline => {
+                    MarketData::Kline(rkyv::from_bytes::<Kline, RkyvError>(payload)?)
                 }
             };
             on_data(data, received_at_nanoseconds);

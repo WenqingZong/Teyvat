@@ -8,7 +8,7 @@
 | [`database.md`](database.md) | 数据库：ClickHouse 表设计、回测数据读取、研究行情采集 |
 | [`latency.md`](latency.md) | 延迟：本地、Osaka、Tokyo 三处实测对比，ring 预映射、绑核等提速方向 |
 | [`market_data_provider.md`](market_data_provider.md) | 行情服务：Coindesk 检查、订阅持久化、OKX、替换 bcast（长远） |
-| [`kline.md`](kline.md) | K 线订阅与历史回填：5m、`/subscribe` 触发 REST、左闭右开时间、策略 buffer |
+| [`kline.md`](kline.md) | 策略侧 K 线 buffer（provider 侧订阅、回填和 ring 已实现） |
 
 ## 部署后的手工步骤
 

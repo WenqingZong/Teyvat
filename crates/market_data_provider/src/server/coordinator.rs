@@ -7,7 +7,7 @@ use super::format_topics;
 use super::registry::SubscriptionRegistry;
 use crate::exchanges::ExchangeRouter;
 use layline::provider_api::{SubscriptionResult, group_by_reason};
-use layline::types::{StrategyName, Topic};
+use layline::types::{Exchange, Kline, StrategyName, Topic};
 
 /// Owns all subscription state; the server serialises calls through one lock.
 pub(crate) struct Coordinator {
@@ -25,6 +25,7 @@ impl Coordinator {
         }
     }
 
+    /// Installs `topics`; k line history is written beforehand by `backfill_klines`.
     pub(crate) async fn subscribe(
         &mut self,
         strategy_name: &StrategyName,
@@ -33,6 +34,42 @@ impl Coordinator {
     ) -> HashMap<Topic, SubscriptionResult> {
         let target = &self.registry.held_by(strategy_name) | topics;
         self.apply(strategy_name, &target, topics, now).await
+    }
+
+    /// Resets the strategy's k line rings and writes the history `/subscribe` fetched. It runs
+    /// before the subscription changes state, so a failed backfill is answered without installing a
+    /// topic whose ring is incomplete.
+    pub(crate) async fn backfill_klines(
+        &mut self,
+        strategy_name: &StrategyName,
+        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
+    ) -> HashMap<Topic, String> {
+        let mut klines_by_exchange: HashMap<Exchange, HashMap<Topic, Vec<Kline>>> = HashMap::new();
+        for (topic, klines) in klines_by_topic {
+            klines_by_exchange
+                .entry(topic.instrument.exchange)
+                .or_default()
+                .insert(*topic, klines.clone());
+        }
+        let mut failures = HashMap::new();
+        for (exchange, klines) in klines_by_exchange {
+            let topics: HashSet<Topic> = klines.keys().copied().collect();
+            let worker = match self.router.ensure_worker(exchange) {
+                Ok(worker) => worker,
+                Err(reason) => {
+                    for topic in topics {
+                        failures.insert(topic, reason.clone());
+                    }
+                    continue;
+                }
+            };
+            failures.extend(worker.backfill_klines(strategy_name, &klines).await);
+        }
+        for (reason, topics) in group_by_reason(&failures) {
+            let formatted_topics = format_topics(&topics);
+            warn!("failed to backfill {formatted_topics} of {strategy_name}: {reason}");
+        }
+        failures
     }
 
     /// Makes `topics` the strategy's whole set, releasing whatever else it held. Silent unless the set changed.

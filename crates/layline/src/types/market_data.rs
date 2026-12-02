@@ -1,4 +1,4 @@
-use crate::types::{Bbo, MarketDataType, OrderBook, Price, Topic, Trade};
+use crate::types::{Bbo, Kline, MarketDataType, OrderBook, Price, Topic, Trade};
 
 // Deliberately inline: boxing the order book would add an allocation on the market data path. The
 // enum is about 700 bytes; revisit if the latency benches show the copies matter.
@@ -12,6 +12,7 @@ pub enum MarketData {
     OrderBook(OrderBook),
     MarkPrice(Price),
     IndexPrice(Price),
+    Kline(Kline),
 }
 
 impl MarketData {
@@ -40,6 +41,10 @@ impl MarketData {
             MarketData::IndexPrice(price) => Topic {
                 instrument: price.instrument,
                 market_data_type: MarketDataType::IndexPrice,
+            },
+            MarketData::Kline(kline) => Topic {
+                instrument: kline.instrument,
+                market_data_type: MarketDataType::Kline,
             },
         }
     }

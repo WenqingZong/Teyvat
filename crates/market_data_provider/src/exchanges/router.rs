@@ -52,32 +52,41 @@ impl ExchangeRouter {
                 .workers
                 .get(&exchange)
                 .is_some_and(|worker| !worker.has_stopped());
-            // A stopped worker took the strategy's rings with it, so a new one is sent the whole target.
+            // A stopped worker took the strategy's rings with it, so a new one is sent the whole
+            // target.
             if (running && held == target) || (!running && target.is_empty()) {
                 continue;
             }
-            if !running {
-                match spawn_exchange_worker(
-                    exchange,
-                    &self.root_directory,
-                    self.demo,
-                    &self.context,
-                ) {
-                    Ok(worker) => {
-                        self.workers.insert(exchange, worker);
-                    }
-                    Err(error) => {
-                        self.workers.remove(&exchange);
-                        let reason = format!("failed to start {exchange} worker: {error:#}");
-                        failures.extend(failed_reply(&target, &reason));
-                        continue;
-                    }
+            let worker = match self.ensure_worker(exchange) {
+                Ok(worker) => worker,
+                Err(reason) => {
+                    failures.extend(failed_reply(&target, &reason));
+                    continue;
                 }
-            }
-            let worker = &self.workers[&exchange];
+            };
             failures.extend(worker.set_topics(strategy_name, &target).await);
         }
         failures
+    }
+
+    /// Returns the exchange's running worker, starting one if it is not running.
+    pub(crate) fn ensure_worker(&mut self, exchange: Exchange) -> Result<&WorkerHandle, String> {
+        let running = self
+            .workers
+            .get(&exchange)
+            .is_some_and(|worker| !worker.has_stopped());
+        if !running {
+            match spawn_exchange_worker(exchange, &self.root_directory, self.demo, &self.context) {
+                Ok(worker) => {
+                    self.workers.insert(exchange, worker);
+                }
+                Err(error) => {
+                    self.workers.remove(&exchange);
+                    return Err(format!("failed to start {exchange} worker: {error:#}"));
+                }
+            }
+        }
+        Ok(&self.workers[&exchange])
     }
 }
 

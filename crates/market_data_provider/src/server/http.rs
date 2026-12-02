@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use super::coordinator::Coordinator;
 use super::format_topics;
-use crate::exchanges::{connected_apis, fetch_instrument_rules};
+use crate::exchanges::{connected_apis, fetch_instrument_rules, fetch_klines};
 use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::provider_api::{
@@ -24,7 +24,7 @@ use layline::provider_api::{
 use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
 use layline::time::server_time;
-use layline::types::{Instrument, InstrumentRules, Topic};
+use layline::types::{Instrument, InstrumentRules, Kline, MarketDataType, Topic};
 
 /// How long a fetched rule is trusted. Every strategy resubscribes every ten seconds, so the first
 /// request after this period refreshes every rule the provider holds; the requests in between fetch
@@ -171,10 +171,21 @@ async fn subscribe(
     );
     validate(&request, state.demo)?;
     fetch_needed_instrument_rules(&state, &request.topics).await?;
-    let results = state
-        .coordinator
-        .lock()
-        .await
+    let kline_history = fetch_kline_history(&state, &request.topics).await?;
+    let mut coordinator = state.coordinator.lock().await;
+    let backfill_failures = coordinator
+        .backfill_klines(&request.strategy_name, &kline_history)
+        .await;
+    if !backfill_failures.is_empty() {
+        let reason = backfill_failures
+            .into_values()
+            .next()
+            .expect("a nonempty failure map has a reason");
+        let reason = format!("failed to prepare the k line history: {reason}");
+        warn!("{reason}");
+        return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
+    }
+    let results = coordinator
         .subscribe(&request.strategy_name, &request.topics, Instant::now())
         .await;
     Ok(respond(&state, results))
@@ -273,6 +284,47 @@ async fn fetch_needed_instrument_rules(
     };
     state.cached_rules_mut().store(fetched, stale);
     Ok(())
+}
+
+/// Fetches the history of every kline topic in the request, before any state changes, so a failed
+/// backfill answers 503 and the strategy retries instead of reading a half-written ring. The REST
+/// calls stay on this task, never in a worker's hot loop.
+async fn fetch_kline_history(
+    state: &ServerState,
+    topics: &HashSet<Topic>,
+) -> Result<HashMap<Topic, Vec<Kline>>, Rejection> {
+    let kline_topics: Vec<Topic> = topics
+        .iter()
+        .filter(|topic| topic.market_data_type == MarketDataType::Kline)
+        .copied()
+        .collect();
+    if kline_topics.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let instruments: HashSet<Instrument> =
+        kline_topics.iter().map(|topic| topic.instrument).collect();
+    let klines = match fetch_klines(&state.rest_client, state.demo, &instruments).await {
+        Ok(klines) => klines,
+        Err(error) => {
+            let reason = format!("failed to fetch the kline history: {error:#}");
+            warn!("{reason}");
+            return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
+        }
+    };
+    let mut by_instrument: HashMap<Instrument, Vec<Kline>> = HashMap::new();
+    for kline in klines {
+        by_instrument
+            .entry(kline.instrument)
+            .or_default()
+            .push(kline);
+    }
+    Ok(kline_topics
+        .into_iter()
+        .map(|topic| {
+            let klines = by_instrument.remove(&topic.instrument).unwrap_or_default();
+            (topic, klines)
+        })
+        .collect())
 }
 
 /// Keys the outcomes by instrument, next to the instrument's rule, which the response carries once

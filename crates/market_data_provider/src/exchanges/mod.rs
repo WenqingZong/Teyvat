@@ -17,7 +17,7 @@ use layline::bark::Notifier;
 use layline::rate_limit::FixedWindow;
 use layline::rest::{HostBudget, RestClient};
 use layline::types::{ConnectedApi, ConnectedApis};
-use layline::types::{Exchange, Instrument, InstrumentRules, MarketData, Topic};
+use layline::types::{Exchange, Instrument, InstrumentRules, Kline, MarketData, Topic};
 use okx::OkxConnector;
 pub(crate) use router::ExchangeRouter;
 
@@ -46,6 +46,31 @@ pub(crate) async fn fetch_instrument_rules(
         rules.extend(fetched.with_context(|| format!("failed to fetch the {exchange} rules"))?);
     }
     Ok(rules)
+}
+
+/// Fetches the completed k lines of `instruments`, oldest first per instrument. One request per
+/// instrument: the venue's batch limit is the whole history this provider keeps.
+pub(crate) async fn fetch_klines(
+    rest: &RestClient<FixedWindow>,
+    demo: bool,
+    instruments: &HashSet<Instrument>,
+) -> Result<Vec<Kline>> {
+    let mut instruments_by_exchange: HashMap<Exchange, HashSet<Instrument>> = HashMap::new();
+    for instrument in instruments {
+        instruments_by_exchange
+            .entry(instrument.exchange)
+            .or_default()
+            .insert(*instrument);
+    }
+    let mut klines = Vec::new();
+    for (exchange, instruments) in instruments_by_exchange {
+        let fetched = match exchange {
+            Exchange::Binance => binance::kline::fetch_klines(rest, demo, &instruments).await,
+            Exchange::Okx => Ok(Vec::new()),
+        };
+        klines.extend(fetched.with_context(|| format!("failed to fetch the {exchange} klines"))?);
+    }
+    Ok(klines)
 }
 
 /// What every connector may need besides its venue; each worker gets its own clone.
