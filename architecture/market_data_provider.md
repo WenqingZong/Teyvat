@@ -57,7 +57,7 @@ Binance 的永续 `@markPrice@1s` 一条事件同时带 `p`（mark price）和 `
 - **ring**：`MarketDataType::Kline`（拼写 `K_LINE`）走和别的类型相同的 `RingKey`，路径是 `{root}/{strategy}/{exchange}/{SPOT|PERP}/K_LINE.dat`。一个 ring 里可以有多条 instrument 的 K 线，策略按 `instrument` 分 buffer。
 - **实时**：现货走 JSON `wss://stream.binance.com:9443/stream`（demo 是 `demo-stream.binance.com`）的 `<symbol>@kline_5m`，因为 SBE 流没有 K 线；永续走 `/market/stream` 的同名流。`exchange_time_nanoseconds` 取事件时间 `E`。`SpotJson` 是为此新增的 endpoint，Spot SBE 不变。
 - **REST 回填**：`/subscribe` 的 HTTP handler 在改任何状态之前，对请求里的每个 K 线 instrument 发一次 `klines`：现货 `limit=1000`、权重 2；永续 `limit=1500`、权重 10，都走 `layline::rest::Client` 的 host 预算。只取一次批量上限，不分页、不回溯到上市第一天。任何一个 instrument 失败就回 503，让策略重试，不留下半写的 ring。
-- **写入顺序**：handler 拿到历史后，先在同一把 coordinator 锁里调用 `backfill_klines`，由 router 把 `<topic, Vec<Kline>>` 作为独立命令交给 worker；worker 对每个 K 线 **ring** 只重置一次，然后按 `open_time` 升序写入该 ring 上所有 instrument 的历史。随后才调用普通的 `subscribe` 安装 topic、打开实时流。backfill 是独立于订阅的一步，所以 `subscribe` 的签名只包含策略和 topic。ring 生产者位置从 0 开始，所以 `/subscribe` 返回后策略打开的 K 线 reader（`with_initial_position(0)`）一定读得到历史。历史只写新订阅策略自己的 ring，已有策略不受影响。
+- **写入顺序**：handler 拿到历史后，先在同一把 coordinator 锁里调用 `backfill_klines`；coordinator 按交易所分组，通过 router 取到对应的 worker，再把 `<topic, Vec<Kline>>` 作为独立命令交给它。worker 对每个 K 线 **ring** 只重置一次，然后按 `open_time` 升序写入该 ring 上所有 instrument 的历史。随后才调用普通的 `subscribe` 安装 topic、打开实时流。backfill 是独立于订阅的一步，所以 `subscribe` 的签名只包含策略和 topic。ring 生产者位置从 0 开始，所以 `/subscribe` 返回后策略打开的 K 线 reader（`with_initial_position(0)`）一定读得到历史。历史只写新订阅策略自己的 ring，已有策略不受影响。
 - **`/subscribe` 与 `/resubscribe`**：`/subscribe` 对 K 线永远触发回填和 ring 重置，即使 provider 还持有该策略的旧 topic（策略崩溃后 30 秒租约内的重启走同一逻辑）。`/resubscribe` 只续租，不拉历史、不重置 ring；provider 重启后策略继续用原来的映射和位置读。运行中只新增非 K 线 topic 时，请求里不要带已有的 K 线 topic，否则会被当成重新订阅。
 
 ## 运行与基准测试

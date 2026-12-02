@@ -9,7 +9,7 @@ use super::websocket::TungsteniteClient;
 use super::worker::{WorkerHandle, failed_reply, spawn_worker};
 use super::{BinanceConnector, ConnectorContext, OkxConnector};
 use crate::utils::RealClock;
-use layline::types::{Exchange, Kline, StrategyName, Topic};
+use layline::types::{Exchange, StrategyName, Topic};
 
 /// Routes each topic to the worker of its exchange. A worker starts with its first topic and stops with its last.
 pub(crate) struct ExchangeRouter {
@@ -69,42 +69,8 @@ impl ExchangeRouter {
         failures
     }
 
-    /// Resets each strategy's k line rings and writes the history fetched by `/subscribe`, before
-    /// the subscription is installed. This runs even while the strategy still holds the topics, so
-    /// restarting a strategy inside its lease backfills the same ring again.
-    // AI TODO: router.rs is inside exchanges directory, but this logic, is non-exchange specific, and the only place this function is called is in coordinator. Please replace this function to coordinator. And, also change it to a private function. Based on name, this function is not something a router should care.
-    pub(crate) async fn backfill_klines(
-        &mut self,
-        strategy_name: &StrategyName,
-        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
-    ) -> HashMap<Topic, String> {
-        let mut klines_by_exchange: HashMap<Exchange, HashMap<Topic, Vec<Kline>>> = HashMap::new();
-        for (topic, klines) in klines_by_topic {
-            klines_by_exchange
-                .entry(topic.instrument.exchange)
-                .or_default()
-                .insert(*topic, klines.clone());
-        }
-        let mut failures = HashMap::new();
-        for exchange in Exchange::iter() {
-            let Some(klines) = klines_by_exchange.remove(&exchange) else {
-                continue;
-            };
-            let topics: HashSet<Topic> = klines.keys().copied().collect();
-            let worker = match self.ensure_worker(exchange) {
-                Ok(worker) => worker,
-                Err(reason) => {
-                    failures.extend(failed_reply(&topics, &reason));
-                    continue;
-                }
-            };
-            failures.extend(worker.backfill_klines(strategy_name, &klines).await);
-        }
-        failures
-    }
-
     /// Returns the exchange's running worker, starting one if it is not running.
-    fn ensure_worker(&mut self, exchange: Exchange) -> Result<&WorkerHandle, String> {
+    pub(crate) fn ensure_worker(&mut self, exchange: Exchange) -> Result<&WorkerHandle, String> {
         let running = self
             .workers
             .get(&exchange)

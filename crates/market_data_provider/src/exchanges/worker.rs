@@ -50,7 +50,7 @@ pub(super) fn failed_reply(topics: &HashSet<Topic>, reason: &str) -> WorkerReply
 const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Thread-safe entry point to one exchange worker; dropping it stops the worker.
-pub(super) struct WorkerHandle {
+pub(crate) struct WorkerHandle {
     exchange: Exchange,
     commands: UnboundedSender<WorkerCommand>,
 }
@@ -72,7 +72,7 @@ impl WorkerHandle {
     }
 
     /// Resets the strategy's k line rings and writes the fetched history, before the subscription is installed.
-    pub(super) async fn backfill_klines(
+    pub(crate) async fn backfill_klines(
         &self,
         strategy_name: &StrategyName,
         klines_by_topic: &HashMap<Topic, Vec<Kline>>,
