@@ -64,7 +64,7 @@ async fn rules_from_exchange_info(
     }
     log_request(&url, instruments);
     let response = rest_client
-        .get(endpoint.host, endpoint.weight, url.as_str())
+        .get(endpoint.host, endpoint.weight, &url)
         .await
         .with_context(|| format!("request to {url} failed"))?;
     let status = response.status();

@@ -3,14 +3,15 @@ use std::num::NonZeroU64;
 use rkyv::{Archive, Deserialize, Serialize};
 use rust_decimal::Decimal;
 
+use crate::time::{NANOSECONDS_PER_SECOND, SECONDS_PER_MINUTE};
 use crate::types::rkyv_decimal::RkyvDecimal;
 use crate::types::{Instrument, LatencyMetric};
 
 /// The one interval this system trades, in minutes; the venue's REST and websocket spellings and
 /// the wire interval are all derived from it.
 pub const KLINE_INTERVAL_MINUTES: u64 = 5;
-// AI TODO: you left two magic numbers. Please gie them a name in layline, time.rs (or check and use them if any of the two already exists)
-pub const KLINE_INTERVAL_NANOSECONDS: u64 = KLINE_INTERVAL_MINUTES * 60 * 1_000_000_000;
+pub const KLINE_INTERVAL_NANOSECONDS: u64 =
+    KLINE_INTERVAL_MINUTES * SECONDS_PER_MINUTE * NANOSECONDS_PER_SECOND;
 
 /// One completed k line. There is no interval field because `KLINE_INTERVAL_NANOSECONDS` defines it,
 /// and a bar on the wire is always finished: the provider drops the bar still being formed. The bar

@@ -42,9 +42,10 @@ async fn main() -> ExitCode {
     info!("{build_profile} build of commit {GIT_COMMIT_HASH}");
     let config =
         MarketDataProviderConfig::load(&arguments.config).unwrap_or_else(|error| fatal(error));
-    let reporter_config =
-        ReporterConfig::new(config.celestia_client.clone(), PROCESS_NAME.to_owned())
-            .unwrap_or_else(|error| fatal(error.into()));
+    let reporter_config = ReporterConfig::new(
+        config.celestia_client_config.clone(),
+        PROCESS_NAME.to_owned(),
+    );
     let process_metrics_interval =
         Duration::from_secs(config.process_metrics_interval_seconds.get());
     let reporter = spawn_reporting(

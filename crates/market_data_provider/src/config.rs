@@ -21,9 +21,11 @@ pub struct MarketDataProviderConfig {
     pub demo: bool,
     /// How often the process logs its own CPU, memory, threads and TCP traffic.
     pub process_metrics_interval_seconds: NonZeroU64,
-    pub(crate) gnosis_client: GnosisClientConfig,
+    #[serde(rename = "gnosis_client")]
+    pub(crate) gnosis_client_config: GnosisClientConfig,
     /// Where the process metrics go: this machine's Celestia key, shared with its strategies.
-    pub celestia_client: CelestiaClientConfig,
+    #[serde(rename = "celestia_client")]
+    pub celestia_client_config: CelestiaClientConfig,
     /// Required by release builds only; debug builds log alerts instead.
     pub(crate) bark: Option<BarkConfig>,
 }
@@ -34,6 +36,7 @@ impl MarketDataProviderConfig {
     /// Gnosis private key and the Bark credentials.
     pub fn load(path: &Path) -> Result<Self> {
         let config: Self = read_secret_toml(path)?;
+        config.celestia_client_config.validate()?;
         // The keys and the Bark credentials are `secrecy` types, which `Debug` redacts.
         let path = path.display();
         info!("loaded {path}: {config:#?}");
@@ -103,12 +106,12 @@ mod tests {
     port: 6666,
     demo: false,
     process_metrics_interval_seconds: 10,
-    gnosis_client: GnosisClientConfig {
+    gnosis_client_config: GnosisClientConfig {
         url: https://phanes.example/,
         client_gnosis_private_key: SecretBox<[u8; 32]>([REDACTED]),
         phanes_gnosis_public_key: SecretBox<[u8; 32]>([REDACTED]),
     },
-    celestia_client: CelestiaClientConfig {
+    celestia_client_config: CelestiaClientConfig {
         url: https://phanes.example/,
         client_celestia_private_key: SecretBox<[u8; 32]>([REDACTED]),
         phanes_celestia_public_key: SecretBox<[u8; 32]>([REDACTED]),

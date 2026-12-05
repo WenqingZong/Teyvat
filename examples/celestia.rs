@@ -51,7 +51,8 @@ async fn main() -> Result<()> {
         )?)?,
         phanes_celestia_public_key: decode_key(&arguments.celestia_public_key)?,
     };
-    let reporter_config = ReporterConfig::new(celestia_client, arguments.process_name)?;
+    celestia_client.validate()?;
+    let reporter_config = ReporterConfig::new(celestia_client, arguments.process_name);
     let interval = Duration::from_secs(arguments.process_metrics_interval_seconds.get());
     spawn_reporting(&Handle::current(), reporter_config, interval)
         .await

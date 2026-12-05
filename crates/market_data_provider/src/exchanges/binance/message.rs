@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
 
-use super::kline::KlineObject;
+use super::kline::WsKlineMessage;
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
 use crate::time::milliseconds_to_nanoseconds;
 use layline::types::{
@@ -77,7 +77,7 @@ pub(super) struct KlineEventData {
     #[serde(rename = "E")]
     event_time_milliseconds: NonZeroU64,
     #[serde(rename = "k")]
-    kline: KlineObject,
+    kline: WsKlineMessage,
 }
 
 #[derive(Deserialize)]
@@ -698,8 +698,8 @@ mod tests {
     }
 
     #[test]
-    fn the_venue_close_time_is_not_stored_but_derived_from_the_interval() {
-        let altered = SPOT_KLINE.replace("\"T\":1796203499999", "\"T\":1");
+    fn the_venue_close_time_is_aligned_to_the_interval_grid() {
+        let altered = SPOT_KLINE.replace("\"T\":1796203499999", "\"T\":1796203499000");
         let Some(MarketData::Kline(kline)) =
             parse_kline(&altered, topic(UnderlyingType::Spot, MarketDataType::Kline))
         else {

@@ -6,7 +6,7 @@ resolver = "3"
 # command builds them all: `cargo build --release --bins --examples`.
 [package]
 name = "teyvat"
-description = "Every binary of the Teyvat trading system: the production services and their test tools"
+description = "A quant trading system"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -28,8 +28,6 @@ tracing-appender.workspace = true
 
 [dev-dependencies]
 layline-testing.workspace = true
-reqwest.workspace = true
-serde_json.workspace = true
 url.workspace = true
 
 [[bin]]

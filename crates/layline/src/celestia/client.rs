@@ -102,29 +102,26 @@ fn copy_key(key: &SecretBox<StaticKey>) -> SecretBox<StaticKey> {
     SecretBox::new(Box::new(*key.expose_secret()))
 }
 
+impl CelestiaClientConfig {
+    /// Fails on a URL that is not http(s) or ws(s), so loading a config refuses to start.
+    pub fn validate(&self) -> Result<(), CelestiaUrlError> {
+        build_celestia_url(&self.url).map(|_| ())
+    }
+}
+
 /// Where to report, and as which process.
 pub struct ReporterConfig {
-    // AI TODO: This is not a good modification. celestia_client contains url, do not store it again here, it's a waste of space, and it also makes code less intuitive to follow.
-    celestia_url: Url,
-    // AI TODO: I still think this variable should be named celestia_client_config, please just add an attribute so parser reads celestia_client in toml file but maps it to celestia_client_config field name.
-    // Please do the same for gnosis client as weill.
-    celestia_client: CelestiaClientConfig,
+    celestia_client_config: CelestiaClientConfig,
     process_name: String,
 }
 
 impl ReporterConfig {
-    /// Fails on a URL that is not http(s) or ws(s), so a process refuses to start with one.
-    pub fn new(
-        celestia_client: CelestiaClientConfig,
-        process_name: String,
-        // AI TODO: please change this function to return Self, not Result. After you parsed celestia config from toml file, you can add a helper function to verify the config is valid. If not, then fail fast. Then, all code happen after parsing toml file can assume url is valid.
-    ) -> Result<Self, CelestiaUrlError> {
-        let celestia_url = build_celestia_url(&celestia_client.url)?;
-        Ok(Self {
-            celestia_url,
-            celestia_client,
+    /// The config must have passed `CelestiaClientConfig::validate` when it was loaded.
+    pub fn new(celestia_client_config: CelestiaClientConfig, process_name: String) -> Self {
+        Self {
+            celestia_client_config,
             process_name,
-        })
+        }
     }
 }
 
@@ -168,11 +165,11 @@ pub async fn run_celestia_reporter(
     let first_sequence =
         u64::try_from(since_unix_epoch().as_millis()).expect("milliseconds since 1970 fit in u64");
     let ReporterConfig {
-        // AI TODO: as said above, please do not store it in another field. This is a wast of space. As we fail fast on config validation, here just assume what we get from celestia_client_config is correct so no further check is needed.
-        celestia_url,
-        celestia_client,
+        celestia_client_config,
         process_name,
     } = config;
+    let celestia_url = build_celestia_url(&celestia_client_config.url)
+        .expect("the config validation accepted the Celestia URL");
     let hello = Hello { process_name };
     let mut outbox = Outbox::new(first_sequence, buffered_batches);
     let mut shutdown_watcher = pin!(async {
@@ -183,7 +180,7 @@ pub async fn run_celestia_reporter(
     let mut failures = 0;
     loop {
         let Some(connect_result) = take_samples_while(
-            connect(&celestia_url, &celestia_client, &hello),
+            connect(&celestia_url, &celestia_client_config, &hello),
             &mut sample_receiver,
             &mut outbox,
             shutdown_watcher.as_mut(),
@@ -602,7 +599,8 @@ mod tests {
     }
 
     fn reporter_config(celestia_client: CelestiaClientConfig) -> ReporterConfig {
-        ReporterConfig::new(celestia_client, PROCESS_NAME.to_owned()).expect("the url is http")
+        celestia_client.validate().expect("the url is http");
+        ReporterConfig::new(celestia_client, PROCESS_NAME.to_owned())
     }
 
     async fn connect_to(celestia_client: &CelestiaClientConfig) -> Result<Connection, ClientError> {
@@ -635,7 +633,7 @@ mod tests {
             client_private_key,
             celestia_public_key,
         );
-        assert!(ReporterConfig::new(celestia_client, PROCESS_NAME.to_owned()).is_err());
+        assert!(celestia_client.validate().is_err());
     }
 
     #[test]

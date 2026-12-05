@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use tracing::info;
+use url::Url;
 
 use crate::exchanges::binance::endpoint::spot_depth;
 use crate::exchanges::binance::venue_stream::venue_symbol;
@@ -53,8 +54,10 @@ impl DepthSnapshotSource for HttpDepthSnapshots {
         let endpoint = spot_depth(self.demo);
         async move {
             let symbol = venue_symbol(instrument);
-            let base = endpoint.url;
-            let url = format!("{base}?symbol={symbol}&limit={SNAPSHOT_LIMIT}");
+            let mut url = Url::parse(endpoint.url).expect("the spot depth URL is valid");
+            url.query_pairs_mut()
+                .append_pair("symbol", &symbol)
+                .append_pair("limit", &SNAPSHOT_LIMIT.to_string());
             info!("requesting spot depth snapshot: {url}");
             let response = rest_client
                 .get(endpoint.host, endpoint.weight, &url)

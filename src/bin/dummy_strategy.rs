@@ -108,10 +108,10 @@ fn run(config_path: &Path, report_interval: Duration) -> Result<()> {
         demo,
         topics,
         process_metrics_interval_seconds,
-        celestia_client,
+        celestia_client_config,
     } = StrategyConfig::load(config_path)?;
     // Phanes' log names the process after the strategy.
-    let reporter_config = ReporterConfig::new(celestia_client, strategy_name.clone())?;
+    let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
     // The main thread polls the rings; the background runtime does everything else. It lives as
     // long as `run`, which returns only on a fatal error.
     let background = RuntimeBuilder::new_multi_thread()

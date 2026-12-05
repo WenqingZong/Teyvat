@@ -8,6 +8,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use tracing::info;
+use url::Url;
 
 use super::endpoint::{kline as kline_endpoint, kline_limit};
 use super::venue_stream::venue_symbol;
@@ -37,13 +38,16 @@ pub(super) struct KlinePayload {
     base_volume: Decimal,
     #[serde(rename = "q")]
     quote_volume: Decimal,
+    /// The venue's close time, one millisecond before the next open; `into_kline` checks that it
+    /// aligns to exactly one interval after the open.
+    #[serde(rename = "T")]
+    close_time_milliseconds: u64,
 }
 
 /// A websocket k line: the shared payload plus the venue's completion flag, which only the
 /// websocket sends.
-// AI TODO: KlineObject is not a good name. Rename it to WsKlineMessage
 #[derive(Deserialize)]
-pub(super) struct KlineObject {
+pub(super) struct WsKlineMessage {
     #[serde(flatten)]
     pub(super) payload: KlinePayload,
     #[serde(rename = "x")]
@@ -61,7 +65,7 @@ struct RawKlineArray(
     Decimal,
     Decimal,
     Decimal,
-    IgnoredAny,
+    u64,
     Decimal,
     IgnoredAny,
     IgnoredAny,
@@ -78,7 +82,7 @@ impl From<RawKlineArray> for KlinePayload {
             low_price,
             close_price,
             base_volume,
-            _venue_close_time,
+            close_time_milliseconds,
             quote_volume,
             _trade_count,
             _taker_buy_base_volume,
@@ -93,6 +97,7 @@ impl From<RawKlineArray> for KlinePayload {
             close_price,
             base_volume,
             quote_volume,
+            close_time_milliseconds,
         }
     }
 }
@@ -107,11 +112,12 @@ impl KlinePayload {
         latency_metric: LatencyMetric,
     ) -> Kline {
         let open_time_nanoseconds = align_to_interval(self.open_time_milliseconds);
-
-        // AI TODO: I think a better solution is, call align to interval on received close time milliseconds as well, then assert the difference between open and close is interval
-        let close_time_nanoseconds =
-            NonZeroU64::new(open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS)
-                .expect("a bar closes after it opens");
+        let close_time_nanoseconds = align_to_interval(self.close_time_milliseconds);
+        assert_eq!(
+            KLINE_INTERVAL_NANOSECONDS,
+            close_time_nanoseconds.get() - open_time_nanoseconds.get(),
+            "a bar's venue close time must align one interval after its open time"
+        );
         Kline {
             instrument,
             exchange_time_nanoseconds,
@@ -135,8 +141,6 @@ pub(crate) async fn fetch_klines(
     demo: bool,
     instruments: &HashSet<Instrument>,
 ) -> Result<HashMap<Instrument, Vec<Kline>>> {
-    // AI TODO: here we do a sorting on instruments, I think we can avoid this operation by changing all HashSet<Instrument> to TreeSet<Instrument>
-    // this is a huge modification so please do not do it now, first check the repo and reply if you agree with me.
     let mut instruments: Vec<Instrument> = instruments.iter().copied().collect();
     instruments.sort_by_cached_key(|instrument| venue_symbol(*instrument));
     let mut klines_by_instrument = HashMap::new();
@@ -156,12 +160,12 @@ async fn fetch_instrument_klines(
     let endpoint = kline_endpoint(demo, underlying_type);
     let symbol = venue_symbol(instrument);
     let limit = kline_limit(underlying_type);
-    let endpoint_url = endpoint.url;
-    // AI TODO: On a second thought, I still think url::Url is a better type choise here than &str, please modify the same problem for other rest request as well.
-    let url =
-        format!("{endpoint_url}?symbol={symbol}&interval={KLINE_INTERVAL_MINUTES}m&limit={limit}");
-    // AI TODO: here, we can use debug print of Url, this can provide us with better log readability. (avoid long url line)
-    // We do not use LogUrl here because LogUrl is used to short Url that we write in toml config file, here, the URL is expected to be long as it contains parameters etc
+    let mut url = Url::parse(endpoint.url).expect("the kline URLs are valid");
+    let interval = format!("{KLINE_INTERVAL_MINUTES}m");
+    url.query_pairs_mut()
+        .append_pair("symbol", &symbol)
+        .append_pair("interval", &interval)
+        .append_pair("limit", &limit.to_string());
     info!("requesting klines: {url}");
     let response = rest_client
         .get(endpoint.host, endpoint.weight, &url)
@@ -194,14 +198,22 @@ async fn fetch_instrument_klines(
 /// clock.
 pub(super) fn history_klines(
     instrument: Instrument,
-    // AI TODO: I don't think we should modify this input, instead of pop, just ignore the last element
-    mut kline_payloads: Vec<KlinePayload>,
+    kline_payloads: Vec<KlinePayload>,
     received_at_nanoseconds: NonZeroU64,
 ) -> Vec<Kline> {
-    // AI TODO: please add an assert to check the last k line close time is indeed less than open + interval, so we will be notified if our assumption is incorrect
-    kline_payloads.pop();
+    let finished_count = kline_payloads.len().saturating_sub(1);
+    if let Some(last) = kline_payloads.get(finished_count) {
+        let open_time_nanoseconds = milliseconds_to_nanoseconds(last.open_time_milliseconds).get();
+        let close_time_nanoseconds =
+            milliseconds_to_nanoseconds(last.close_time_milliseconds).get();
+        assert!(
+            close_time_nanoseconds < open_time_nanoseconds + KLINE_INTERVAL_NANOSECONDS,
+            "the venue's last bar does not end before the next interval starts"
+        );
+    }
     kline_payloads
         .into_iter()
+        .take(finished_count)
         .map(|payload| {
             payload.into_kline(
                 instrument,
@@ -325,8 +337,24 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "does not end before the next interval")]
+    fn a_last_bar_ending_at_the_boundary_is_refused() {
+        let mut payloads = parsed();
+        payloads[1].close_time_milliseconds = 1_796_203_800_000;
+        history_klines(instrument(), payloads, NOW_NANOSECONDS);
+    }
+
+    #[test]
+    #[should_panic(expected = "align one interval after its open time")]
+    fn a_bar_whose_times_are_not_one_interval_apart_is_refused() {
+        let mut payload = parsed()[0];
+        payload.close_time_milliseconds += 250_000;
+        payload.into_kline(instrument(), None, LatencyMetric::received(NOW_NANOSECONDS));
+    }
+
+    #[test]
     fn a_websocket_object_is_read_and_keeps_its_closed_flag() {
-        let object: KlineObject = serde_json::from_str(
+        let object: WsKlineMessage = serde_json::from_str(
             r#"{"t":1796203200000,"o":"1","h":"2","l":"0.5","c":"1.5","v":"3","q":"4","x":true,"T":1}"#,
         )
         .expect("a websocket k line object parses");

@@ -17,8 +17,6 @@ impl Debug for LogUrl {
         Display::fmt(&self.0, formatter)
     }
 }
-// AI TODO: The original requirement is to print URL debug in one line (just the url link), hence the needed impl Display for URL. Can you make sure
-// it's still one line after you delete this Displan impl?
 impl Deref for LogUrl {
     type Target = Url;
 
