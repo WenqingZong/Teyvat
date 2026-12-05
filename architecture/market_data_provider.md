@@ -52,7 +52,7 @@ Binance 的永续 `@markPrice@1s` 一条事件同时带 `p`（mark price）和 `
 
 ## K 线
 
-只做 5 分钟，不发布正在形成的 K 线：Binance 实时 `@kline_5m` 事件里 `x=false` 的直接丢弃，REST 应答里 `close_time >= now` 的那条也丢弃。`Kline` 的区间是左闭右开的 `[open, close)`，`close` 总是 `open + 300_000_000_000` 纳秒，正好是下一条的 `open`，所以策略按下一条的 `start == 上一条的 end` 判断连续。`open_time` 对齐到**最近**的 5 分钟边界，而不是向下取整：交易所时间戳偶尔会早几百毫秒，向下取整会把它算到上一条。Binance 自己的 `T`（`open + 5m - 1ns`）不存储，只用于过滤 REST 的未完成 K 线。
+只做 5 分钟，不发布正在形成的 K 线：Binance 实时 `@kline_5m` 事件里 `x=false` 的直接丢弃；REST 应答的最后一条按未完成处理，直接丢弃，不用本机时钟判断，闭合的那条由实时流补上。`Kline` 的区间是左闭右开的 `[open, close)`，目前 `close = open + KLINE_INTERVAL_NANOSECONDS`，正好是下一条的 `open`，所以策略按下一条的 `start == 上一条的 end` 判断连续。`open_time` 对齐到**最近**的 5 分钟边界，而不是向下取整：交易所时间戳偶尔会早几百毫秒，向下取整会把它算到上一条，对齐后 open 和 close 都落在整条 K 线的边界上。5 分钟这一个事实由 `KLINE_INTERVAL_MINUTES` 推导：REST 的 `interval`、实时流的 `@kline_{n}m` 和 `KLINE_INTERVAL_NANOSECONDS` 都来自它。Binance 自己的 `T` 不存储。
 
 - **ring**：`MarketDataType::Kline`（拼写 `K_LINE`）走和别的类型相同的 `RingKey`，路径是 `{root}/{strategy}/{exchange}/{SPOT|PERP}/K_LINE.dat`。一个 ring 里可以有多条 instrument 的 K 线，策略按 `instrument` 分 buffer。
 - **实时**：现货走 JSON `wss://stream.binance.com:9443/stream`（demo 是 `demo-stream.binance.com`）的 `<symbol>@kline_5m`，因为 SBE 流没有 K 线；永续走 `/market/stream` 的同名流。`exchange_time_nanoseconds` 取事件时间 `E`。`SpotJson` 是为此新增的 endpoint，Spot SBE 不变。

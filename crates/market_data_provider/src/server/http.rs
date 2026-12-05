@@ -174,7 +174,7 @@ async fn subscribe(
     let kline_history = fetch_kline_history(&state, &request.topics).await?;
     let mut coordinator = state.coordinator.lock().await;
     let backfill_failures = coordinator
-        .backfill_klines(&request.strategy_name, &kline_history)
+        .backfill_klines(&request.strategy_name, kline_history)
         .await;
     if !backfill_failures.is_empty() {
         let reason = backfill_failures
@@ -311,17 +311,13 @@ async fn fetch_kline_history(
             return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
         }
     };
-    let mut by_instrument: HashMap<Instrument, Vec<Kline>> = HashMap::new();
-    for kline in klines {
-        by_instrument
-            .entry(kline.instrument)
-            .or_default()
-            .push(kline);
-    }
+    let mut klines_by_instrument = klines;
     Ok(kline_topics
         .into_iter()
         .map(|topic| {
-            let klines = by_instrument.remove(&topic.instrument).unwrap_or_default();
+            let klines = klines_by_instrument
+                .remove(&topic.instrument)
+                .unwrap_or_default();
             (topic, klines)
         })
         .collect())

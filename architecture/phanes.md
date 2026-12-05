@@ -55,7 +55,7 @@ Osaka --HTTPS--> Cloudflare --tunnel--> cloudflared --> 127.0.0.1:8888 Phanes (R
 - `src/request_details.rs`：被拒请求的快照 `RequestDetails`（`RequestHead` 加载荷）；`Display` 输出跟在日志消息后面的多行完整内容（4 空格缩进；header 值用 `Debug` 打印，带引号并转义非 ASCII 字节，伪造不出单独一行；载荷 hex 每行 32 字节），`summarize()` 输出推送摘要。
 - `src/notify.rs`：推送事件（启动 / 发放 / 拒绝 / 未认证 / 白名单拦截 / 挂了 / Celestia 连上 / 重连 / 关闭 / 丢失）及其中文文案；后台任务经 `layline::bark::Notifier` 发送：release 构建走 Bark，缺 `[bark]` 就报错退出；debug 构建（本机开发）不需要 Bark，推送改为 `info!` 日志。`enqueue` 把推送放进队列，发送端已关闭时只记一条 error；`ThrottledNotificationSender` 在它前面加一个 `UnauthenticatedThrottle`。未认证的推送按 `Service` 区分，各自有独立的 `ThrottledNotificationSender`；白名单拦截不分服务，一个。
 - `src/bin/phanes.rs`（仓库根目录）：`phanes keygen` 向终端打印一对新的 base64 密钥（不写文件，也不进日志，私钥只应填进它主人的配置），用于新客户端或换密钥；`phanes serve --config <phanes.toml>` 加载配置后启动进程监控（`layline::process_metrics`，间隔为 `process_metrics_interval_seconds`，见 [`overview.md`](overview.md)「进程监控」），整个服务由 supervisor 包裹：任何 panic（panic hook）或致命错误 → 记日志 → 推送"天理陷入沉睡" → 退出码 1。
-- 仓库根目录的 `examples/`（只给测试用的代码放这里，不放进 crate）：`fetch.rs` 模拟客户端取 gnosis（按任意 id 取，所以把 gnosis 当 JSON 打出来）；`bark_push.rs` 发一条 Bark 推送；`celestia.rs` 是 Celestia 的冒烟测试：一个监控自己、并经 `layline::celestia::client` 上报给 Phanes 的进程，和服务的做法相同，不部署任何服务就能验证到 Phanes 的整条链路。
+- 仓库根目录的 `examples/`（只给测试用的代码放这里，不放进 crate）：`bark_push.rs` 发一条 Bark 推送；`celestia.rs` 是 Celestia 的冒烟测试：一个监控自己、并经 `layline::celestia::client` 上报给 Phanes 的进程，和服务的做法相同，不部署任何服务就能验证到 Phanes 的整条链路。
 
 ## Celestia 简化版的现状
 
@@ -75,7 +75,7 @@ Osaka/market_data_provider #1794080694544: thread metrics (cpu, voluntary/involu
 
 ## 客户端如何使用 Gnosis
 
-客户端上的 crate（如 `market_data_provider`）依赖 workspace 里的 `layline`，按 key 类型取 gnosis，类型决定 id（`Gnosis::gnosis_id(demo)`），参考 `market_data_provider/src/gnosis_client.rs` 和 `examples/fetch.rs`：
+客户端上的 crate（如 `market_data_provider`）依赖 workspace 里的 `layline`，按 key 类型取 gnosis，类型决定 id（`Gnosis::gnosis_id(demo)`），参考 `market_data_provider/src/gnosis_client.rs`：
 
 ```rust
 let request = Request::new(BinanceSbeApiKey::gnosis_id(demo), get_current_timestamp_nanoseconds());

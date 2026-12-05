@@ -161,22 +161,6 @@ fn publish(writer: &MarketDataWriter, data: &MarketData) {
     writer.publish(&serialized);
 }
 
-fn write_time(data: &MarketData) -> NonZeroU64 {
-    match data {
-        MarketData::Bbo(bbo) => bbo.latency_metric.provider_write_time_nanoseconds,
-        MarketData::Trade(trade) | MarketData::AggregateTrade(trade) => {
-            trade.latency_metric.provider_write_time_nanoseconds
-        }
-        MarketData::OrderBook(order_book) => {
-            order_book.latency_metric.provider_write_time_nanoseconds
-        }
-        MarketData::MarkPrice(price) | MarketData::IndexPrice(price) => {
-            price.latency_metric.provider_write_time_nanoseconds
-        }
-        MarketData::Kline(kline) => kline.latency_metric.provider_write_time_nanoseconds,
-    }
-}
-
 fn codec(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("codec");
     let instrument = topics(1)[0].instrument;
@@ -328,9 +312,9 @@ fn deliver(writer: &MarketDataWriter, subscription: &Subscription, iterations: u
             while acknowledged.load(Ordering::Acquire) < iterations {
                 reader
                     .poll(|data, received_at_nanoseconds| {
-                        let latency_nanoseconds = received_at_nanoseconds
-                            .get()
-                            .saturating_sub(write_time(&data).get());
+                        let latency_nanoseconds = received_at_nanoseconds.get().saturating_sub(
+                            data.latency_metric().provider_write_time_nanoseconds.get(),
+                        );
                         total_latency_nanoseconds.fetch_add(latency_nanoseconds, Ordering::Relaxed);
                         acknowledged.fetch_add(1, Ordering::Release);
                     })

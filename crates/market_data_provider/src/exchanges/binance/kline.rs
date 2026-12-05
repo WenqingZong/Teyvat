@@ -1,6 +1,6 @@
 //! Binance's `klines` REST call: the completed bars a subscribing strategy starts with.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 
 use anyhow::{Context, Result};
@@ -15,29 +15,37 @@ use crate::time::milliseconds_to_nanoseconds;
 use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
 use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric};
+use layline::types::{
+    Instrument, KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
+};
 
-const INTERVAL: &str = "5m";
-
-/// A k line's prices and volumes plus its completion flag. Binance sends this as a websocket object
-/// with named fields; a REST array holds the same values positionally and has no `x`, so it is
-/// adapted by `RawKlineArray` below.
+/// A k line's prices and volumes. Binance sends this as a websocket object with named fields; a REST
+/// array holds the same values positionally but has no `x` and is adapted by `RawKlineArray` below.
 #[derive(Clone, Copy, Deserialize)]
 pub(super) struct KlinePayload {
     #[serde(rename = "t")]
-    pub(super) open_time_milliseconds: u64,
+    open_time_milliseconds: u64,
     #[serde(rename = "o")]
-    pub(super) open_price: Decimal,
+    open_price: Decimal,
     #[serde(rename = "h")]
-    pub(super) high_price: Decimal,
+    high_price: Decimal,
     #[serde(rename = "l")]
-    pub(super) low_price: Decimal,
+    low_price: Decimal,
     #[serde(rename = "c")]
-    pub(super) close_price: Decimal,
+    close_price: Decimal,
     #[serde(rename = "v")]
-    pub(super) base_volume: Decimal,
+    base_volume: Decimal,
     #[serde(rename = "q")]
-    pub(super) quote_volume: Decimal,
+    quote_volume: Decimal,
+}
+
+/// A websocket k line: the shared payload plus the venue's completion flag, which only the
+/// websocket sends.
+// AI TODO: KlineObject is not a good name. Rename it to WsKlineMessage
+#[derive(Deserialize)]
+pub(super) struct KlineObject {
+    #[serde(flatten)]
+    pub(super) payload: KlinePayload,
     #[serde(rename = "x")]
     pub(super) is_closed: bool,
 }
@@ -85,30 +93,26 @@ impl From<RawKlineArray> for KlinePayload {
             close_price,
             base_volume,
             quote_volume,
-            is_closed: false,
         }
     }
 }
 
 impl KlinePayload {
-    /// The completed wire bar, or `None` while it is still forming. Both paths pass their own
-    /// completion decision (the venue's `x`, or a close time compared with now), so the closed check
-    /// and the construction exist only once.
+    /// The wire bar, with both times on the interval grid. A bar reaches this type only once the
+    /// venue says it finished.
     pub(super) fn into_kline(
         self,
         instrument: Instrument,
         exchange_time_nanoseconds: Option<NonZeroU64>,
         latency_metric: LatencyMetric,
-        is_closed: bool,
-    ) -> Option<Kline> {
-        if !is_closed {
-            return None;
-        }
-        let open_time_nanoseconds = round_timestamp_to_interval(self.open_time_milliseconds);
+    ) -> Kline {
+        let open_time_nanoseconds = align_to_interval(self.open_time_milliseconds);
+
+        // AI TODO: I think a better solution is, call align to interval on received close time milliseconds as well, then assert the difference between open and close is interval
         let close_time_nanoseconds =
             NonZeroU64::new(open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS)
                 .expect("a bar closes after it opens");
-        Some(Kline {
+        Kline {
             instrument,
             exchange_time_nanoseconds,
             latency_metric,
@@ -120,24 +124,27 @@ impl KlinePayload {
             close_price: self.close_price,
             base_volume: self.base_volume,
             quote_volume: self.quote_volume,
-        })
+        }
     }
 }
 
 /// Fetches the latest 1000 k lines for spot and 1500 for perpetual, the largest batch Binance
-/// allows, oldest first per instrument and keeping only the bars that have finished.
+/// allows, oldest first per instrument. The bar still forming is dropped from every answer.
 pub(crate) async fn fetch_klines(
     rest_client: &RestClient<FixedWindow>,
     demo: bool,
     instruments: &HashSet<Instrument>,
-) -> Result<Vec<Kline>> {
+) -> Result<HashMap<Instrument, Vec<Kline>>> {
+    // AI TODO: here we do a sorting on instruments, I think we can avoid this operation by changing all HashSet<Instrument> to TreeSet<Instrument>
+    // this is a huge modification so please do not do it now, first check the repo and reply if you agree with me.
     let mut instruments: Vec<Instrument> = instruments.iter().copied().collect();
     instruments.sort_by_cached_key(|instrument| venue_symbol(*instrument));
-    let mut klines = Vec::new();
+    let mut klines_by_instrument = HashMap::new();
     for instrument in instruments {
-        klines.extend(fetch_instrument_klines(rest_client, demo, instrument).await?);
+        let klines = fetch_instrument_klines(rest_client, demo, instrument).await?;
+        klines_by_instrument.insert(instrument, klines);
     }
-    Ok(klines)
+    Ok(klines_by_instrument)
 }
 
 async fn fetch_instrument_klines(
@@ -150,7 +157,11 @@ async fn fetch_instrument_klines(
     let symbol = venue_symbol(instrument);
     let limit = kline_limit(underlying_type);
     let endpoint_url = endpoint.url;
-    let url = format!("{endpoint_url}?symbol={symbol}&interval={INTERVAL}&limit={limit}");
+    // AI TODO: On a second thought, I still think url::Url is a better type choise here than &str, please modify the same problem for other rest request as well.
+    let url =
+        format!("{endpoint_url}?symbol={symbol}&interval={KLINE_INTERVAL_MINUTES}m&limit={limit}");
+    // AI TODO: here, we can use debug print of Url, this can provide us with better log readability. (avoid long url line)
+    // We do not use LogUrl here because LogUrl is used to short Url that we write in toml config file, here, the URL is expected to be long as it contains parameters etc
     info!("requesting klines: {url}");
     let response = rest_client
         .get(endpoint.host, endpoint.weight, &url)
@@ -165,7 +176,7 @@ async fn fetch_instrument_klines(
         .await
         .with_context(|| format!("{url} returned unexpected JSON"))?;
     let kline_payloads: Vec<KlinePayload> = raw_klines.into_iter().map(Into::into).collect();
-    let mut klines = completed_klines(
+    let mut klines = history_klines(
         instrument,
         kline_payloads,
         get_current_timestamp_nanoseconds(),
@@ -178,43 +189,37 @@ async fn fetch_instrument_klines(
     Ok(klines)
 }
 
-/// The bars that have closed by `now_nanoseconds`, stamped as read at that moment: a REST answer
-/// carries no event time. The venue's last array is the bar still forming, whose close time is still
-/// in the future.
-pub(super) fn completed_klines(
+/// The finished bars of a REST answer. The venue's last array is the bar still forming, which the
+/// websocket publishes when it closes, so it is dropped instead of being judged by this machine's
+/// clock.
+pub(super) fn history_klines(
     instrument: Instrument,
-    raw_klines: Vec<KlinePayload>,
-    now_nanoseconds: NonZeroU64,
+    // AI TODO: I don't think we should modify this input, instead of pop, just ignore the last element
+    mut kline_payloads: Vec<KlinePayload>,
+    received_at_nanoseconds: NonZeroU64,
 ) -> Vec<Kline> {
-    raw_klines
+    // AI TODO: please add an assert to check the last k line close time is indeed less than open + interval, so we will be notified if our assumption is incorrect
+    kline_payloads.pop();
+    kline_payloads
         .into_iter()
-        .filter_map(|payload| {
-            let open_time_nanoseconds = round_timestamp_to_interval(payload.open_time_milliseconds);
-            let close_time_nanoseconds =
-                NonZeroU64::new(open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS)
-                    .expect("a bar closes after it opens");
-            let is_closed = close_time_nanoseconds <= now_nanoseconds;
+        .map(|payload| {
             payload.into_kline(
                 instrument,
                 None,
-                LatencyMetric::received(now_nanoseconds),
-                is_closed,
+                LatencyMetric::received(received_at_nanoseconds),
             )
         })
         .collect()
 }
 
-/// Rounds to the nearest k line interval rather than flooring: a venue timestamp a few hundred
-/// milliseconds early would otherwise land on the bar before the one it belongs to.
-pub(super) fn round_timestamp_to_interval(open_time_milliseconds: u64) -> NonZeroU64 {
-    let open_time_nanoseconds = milliseconds_to_nanoseconds(open_time_milliseconds).get();
-    let remainder = open_time_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
-    let rounded = if remainder * 2 < KLINE_INTERVAL_NANOSECONDS {
-        open_time_nanoseconds - remainder
-    } else {
-        open_time_nanoseconds + KLINE_INTERVAL_NANOSECONDS - remainder
-    };
-    NonZeroU64::new(rounded).expect("a bar opens after the epoch")
+/// Snaps a venue timestamp to the nearest k line boundary, so the open and close times both sit on
+/// the interval grid even when the venue's millisecond timestamp is slightly early or late.
+pub(super) fn align_to_interval(open_time_milliseconds: u64) -> NonZeroU64 {
+    let nanoseconds = milliseconds_to_nanoseconds(open_time_milliseconds).get();
+    let half_interval = KLINE_INTERVAL_NANOSECONDS / 2;
+    let aligned = nanoseconds.saturating_add(half_interval) / KLINE_INTERVAL_NANOSECONDS
+        * KLINE_INTERVAL_NANOSECONDS;
+    NonZeroU64::new(aligned).expect("a bar opens after the epoch")
 }
 
 #[cfg(test)]
@@ -233,7 +238,7 @@ mod tests {
         }
     }
 
-    /// Two bars, the second one still forming.
+    /// Two bars, the second one still forming when the venue answered.
     const KLINE_BODY: &str = r#"[
         [1796203200000,"59992.94000000","60002.04000000","59921.66000000","59972.30000000","19.10330000",1796203499999,"1145492.56221740",5957,"10.67047000","639733.36003780","0"],
         [1796203500000,"59972.30000000","59990.00000000","59950.00000000","59980.00000000","1.00000000",1796203799999,"59980.00000000",1,"0.50000000","29990.00000000","0"]
@@ -249,6 +254,10 @@ mod tests {
     const NOW_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_796_204_000_000_000_000).expect("not zero");
 
+    fn history() -> Vec<Kline> {
+        history_klines(instrument(), parsed(), NOW_NANOSECONDS)
+    }
+
     #[test]
     fn bars_are_read_from_the_captured_body() {
         let raw_klines = parsed();
@@ -260,37 +269,22 @@ mod tests {
         assert_eq!(dec!(59921.66), raw_kline.low_price);
         assert_eq!(dec!(59972.30), raw_kline.close_price);
         assert_eq!(dec!(19.1033), raw_kline.base_volume);
-        assert!(!raw_kline.is_closed);
         assert_eq!(dec!(1145492.5622174), raw_kline.quote_volume);
     }
 
     #[test]
-    fn the_bar_still_forming_is_dropped() {
-        // Read while the second captured bar was still forming.
-        let forming = completed_klines(
-            instrument(),
-            parsed(),
-            NonZeroU64::new(1_796_203_600_000_000_000).expect("not zero"),
-        );
-        assert_eq!(1, forming.len());
+    fn the_unfinished_last_bar_is_dropped() {
+        let klines = history();
+        assert_eq!(1, klines.len());
         assert_eq!(
-            1_796_203_200_000_000_000,
-            forming[0].open_time_nanoseconds.get()
-        );
-        assert_eq!(
-            2,
-            completed_klines(instrument(), parsed(), NOW_NANOSECONDS).len()
+            NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
+            klines[0].open_time_nanoseconds
         );
     }
 
     #[test]
     fn a_bar_is_half_open_and_one_interval_long() {
-        let klines = completed_klines(instrument(), parsed(), NOW_NANOSECONDS);
-        let kline = klines[0];
-        assert_eq!(
-            NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
-            kline.open_time_nanoseconds
-        );
+        let kline = history()[0];
         assert_eq!(
             NonZeroU64::new(1_796_203_500_000_000_000).expect("not zero"),
             kline.close_time_nanoseconds
@@ -306,15 +300,15 @@ mod tests {
     fn the_venue_close_time_is_not_stored() {
         // Binance's `T` is a millisecond before the next open; the stored close is exactly the next
         // open, so consecutive bars join on it.
-        let klines = completed_klines(instrument(), parsed(), NOW_NANOSECONDS);
+        let kline = history()[0];
         assert_eq!(
-            klines[0].close_time_nanoseconds,
-            klines[1].open_time_nanoseconds
+            kline.open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
+            kline.close_time_nanoseconds.get()
         );
     }
 
     #[test]
-    fn open_times_round_to_the_nearest_interval() {
+    fn open_times_align_to_the_nearest_interval() {
         let boundary = 1_796_203_200_000;
         for (milliseconds, expected) in [
             (boundary, 1_796_203_200_000_000_000),
@@ -325,19 +319,19 @@ mod tests {
         ] {
             assert_eq!(
                 NonZeroU64::new(expected).expect("not zero"),
-                round_timestamp_to_interval(milliseconds)
+                align_to_interval(milliseconds)
             );
         }
     }
 
     #[test]
     fn a_websocket_object_is_read_and_keeps_its_closed_flag() {
-        let payload: KlinePayload = serde_json::from_str(
+        let object: KlineObject = serde_json::from_str(
             r#"{"t":1796203200000,"o":"1","h":"2","l":"0.5","c":"1.5","v":"3","q":"4","x":true,"T":1}"#,
         )
         .expect("a websocket k line object parses");
-        assert!(payload.is_closed);
-        assert_eq!(dec!(1.5), payload.close_price);
+        assert!(object.is_closed);
+        assert_eq!(dec!(1.5), object.payload.close_price);
     }
 
     #[test]

@@ -153,13 +153,7 @@ impl Deref for SortedTopics {
         &self.0
     }
 }
-
-impl From<HashSet<Topic>> for SortedTopics {
-    fn from(topics: HashSet<Topic>) -> Self {
-        Self(topics)
-    }
-}
-
+// AI TODO: I noticed you deleted impl From<HashSet<Topic>> for SortedTopics, is this because it's actually Into<SortedTopics> for HashSet<Topic> and it's actually auto implemented by rust compiler?
 impl From<SortedTopics> for HashSet<Topic> {
     fn from(topics: SortedTopics) -> Self {
         topics.0

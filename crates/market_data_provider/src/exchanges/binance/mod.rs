@@ -30,7 +30,7 @@ use super::websocket::{
     TungsteniteClient, WebSocketClient,
 };
 use crate::aggregation::VolumeWeightedAveragePrice;
-use crate::alert::{SendAlert, alert_and_panic};
+use crate::alert::{SendAlert, alert_and_panic, repeated_failure_alert};
 use crate::exit_reason::ExitReason;
 use crate::gnosis_client::{GnosisClient, GnosisSource, fetch_gnosis_or_panic};
 use crate::order_book_state::{
@@ -71,7 +71,6 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// The phone is alerted after this many failures in a row, whether restoring an endpoint or syncing a book.
-const FAILURES_BEFORE_ALERT: u32 = 5;
 const SUBSCRIBE: &str = "SUBSCRIBE";
 const UNSUBSCRIBE: &str = "UNSUBSCRIBE";
 
@@ -352,12 +351,11 @@ where
                 warn!(
                     "cannot sync the {instrument} spot order book: {error}; retrying in {delay:?}"
                 );
-                if failures == FAILURES_BEFORE_ALERT {
-                    let title = format!(
-                        "Market Data Provider Cannot Sync Binance Spot Depth for {instrument}"
-                    );
-                    let body =
-                        format!("{failures} snapshots in a row could not be applied: {error}");
+                if let Some((title, body)) = repeated_failure_alert(
+                    &format!("Sync Binance Spot Depth for {instrument}"),
+                    failures,
+                    &error.to_string(),
+                ) {
                     let alert = self.alert.clone();
                     spawn(async move {
                         alert.send_alert(&title, &body).await;
@@ -535,13 +533,12 @@ where
                     error!(
                         "failed to restore {endpoint} ({failures} in a row): {error:#}; retrying in {next_retry_delay:?}"
                     );
-                    if failures == FAILURES_BEFORE_ALERT {
-                        self.alert
-                            .send_alert(
-                                &format!("Market Data Provider Cannot Restore Binance {endpoint}"),
-                                &format!("{failures} attempts failed, still retrying: {error:#}"),
-                            )
-                            .await;
+                    if let Some((title, body)) = repeated_failure_alert(
+                        &format!("Restore Binance {endpoint}"),
+                        failures,
+                        &format!("{error:#}"),
+                    ) {
+                        self.alert.send_alert(&title, &body).await;
                     }
                 }
             }
@@ -835,15 +832,12 @@ async fn fetch_snapshot_until_success<SnapshotsSource, Alerter>(
                 warn!(
                     "cannot fetch the {instrument} spot order book snapshot: {error:#}; retrying in {delay:?}"
                 );
-                if failures == FAILURES_BEFORE_ALERT {
-                    alert
-                        .send_alert(
-                            &format!(
-                                "Market Data Provider Cannot Fetch Binance Spot Depth for {instrument}"
-                            ),
-                            &format!("{failures} attempts failed, still retrying: {error:#}"),
-                        )
-                        .await;
+                if let Some((title, body)) = repeated_failure_alert(
+                    &format!("Fetch Binance Spot Depth for {instrument}"),
+                    failures,
+                    &format!("{error:#}"),
+                ) {
+                    alert.send_alert(&title, &body).await;
                 }
                 sleep(delay).await;
             }
@@ -1013,6 +1007,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::{Bytes, Utf8Bytes};
 
     use super::*;
+    use crate::alert::FAILURES_BEFORE_ALERT;
     use crate::alert::tests::{RecordingAlert, expect_alert_and_panic};
     use crate::exchanges::tests::test_connector_context;
     use crate::exchanges::websocket::tests::{

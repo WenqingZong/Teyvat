@@ -44,11 +44,6 @@ path = "src/bin/market_data_provider.rs"
 name = "phanes"
 path = "src/bin/phanes.rs"
 
-# Fetches one API key from Gnosis, as Osaka does.
-[[example]]
-name = "fetch"
-path = "examples/fetch.rs"
-
 # Sends one Bark push with the credentials of a phanes.toml.
 [[example]]
 name = "bark_push"

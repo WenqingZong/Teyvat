@@ -85,21 +85,10 @@ done
 
 ### 端到端验证
 
-在 Osaka 上 `curl https://phanes.wenqing.dev/info` 应返回 `{"status":"ok",...}`。在 RedmiBook 的仓库根目录编译并拷贝取 key 的测试客户端：`cargo build --release --example fetch && scp target/release/examples/fetch osaka:~/`。
-
-然后运行（`/etc/phanes-client/gnosis_client.key` 是 `Osaka：只跑 example 时生成客户端密钥` 一节生成的私钥）：
-
-```bash
-./fetch --url https://phanes.wenqing.dev \
-  --client-private-key-file /etc/phanes-client/gnosis_client.key \
-  --gnosis-public-key "<Phanes 的 Gnosis 公钥>" --gnosis-id binance_demo
-```
-
-成功会打印 `granted <gnosis_id>: <gnosis>`（会打印 key 本身，只用于 dummy key），手机收到"神之心已发放"。
+在 Osaka 上 `curl https://phanes.wenqing.dev/info` 应返回 `{"status":"ok",...}`。
 
 | 现象 | 原因 |
 |---|---|
-| `GLIBC_2.xx not found` | Kali 的 glibc 比 Osaka 新。改用 `sudo apt install musl-tools && rustup target add x86_64-unknown-linux-musl && cargo build --release --example fetch --target x86_64-unknown-linux-musl` |
 | 403 + HTML 页面 | Cloudflare Bot Fight Mode / WAF 拦了数据中心 IP，给该 hostname 加 WAF Skip 规则 |
 | 空 404，手机收到"检测到深渊入侵!!!" | 来源 IP 不属于任何客户端。`journalctl` 里的 `blocked request` 记录了全部 header，其中 `cf-connecting-ip` 是 Cloudflare 看到的实际 IP，核对 `[clients.<name>]` 的 `ipv4` / `ipv6` |
 | 空 404，手机收到"检测到未授权的魔神" | 看 `journalctl` 里 `rejected unauthenticated Gnosis request:` 后面的原因：`public key belongs to no client`（公钥没写进 `phanes.toml`，或填到了另一个服务的字段）、`signed with the key of client A but sent from an address of client B`（公钥和 IP 不属于同一个客户端）、`noise: decrypt error`（客户端用的 Phanes 公钥不对） |

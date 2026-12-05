@@ -9,8 +9,10 @@ use futures::{SinkExt, StreamExt};
 use secrecy::{ExposeSecret, SecretBox};
 use serde::Deserialize;
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 use tokio::select;
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{Receiver, channel};
+use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -23,13 +25,13 @@ use super::{Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Initiator, Session}
 use crate::backoff::exponential_backoff;
 use crate::config::LogUrl;
 use crate::noise::{StaticKey, deserialize_key};
-use crate::process_metrics::ProcessSample;
-use crate::shutdown::ShutdownSignal;
+use crate::process_metrics::{ProcessSample, run_process_monitor};
+use crate::shutdown::{ShutdownSignal, shutdown_signal};
 use crate::time::since_unix_epoch;
 
 /// The reporter takes each sample as it arrives, so the channel from the monitor needs no room for
 /// more; samples wait in the outbox instead.
-pub const SAMPLE_CHANNEL_CAPACITY: usize = 1;
+const SAMPLE_CHANNEL_CAPACITY: usize = 1;
 /// How much reporting the outbox holds while Phanes does not acknowledge it; beyond that the oldest
 /// batch is dropped.
 const BUFFERED_DURATION: Duration = Duration::from_secs(3600);
@@ -102,6 +104,10 @@ fn copy_key(key: &SecretBox<StaticKey>) -> SecretBox<StaticKey> {
 
 /// Where to report, and as which process.
 pub struct ReporterConfig {
+    // AI TODO: This is not a good modification. celestia_client contains url, do not store it again here, it's a waste of space, and it also makes code less intuitive to follow.
+    celestia_url: Url,
+    // AI TODO: I still think this variable should be named celestia_client_config, please just add an attribute so parser reads celestia_client in toml file but maps it to celestia_client_config field name.
+    // Please do the same for gnosis client as weill.
     celestia_client: CelestiaClientConfig,
     process_name: String,
 }
@@ -111,13 +117,32 @@ impl ReporterConfig {
     pub fn new(
         celestia_client: CelestiaClientConfig,
         process_name: String,
+        // AI TODO: please change this function to return Self, not Result. After you parsed celestia config from toml file, you can add a helper function to verify the config is valid. If not, then fail fast. Then, all code happen after parsing toml file can assume url is valid.
     ) -> Result<Self, CelestiaUrlError> {
-        build_celestia_url(&celestia_client.url)?;
+        let celestia_url = build_celestia_url(&celestia_client.url)?;
         Ok(Self {
+            celestia_url,
             celestia_client,
             process_name,
         })
     }
+}
+
+/// Starts the process monitor and the Celestia reporter on `runtime`, wired through the sample
+/// channel. Returns the reporter's handle so a caller can wait for its final flush.
+pub fn spawn_reporting(
+    runtime: &Handle,
+    config: ReporterConfig,
+    sample_interval: Duration,
+) -> JoinHandle<()> {
+    let (sample_sender, sample_receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
+    runtime.spawn(run_process_monitor(sample_interval, Some(sample_sender)));
+    runtime.spawn(run_celestia_reporter(
+        config,
+        sample_interval,
+        sample_receiver,
+        shutdown_signal(),
+    ))
 }
 
 /// An established connection: the socket and its Noise session.
@@ -143,11 +168,11 @@ pub async fn run_celestia_reporter(
     let first_sequence =
         u64::try_from(since_unix_epoch().as_millis()).expect("milliseconds since 1970 fit in u64");
     let ReporterConfig {
+        // AI TODO: as said above, please do not store it in another field. This is a wast of space. As we fail fast on config validation, here just assume what we get from celestia_client_config is correct so no further check is needed.
+        celestia_url,
         celestia_client,
         process_name,
     } = config;
-    let celestia_url =
-        build_celestia_url(&celestia_client.url).expect("ReporterConfig::new accepted the URL");
     let hello = Hello { process_name };
     let mut outbox = Outbox::new(first_sequence, buffered_batches);
     let mut shutdown_watcher = pin!(async {

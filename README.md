@@ -44,7 +44,7 @@
 | `phanes` | 总控：Gnosis 发 key，Celestia 收指标 |
 | `market_data_provider` | 交易所行情 → 共享内存 |
 | `dummy_strategy` | 占位策略兼延迟测试 |
-| `examples/` | 冒烟测试工具：`fetch`（取 key）、`bark_push`、`celestia`（模拟上报） |
+| `examples/` | 冒烟测试工具：`bark_push`、`celestia`（模拟上报） |
 
 库在 `crates/`：
 

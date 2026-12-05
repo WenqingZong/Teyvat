@@ -28,13 +28,7 @@ pub(crate) async fn fetch_instrument_rules(
     demo: bool,
     instruments: &HashSet<Instrument>,
 ) -> Result<InstrumentRules> {
-    let mut instruments_by_exchange: HashMap<Exchange, HashSet<Instrument>> = HashMap::new();
-    for instrument in instruments {
-        instruments_by_exchange
-            .entry(instrument.exchange)
-            .or_default()
-            .insert(*instrument);
-    }
+    let instruments_by_exchange = instruments_by_exchange(instruments);
     let mut rules = InstrumentRules::new();
     for (exchange, instruments) in instruments_by_exchange {
         let fetched = match exchange {
@@ -54,7 +48,23 @@ pub(crate) async fn fetch_klines(
     rest: &RestClient<FixedWindow>,
     demo: bool,
     instruments: &HashSet<Instrument>,
-) -> Result<Vec<Kline>> {
+) -> Result<HashMap<Instrument, Vec<Kline>>> {
+    let instruments_by_exchange = instruments_by_exchange(instruments);
+    let mut klines = HashMap::new();
+    for (exchange, instruments) in instruments_by_exchange {
+        let fetched = match exchange {
+            Exchange::Binance => binance::kline::fetch_klines(rest, demo, &instruments).await,
+            Exchange::Okx => Ok(HashMap::new()),
+        };
+        klines.extend(fetched.with_context(|| format!("failed to fetch the {exchange} klines"))?);
+    }
+    Ok(klines)
+}
+
+/// The instruments of each exchange, so a per-venue fetch gets only its own.
+fn instruments_by_exchange(
+    instruments: &HashSet<Instrument>,
+) -> HashMap<Exchange, HashSet<Instrument>> {
     let mut instruments_by_exchange: HashMap<Exchange, HashSet<Instrument>> = HashMap::new();
     for instrument in instruments {
         instruments_by_exchange
@@ -62,15 +72,7 @@ pub(crate) async fn fetch_klines(
             .or_default()
             .insert(*instrument);
     }
-    let mut klines = Vec::new();
-    for (exchange, instruments) in instruments_by_exchange {
-        let fetched = match exchange {
-            Exchange::Binance => binance::kline::fetch_klines(rest, demo, &instruments).await,
-            Exchange::Okx => Ok(Vec::new()),
-        };
-        klines.extend(fetched.with_context(|| format!("failed to fetch the {exchange} klines"))?);
-    }
-    Ok(klines)
+    instruments_by_exchange
 }
 
 /// What every connector may need besides its venue; each worker gets its own clone.

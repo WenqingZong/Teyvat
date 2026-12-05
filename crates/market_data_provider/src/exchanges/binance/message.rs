@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
 
-use super::kline::KlinePayload;
+use super::kline::KlineObject;
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
 use crate::time::milliseconds_to_nanoseconds;
 use layline::types::{
@@ -77,7 +77,7 @@ pub(super) struct KlineEventData {
     #[serde(rename = "E")]
     event_time_milliseconds: NonZeroU64,
     #[serde(rename = "k")]
-    payload: KlinePayload,
+    kline: KlineObject,
 }
 
 #[derive(Deserialize)]
@@ -455,24 +455,23 @@ pub(super) fn event_to_market_data(
     Ok(Some(market_data))
 }
 
-/// One completed k line; `None` while the bar is still forming. The venue's own close time is not
-/// stored: the interval makes it exactly the next bar's open, which strategies join on.
+/// One completed k line; `None` while the bar is still forming. Only the venue's completion flag
+/// decides that, never this machine's clock.
 pub(super) fn kline_event_to_market_data(
     topic: Topic,
     data: &KlineEventData,
     received_time_nanoseconds: NonZeroU64,
 ) -> Option<MarketData> {
-    let is_closed = data.payload.is_closed;
-    data.payload
-        .into_kline(
-            topic.instrument,
-            Some(milliseconds_to_nanoseconds(
-                data.event_time_milliseconds.get(),
-            )),
-            LatencyMetric::received(received_time_nanoseconds),
-            is_closed,
-        )
-        .map(MarketData::Kline)
+    if !data.kline.is_closed {
+        return None;
+    }
+    Some(MarketData::Kline(data.kline.payload.into_kline(
+        topic.instrument,
+        Some(milliseconds_to_nanoseconds(
+            data.event_time_milliseconds.get(),
+        )),
+        LatencyMetric::received(received_time_nanoseconds),
+    )))
 }
 
 /// A futures partial-depth event as one order book; only the top `ORDER_BOOK_DEPTH` levels are kept.

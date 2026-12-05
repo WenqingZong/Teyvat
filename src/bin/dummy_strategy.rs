@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Parser;
 use tokio::runtime::Builder as RuntimeBuilder;
-use tokio::sync::mpsc::channel;
 use tracing::{error, info};
 use tracing_appender::non_blocking::WorkerGuard;
 
@@ -17,11 +16,9 @@ use dummy_strategy::config::StrategyConfig;
 use dummy_strategy::latency_bench::LatencyBench;
 use dummy_strategy::strategy::Strategy;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::celestia::client::{ReporterConfig, SAMPLE_CHANNEL_CAPACITY, run_celestia_reporter};
+use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
-use layline::process_metrics::run_process_monitor;
 use layline::shared_memory::MarketDataReader;
-use layline::shutdown::shutdown_signal;
 use layline::types::{MarketData, Topic};
 
 const SUCCESS_EXIT_CODE: i32 = 0;
@@ -123,21 +120,15 @@ fn run(config_path: &Path, report_interval: Duration) -> Result<()> {
         .enable_all()
         .build()?;
     let process_metrics_interval = Duration::from_secs(process_metrics_interval_seconds.get());
-    let (sample_sender, sample_receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
-    background.spawn(run_process_monitor(
-        process_metrics_interval,
-        Some(sample_sender),
-    ));
-    let reporter = run_celestia_reporter(
+    let reporter = spawn_reporting(
+        background.handle(),
         reporter_config,
         process_metrics_interval,
-        sample_receiver,
-        shutdown_signal(),
     );
     // The reporter stops on SIGINT or SIGTERM once it has told Phanes why; the strategy stops with
     // it, from here because the main thread never leaves the ring loop.
     background.spawn(async {
-        reporter.await;
+        reporter.await.expect("a panic exits through the hook");
         info!("shutting down");
         flush_logs_and_exit(SUCCESS_EXIT_CODE);
     });

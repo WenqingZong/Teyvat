@@ -6,8 +6,11 @@ use rust_decimal::Decimal;
 use crate::types::rkyv_decimal::RkyvDecimal;
 use crate::types::{Instrument, LatencyMetric};
 
-/// We only subscribe to 5 min k line currently
-pub const KLINE_INTERVAL_NANOSECONDS: u64 = 300_000_000_000;
+/// The one interval this system trades, in minutes; the venue's REST and websocket spellings and
+/// the wire interval are all derived from it.
+pub const KLINE_INTERVAL_MINUTES: u64 = 5;
+// AI TODO: you left two magic numbers. Please gie them a name in layline, time.rs (or check and use them if any of the two already exists)
+pub const KLINE_INTERVAL_NANOSECONDS: u64 = KLINE_INTERVAL_MINUTES * 60 * 1_000_000_000;
 
 /// One completed k line. There is no interval field because `KLINE_INTERVAL_NANOSECONDS` defines it,
 /// and a bar on the wire is always finished: the provider drops the bar still being formed. The bar
@@ -21,7 +24,6 @@ pub struct Kline {
     pub exchange_time_nanoseconds: Option<NonZeroU64>,
     pub latency_metric: LatencyMetric,
     pub open_time_nanoseconds: NonZeroU64,
-    /// Always `open_time_nanoseconds` plus `KLINE_INTERVAL_NANOSECONDS`.
     pub close_time_nanoseconds: NonZeroU64,
     #[rkyv(with = RkyvDecimal)]
     pub open_price: Decimal,

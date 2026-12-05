@@ -2,7 +2,6 @@
 //! its handshake and the process by the handshake's `Hello`, logs every sample and acks each batch.
 
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -23,7 +22,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use crate::client_filter::IpClientName;
-use crate::clients::{ClientName, Clients, identify};
+use crate::clients::{ClientName, Clients, Reporter, identify};
 use crate::notify::{Notification, ThrottledNotificationSender, enqueue};
 use crate::request_details::{LOG_INDENT, RequestDetails, RequestHead};
 use crate::service::Service;
@@ -79,24 +78,6 @@ enum ConnectionError {
     Closed,
     #[error("unexpected text frame")]
     UnexpectedText,
-}
-
-/// One reporting process: the client its key belongs to and the process its `Hello` named.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Reporter {
-    client: ClientName,
-    process_name: String,
-}
-
-/// `Osaka/market_data_provider`, as every log line about the reporter names it.
-impl Display for Reporter {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        let Self {
-            client,
-            process_name,
-        } = self;
-        write!(formatter, "{client}/{process_name}")
-    }
 }
 
 impl CelestiaState {
@@ -188,8 +169,7 @@ async fn upgrade(
                 enqueue(
                     &state.notification_sender,
                     Notification::CelestiaConnected {
-                        client: reporter.client.clone(),
-                        process_name: reporter.process_name.clone(),
+                        reporter: reporter.clone(),
                     },
                 );
             }
@@ -215,24 +195,13 @@ async fn upgrade(
             let notification_option = match own_sender_option {
                 // A newer connection of the reporter replaced this one.
                 None => reconnect_notification(reporter, last_message_at.elapsed()),
-                Some(_own_sender) => {
-                    let Reporter {
-                        client,
-                        process_name,
-                    } = reporter;
-                    Some(match exchange_result {
-                        Ok(reason) => Notification::CelestiaClosed {
-                            client,
-                            process_name,
-                            reason,
-                        },
-                        Err(error) => Notification::CelestiaDisconnected {
-                            client,
-                            process_name,
-                            reason: error.to_string(),
-                        },
-                    })
-                }
+                Some(_own_sender) => Some(match exchange_result {
+                    Ok(reason) => Notification::CelestiaClosed { reporter, reason },
+                    Err(error) => Notification::CelestiaDisconnected {
+                        reporter,
+                        reason: error.to_string(),
+                    },
+                }),
             };
             if let Some(notification) = notification_option {
                 enqueue(&state.notification_sender, notification);
@@ -247,15 +216,7 @@ fn reconnect_notification(reporter: Reporter, silence: Duration) -> Option<Notif
         info!("Celestia reporter {reporter} reconnected after {silence:?} of silence, not pushed");
         return None;
     }
-    let Reporter {
-        client,
-        process_name,
-    } = reporter;
-    Some(Notification::CelestiaReconnected {
-        client,
-        process_name,
-        silence,
-    })
+    Some(Notification::CelestiaReconnected { reporter, silence })
 }
 
 /// Security events are logged with the whole request and pushed; the rest only logged.
@@ -520,8 +481,10 @@ mod tests {
             assert_eq!(
                 self.next_notification().await,
                 Some(Notification::CelestiaConnected {
-                    client: ClientName::from(CLIENT_NAME),
-                    process_name: PROCESS_NAME.to_owned(),
+                    reporter: Reporter {
+                        client: ClientName::from(CLIENT_NAME),
+                        process_name: PROCESS_NAME.to_owned(),
+                    },
                 })
             );
             (socket, session)
@@ -531,17 +494,12 @@ mod tests {
         /// right reporter and nothing after it, and returns the reason the push gives.
         async fn loss_reason(&mut self) -> String {
             let notification = self.next_notification().await;
-            let Some(Notification::CelestiaDisconnected {
-                client,
-                process_name,
-                reason,
-            }) = notification
-            else {
+            let Some(Notification::CelestiaDisconnected { reporter, reason }) = notification else {
                 panic!("expected the loss to be pushed, got {notification:?}");
             };
             assert_eq!(
-                (client, process_name.as_str()),
-                (ClientName::from(CLIENT_NAME), PROCESS_NAME)
+                (reporter.client.as_str(), reporter.process_name.as_str()),
+                (CLIENT_NAME, PROCESS_NAME)
             );
             assert_eq!(self.next_notification().await, None);
             reason
@@ -563,8 +521,10 @@ mod tests {
     /// The push of a connection the client closed on purpose.
     fn closed(reason: &str) -> Notification {
         Notification::CelestiaClosed {
-            client: ClientName::from(CLIENT_NAME),
-            process_name: PROCESS_NAME.to_owned(),
+            reporter: Reporter {
+                client: ClientName::from(CLIENT_NAME),
+                process_name: PROCESS_NAME.to_owned(),
+            },
             reason: reason.to_owned(),
         }
     }
@@ -697,8 +657,10 @@ mod tests {
         assert_eq!(
             reconnect_notification(reporter, RECONNECT_PUSH_MIN_SILENCE),
             Some(Notification::CelestiaReconnected {
-                client: ClientName::from(CLIENT_NAME),
-                process_name: PROCESS_NAME.to_owned(),
+                reporter: Reporter {
+                    client: ClientName::from(CLIENT_NAME),
+                    process_name: PROCESS_NAME.to_owned(),
+                },
                 silence: RECONNECT_PUSH_MIN_SILENCE,
             })
         );
