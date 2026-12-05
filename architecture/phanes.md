@@ -55,14 +55,14 @@ Osaka --HTTPS--> Cloudflare --tunnel--> cloudflared --> 127.0.0.1:8888 Phanes (R
 - `src/request_details.rs`：被拒请求的快照 `RequestDetails`（`RequestHead` 加载荷）；`Display` 输出跟在日志消息后面的多行完整内容（4 空格缩进；header 值用 `Debug` 打印，带引号并转义非 ASCII 字节，伪造不出单独一行；载荷 hex 每行 32 字节），`summarize()` 输出推送摘要。
 - `src/notify.rs`：推送事件（启动 / 发放 / 拒绝 / 未认证 / 白名单拦截 / 挂了 / Celestia 连上 / 重连 / 关闭 / 丢失）及其中文文案；后台任务经 `layline::bark::Notifier` 发送：release 构建走 Bark，缺 `[bark]` 就报错退出；debug 构建（本机开发）不需要 Bark，推送改为 `info!` 日志。`enqueue` 把推送放进队列，发送端已关闭时只记一条 error；`ThrottledNotificationSender` 在它前面加一个 `UnauthenticatedThrottle`。未认证的推送按 `Service` 区分，各自有独立的 `ThrottledNotificationSender`；白名单拦截不分服务，一个。
 - `src/bin/phanes.rs`（仓库根目录）：`phanes keygen` 向终端打印一对新的 base64 密钥（不写文件，也不进日志，私钥只应填进它主人的配置），用于新客户端或换密钥；`phanes serve --config <phanes.toml>` 加载配置后启动进程监控（`layline::process_metrics`，间隔为 `process_metrics_interval_seconds`，见 [`overview.md`](overview.md)「进程监控」），整个服务由 supervisor 包裹：任何 panic（panic hook）或致命错误 → 记日志 → 推送"天理陷入沉睡" → 退出码 1。
-- 仓库根目录的 `examples/`（只给测试用的代码放这里，不放进 crate）：`fetch.rs` 模拟客户端取 gnosis（按任意 id 取，所以把 gnosis 当 JSON 打出来）；`bark_push.rs` 发一条 Bark 推送；`celestia.rs` 是 Celestia 的冒烟测试：一个监控自己、并经 `layline::celestia::client` 上报给 Phanes 的进程，和服务的做法相同，不部署任何服务就能验证到 Phanes 的整条链路。
+- 仓库根目录的 `examples/`（只给测试用的代码放这里，不放进 crate）：`bark_push.rs` 发一条 Bark 推送；`celestia.rs` 是 Celestia 的冒烟测试：一个监控自己、并经 `layline::celestia::client` 上报给 Phanes 的进程，和服务的做法相同，不部署任何服务就能验证到 Phanes 的整条链路。
 
 ## Celestia 简化版的现状
 
 market_data_provider 和每个策略都把 `layline::process_metrics` 的样本经 `layline::celestia::client` 上报给 Phanes（Phanes 自己只打本地日志），间隔是各自配置里的 `process_metrics_interval_seconds`：
 
 - **配置**：两者的配置里有同样的 `[celestia_client]` 表（`CelestiaClientConfig`：`url`、`client_celestia_private_key`、`phanes_celestia_public_key`）。私钥是**机器**的：market_data_provider 的安装生成它，并打印公钥给这台机器的 `[clients.<名字>].client_celestia_service_public_key`；策略的安装每次都从 market_data_provider 的配置把这张表的设置拷过来。
-- **上报端**（`run_celestia_reporter`）：和监控一样是 async 任务，放在进程不在热路径上的 runtime 上（见 [`overview.md`](overview.md)「线程模型」）。`ReporterConfig::new` 在启动时把 URL 换成 `/celestia` 的 WebSocket 地址，scheme 不对就拒绝启动。监控任务经 `run_process_monitor` 把样本 `try_send` 进一个容量为 1 的 channel；上报端**不论连上与否都立即取走**（连接、握手和退避期间也一样，靠 `take_samples_while` 和它们一起 `select!`），放进唯一的缓冲 `Outbox`，每个样本一个 `Batch`，收到 ack 才删除。`Outbox` 最多存一小时，满了丢最老的。断线后按 `layline::backoff::exponential_backoff` 重连（1 s → 60 s），重连后补发 `Outbox` 里的全部。上报出任何错都只 warn 并重连，不让进程退出。`run_celestia_reporter` 的最后一个参数是关停信号（进程传入 `layline::shutdown::shutdown_signal()`，即 SIGINT 或 SIGTERM）：信号到达时，已连上就等未确认的 ack（最多 5 秒），发出 reason 为信号名的 Close 帧，再等 Phanes 回 Close（最多 5 秒），然后返回；没连上就直接返回。所有样本发送端都已关闭（监控任务结束）时同样排空后关闭，Close 帧的 reason 是 `no more samples to report`，所以上报端发出的 Close 总带 reason。market_data_provider 和 dummy_strategy 在它返回后 flush 日志并以 0 退出，所以 Ctrl-C 和 `systemctl stop` 在手机上显示为"断绝"，和事故区分开。
+- **上报端**（`run_celestia_reporter`）：和监控一样是 async 任务，放在进程不在热路径上的 runtime 上（见 [`overview.md`](overview.md)「线程模型」）。配置加载时 `CelestiaClientConfig::validate` 把 URL 换成 `/celestia` 的 WebSocket 地址，scheme 不对就拒绝启动；`ReporterConfig` 只持有配置，上报端直接用已验证的 URL。监控任务经 `run_process_monitor` 把样本 `try_send` 进一个容量为 1 的 channel；上报端**不论连上与否都立即取走**（连接、握手和退避期间也一样，靠 `take_samples_while` 和它们一起 `select!`），放进唯一的缓冲 `Outbox`，每个样本一个 `Batch`，收到 ack 才删除。`Outbox` 最多存一小时，满了丢最老的。断线后按 `layline::backoff::exponential_backoff` 重连（1 s → 60 s），重连后补发 `Outbox` 里的全部。上报出任何错都只 warn 并重连，不让进程退出。`run_celestia_reporter` 的最后一个参数是关停信号（进程传入 `layline::shutdown::shutdown_signal()`，即 SIGINT 或 SIGTERM）：信号到达时，已连上就等未确认的 ack（最多 5 秒），发出 reason 为信号名的 Close 帧，再等 Phanes 回 Close（最多 5 秒），然后返回；没连上就直接返回。所有样本发送端都已关闭（监控任务结束）时同样排空后关闭，Close 帧的 reason 是 `no more samples to report`，所以上报端发出的 Close 总带 reason。market_data_provider 和 dummy_strategy 在它返回后 flush 日志并以 0 退出，所以 Ctrl-C 和 `systemctl stop` 在手机上显示为"断绝"，和事故区分开。
 - **进程身份**：Noise 密钥认证的是机器，同一台机器上的进程共用它；握手第 1 帧 `Hello` 里的 `process_name`（来自 `ReporterConfig`）只用来区分它们：market_data_provider 是 `market_data_provider`，策略是它的 `strategy_name`。
 - **Phanes 端**：连上和正常关闭各打一行 `Celestia reporter Osaka/market_data_provider connected` / `disconnected: SIGINT`，被取代时打 `reconnected, replacing its old connection`；推送正文都有 `魔神: <客户端>` 和 `服务: <进程名>` 两行：连上推"已连接至天空岛"；客户端发 Close 推"魔神断绝了与天空岛的连接"，加一行 `原因: <Close 帧的 reason>`（如 `SIGINT`、`SIGTERM`，没给 reason 为"客户端未说明"）；断线、超时、出错推"天空岛监控丢失"，加一行连接出错的原文，如 `原因: no message within 90s`；新连接取代旧连接时只推"已重新连接至天空岛"，加一行 `旧连接最后一条消息: <N> 秒前`，即中断了多久；中断不到 60 秒（如 Cloudflare Tunnel 抖动）不推送，只打一行 `reconnected after <N>s of silence, not pushed`。登记表（`CelestiaState::connections`）和判定都在锁里，所以旧连接恰好自己结束的同时新连接到来，推的也是重连；握手没完成的连接什么都不推；每个样本打两行，和本地的格式相同，前面加上 `<客户端>/<进程名> #<sequence>`；第一行还有样本的 `timestamp_seconds`，区分补发的旧样本和新样本：
 
@@ -75,7 +75,7 @@ Osaka/market_data_provider #1794080694544: thread metrics (cpu, voluntary/involu
 
 ## 客户端如何使用 Gnosis
 
-客户端上的 crate（如 `market_data_provider`）依赖 workspace 里的 `layline`，按 key 类型取 gnosis，类型决定 id（`Gnosis::gnosis_id(demo)`），参考 `market_data_provider/src/gnosis_client.rs` 和 `examples/fetch.rs`：
+客户端上的 crate（如 `market_data_provider`）依赖 workspace 里的 `layline`，按 key 类型取 gnosis，类型决定 id（`Gnosis::gnosis_id(demo)`），参考 `market_data_provider/src/gnosis_client.rs`：
 
 ```rust
 let request = Request::new(BinanceSbeApiKey::gnosis_id(demo), get_current_timestamp_nanoseconds());

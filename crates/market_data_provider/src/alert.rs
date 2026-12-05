@@ -9,6 +9,23 @@ use layline::bark::{BarkMessage, Notifier};
 
 const ALERT_GROUP: &str = "market_data_provider";
 const ALERT_SOUND: &str = "alarm";
+/// Alerts start at this many failures in a row, so a transient venue error stays a log line.
+pub(crate) const FAILURES_BEFORE_ALERT: u32 = 5;
+
+/// The alert for the fifth failure in a row, if this is that failure: a title naming `what` failed
+/// and a body with the attempt count and the reason.
+pub(crate) fn repeated_failure_alert(
+    what: &str,
+    failures: u32,
+    reason: &str,
+) -> Option<(String, String)> {
+    (failures == FAILURES_BEFORE_ALERT).then(|| {
+        (
+            format!("Market Data Provider Cannot {what}"),
+            format!("{failures} attempts failed, still retrying: {reason}"),
+        )
+    })
+}
 
 /// Best effort: a failed alert is logged, never returned, because callers alert on their way to stopping.
 pub(crate) trait SendAlert {

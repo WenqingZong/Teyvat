@@ -25,7 +25,7 @@ pub use currency::Currency;
 pub use exchange::Exchange;
 pub use instrument::Instrument;
 pub use instrument_rule::{InstrumentRule, InstrumentRules};
-pub use kline::{KLINE_INTERVAL_NANOSECONDS, Kline};
+pub use kline::{KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline};
 pub use latency_metric::LatencyMetric;
 pub use market_data::MarketData;
 pub use market_data_type::MarketDataType;

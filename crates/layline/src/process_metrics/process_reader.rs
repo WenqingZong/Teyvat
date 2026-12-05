@@ -21,17 +21,6 @@ pub struct MemoryUsage {
     pub shared_memory_kibibytes: u32,
 }
 
-/// Cumulative counts of one thread since it started, from its `/proc/self/task/<tid>/status`;
-/// `u64` like the kernel's, since a busy thread passes `u32::MAX` within months. Only the rates
-/// derived from them leave the process.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct ContextSwitches {
-    /// The thread gave up the CPU: it blocked or slept.
-    pub(super) voluntary: u64,
-    /// The scheduler took the CPU away, e.g. to run another thread on the same core.
-    pub(super) involuntary: u64,
-}
-
 /// Cumulative counters at one moment.
 pub(super) struct ProcessReading {
     pub(super) taken_at: Instant,
@@ -46,7 +35,12 @@ pub(super) struct ProcessReading {
 pub(super) struct ThreadReading {
     pub(super) name: String,
     pub(super) cpu_ticks: u64,
-    pub(super) context_switches: ContextSwitches,
+    /// The thread gave up the CPU: it blocked or slept. Cumulative since it started, from
+    /// `/proc/self/task/<tid>/status`; `u64` like the kernel's, since a busy thread passes
+    /// `u32::MAX` within months.
+    pub(super) voluntary_context_switches: u64,
+    /// The scheduler took the CPU away, e.g. to run another thread on the same core.
+    pub(super) involuntary_context_switches: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -58,7 +52,7 @@ mod linux {
     use procfs::ProcError;
     use procfs::process::{FDTarget, Process, Status, Task};
 
-    use super::{ContextSwitches, MemoryUsage, ProcessReading, ThreadReading};
+    use super::{MemoryUsage, ProcessReading, ThreadReading};
     use crate::process_metrics::tcp_sockets::linux::read_tcp_byte_counts;
 
     /// The file descriptors this process holds, and the inodes of the sockets among them.
@@ -152,18 +146,15 @@ mod linux {
             Err(ProcError::NotFound(_)) => return Ok(None),
             Err(error) => return Err(error).context("cannot read a thread's status"),
         };
-        let context_switches = ContextSwitches {
-            voluntary: status
-                .voluntary_ctxt_switches
-                .context("thread status lacks voluntary context switches")?,
-            involuntary: status
-                .nonvoluntary_ctxt_switches
-                .context("thread status lacks involuntary context switches")?,
-        };
         Ok(Some(ThreadReading {
             name: stat.comm,
             cpu_ticks: stat.utime.saturating_add(stat.stime),
-            context_switches,
+            voluntary_context_switches: status
+                .voluntary_ctxt_switches
+                .context("thread status lacks voluntary context switches")?,
+            involuntary_context_switches: status
+                .nonvoluntary_ctxt_switches
+                .context("thread status lacks involuntary context switches")?,
         }))
     }
 }

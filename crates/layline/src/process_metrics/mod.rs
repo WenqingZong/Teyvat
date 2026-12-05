@@ -218,8 +218,6 @@ fn compute_sample(
         .iter()
         .map(|(thread_id, thread)| {
             let previous_thread_option = previous.threads_by_id.get(thread_id);
-            let previous_switches_option =
-                previous_thread_option.map(|previous_thread| previous_thread.context_switches);
             ThreadSample {
                 thread_id: *thread_id,
                 name: thread.name.clone(),
@@ -228,12 +226,14 @@ fn compute_sample(
                     thread.cpu_ticks,
                 )),
                 voluntary_context_switches_per_second: per_second(increase_since(
-                    previous_switches_option.map(|switches| switches.voluntary),
-                    thread.context_switches.voluntary,
+                    previous_thread_option
+                        .map(|previous_thread| previous_thread.voluntary_context_switches),
+                    thread.voluntary_context_switches,
                 )),
                 involuntary_context_switches_per_second: per_second(increase_since(
-                    previous_switches_option.map(|switches| switches.involuntary),
-                    thread.context_switches.involuntary,
+                    previous_thread_option
+                        .map(|previous_thread| previous_thread.involuntary_context_switches),
+                    thread.involuntary_context_switches,
                 )),
             }
         })
@@ -293,7 +293,7 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
-    use crate::process_metrics::process_reader::{ContextSwitches, ThreadReading};
+    use crate::process_metrics::process_reader::ThreadReading;
     use crate::process_metrics::tcp_sockets::TcpByteCount;
 
     const MEBIBYTE_IN_KIBIBYTES: u32 = 1024;
@@ -309,10 +309,8 @@ mod tests {
         ThreadReading {
             name: name.to_owned(),
             cpu_ticks,
-            context_switches: ContextSwitches {
-                voluntary,
-                involuntary,
-            },
+            voluntary_context_switches: voluntary,
+            involuntary_context_switches: involuntary,
         }
     }
 

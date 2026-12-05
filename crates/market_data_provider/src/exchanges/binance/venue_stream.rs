@@ -121,7 +121,7 @@ pub(super) fn sbe_stream_name<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::types::{Exchange, Instrument};
+    use layline::types::{Exchange, Instrument, KLINE_INTERVAL_MINUTES};
 
     fn topic(underlying_type: UnderlyingType, market_data_type: MarketDataType) -> Topic {
         Topic {
@@ -233,6 +233,7 @@ mod tests {
 
     #[test]
     fn stream_names_follow_binance_spelling() {
+        assert_eq!(format!("kline_{KLINE_INTERVAL_MINUTES}m"), KLINE_CHANNEL);
         let (spot_endpoint, spot_bbo) = route(&topic(UnderlyingType::Spot, MarketDataType::Bbo));
         assert_eq!(BinanceEndpoint::SpotSbe, spot_endpoint);
         assert_eq!("btcusdt@bestBidAsk", spot_bbo);

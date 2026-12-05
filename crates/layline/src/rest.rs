@@ -6,6 +6,7 @@ use std::sync::Arc;
 use reqwest::{Response, StatusCode};
 use tokio::time::sleep_until;
 use tracing::error;
+use url::Url;
 
 use crate::http::REQUEST_TIMEOUT;
 use crate::rate_limit::{RateLimiter, RequestWeight};
@@ -73,10 +74,10 @@ impl<L: RateLimiter> RestClient<L> {
         &self,
         host: Host,
         weight: RequestWeight,
-        url: &str,
+        url: &Url,
     ) -> reqwest::Result<Response> {
         wait_for_budget(self.limiter(host), weight).await;
-        let response = self.http.get(url).send().await?;
+        let response = self.http.get(url.clone()).send().await?;
         let status = response.status();
         if is_rate_limit_refusal(status) {
             error!("{host} answered {status}, which the rate limiter should have prevented: {url}");
@@ -181,7 +182,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_response_is_returned() {
-        let url = serve_once("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let url = Url::parse(&serve_once("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await)
+            .expect("the test URL is valid");
         let response = client()
             .get(host(), weight(1), &url)
             .await
@@ -192,7 +194,10 @@ mod tests {
     #[tokio::test]
     #[should_panic(expected = "which the rate limiter should have prevented")]
     async fn a_429_is_a_bug() {
-        let url = serve_once("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n").await;
+        let url = Url::parse(
+            &serve_once("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n").await,
+        )
+        .expect("the test URL is valid");
         let _ = client().get(host(), weight(1), &url).await;
     }
 

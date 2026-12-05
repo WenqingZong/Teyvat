@@ -1,37 +1,10 @@
 use std::num::NonZeroU64;
 
-use layline::types::{Bbo, Kline, MarketData, OrderBook, Price, Trade};
+use layline::types::MarketData;
 
+/// A strategy's entry point: every market data message arrives here, whatever its type.
 pub trait Strategy {
-    fn on_bbo(&mut self, bbo: &Bbo, received_at_nanoseconds: NonZeroU64);
-
-    fn on_trade(&mut self, trade: &Trade, received_at_nanoseconds: NonZeroU64);
-
-    fn on_aggregate_trade(&mut self, trade: &Trade, received_at_nanoseconds: NonZeroU64);
-
-    fn on_order_book(&mut self, order_book: &OrderBook, received_at_nanoseconds: NonZeroU64);
-
-    fn on_mark_price(&mut self, price: &Price, received_at_nanoseconds: NonZeroU64);
-
-    fn on_index_price(&mut self, price: &Price, received_at_nanoseconds: NonZeroU64);
-
-    fn on_kline(&mut self, kline: &Kline, received_at_nanoseconds: NonZeroU64);
-
-    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
-        match data {
-            MarketData::Bbo(bbo) => self.on_bbo(bbo, received_at_nanoseconds),
-            MarketData::Trade(trade) => self.on_trade(trade, received_at_nanoseconds),
-            MarketData::AggregateTrade(trade) => {
-                self.on_aggregate_trade(trade, received_at_nanoseconds)
-            }
-            MarketData::OrderBook(order_book) => {
-                self.on_order_book(order_book, received_at_nanoseconds)
-            }
-            MarketData::MarkPrice(price) => self.on_mark_price(price, received_at_nanoseconds),
-            MarketData::IndexPrice(price) => self.on_index_price(price, received_at_nanoseconds),
-            MarketData::Kline(kline) => self.on_kline(kline, received_at_nanoseconds),
-        }
-    }
+    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64);
 }
 
 #[cfg(test)]
@@ -41,7 +14,9 @@ mod tests {
     use super::*;
     use layline::testing::{test_kline, test_order_book, test_price, test_trade};
     use layline::time::get_current_timestamp_nanoseconds;
-    use layline::types::{Currency, Exchange, Instrument, LatencyMetric, Side, UnderlyingType};
+    use layline::types::{
+        Bbo, Currency, Exchange, Instrument, LatencyMetric, Side, Trade, UnderlyingType,
+    };
 
     #[derive(Default)]
     struct Recorder {
@@ -55,32 +30,20 @@ mod tests {
     }
 
     impl Strategy for Recorder {
-        fn on_bbo(&mut self, bbo: &Bbo, _received_at_nanoseconds: NonZeroU64) {
-            self.bbo_sequences.push(bbo.sequence);
-        }
-
-        fn on_trade(&mut self, trade: &Trade, _received_at_nanoseconds: NonZeroU64) {
-            self.trade_sequences.push(trade.sequence);
-        }
-
-        fn on_aggregate_trade(&mut self, trade: &Trade, _received_at_nanoseconds: NonZeroU64) {
-            self.aggregate_trade_sequences.push(trade.sequence);
-        }
-
-        fn on_order_book(&mut self, order_book: &OrderBook, _received_at_nanoseconds: NonZeroU64) {
-            self.order_book_sequences.push(order_book.sequence);
-        }
-
-        fn on_mark_price(&mut self, price: &Price, _received_at_nanoseconds: NonZeroU64) {
-            self.mark_prices.push(price.price);
-        }
-
-        fn on_index_price(&mut self, price: &Price, _received_at_nanoseconds: NonZeroU64) {
-            self.index_prices.push(price.price);
-        }
-
-        fn on_kline(&mut self, kline: &Kline, _received_at_nanoseconds: NonZeroU64) {
-            self.kline_open_times.push(kline.open_time_nanoseconds);
+        fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
+            match data {
+                MarketData::Bbo(bbo) => self.bbo_sequences.push(bbo.sequence),
+                MarketData::Trade(trade) => self.trade_sequences.push(trade.sequence),
+                MarketData::AggregateTrade(trade) => {
+                    self.aggregate_trade_sequences.push(trade.sequence)
+                }
+                MarketData::OrderBook(order_book) => {
+                    self.order_book_sequences.push(order_book.sequence)
+                }
+                MarketData::MarkPrice(price) => self.mark_prices.push(price.price),
+                MarketData::IndexPrice(price) => self.index_prices.push(price.price),
+                MarketData::Kline(kline) => self.kline_open_times.push(kline.open_time_nanoseconds),
+            }
         }
     }
 

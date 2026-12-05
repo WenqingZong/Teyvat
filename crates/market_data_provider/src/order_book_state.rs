@@ -118,8 +118,8 @@ impl OrderBookState {
 
         self.bids.clear();
         self.asks.clear();
-        insert_levels(&mut self.bids, &snapshot.bids);
-        insert_levels(&mut self.asks, &snapshot.asks);
+        apply_levels(&mut self.bids, &snapshot.bids);
+        apply_levels(&mut self.asks, &snapshot.asks);
         self.last_sequence = snapshot.sequence;
         self.synced = false;
 
@@ -211,14 +211,6 @@ fn fill_levels<'a>(
         count += 1;
     }
     count
-}
-
-fn insert_levels(book: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
-    for level in levels {
-        if !level.size.is_zero() {
-            book.insert(level.price, level.size);
-        }
-    }
 }
 
 fn apply_levels(book: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {

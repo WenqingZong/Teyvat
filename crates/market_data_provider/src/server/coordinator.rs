@@ -42,14 +42,14 @@ impl Coordinator {
     pub(crate) async fn backfill_klines(
         &mut self,
         strategy_name: &StrategyName,
-        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
+        klines_by_topic: HashMap<Topic, Vec<Kline>>,
     ) -> HashMap<Topic, String> {
         let mut klines_by_exchange: HashMap<Exchange, HashMap<Topic, Vec<Kline>>> = HashMap::new();
         for (topic, klines) in klines_by_topic {
             klines_by_exchange
                 .entry(topic.instrument.exchange)
                 .or_default()
-                .insert(*topic, klines.clone());
+                .insert(topic, klines);
         }
         let mut failures = HashMap::new();
         for (exchange, klines) in klines_by_exchange {
@@ -63,7 +63,7 @@ impl Coordinator {
                     continue;
                 }
             };
-            failures.extend(worker.backfill_klines(strategy_name, &klines).await);
+            failures.extend(worker.backfill_klines(strategy_name, klines).await);
         }
         for (reason, topics) in group_by_reason(&failures) {
             let formatted_topics = format_topics(&topics);

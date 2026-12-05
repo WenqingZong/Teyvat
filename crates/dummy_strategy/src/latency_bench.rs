@@ -10,7 +10,7 @@ use tracing::info;
 
 use crate::strategy::Strategy;
 use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{Bbo, Kline, LatencyMetric, MarketDataType, OrderBook, Price, Topic, Trade};
+use layline::types::{LatencyMetric, MarketData, Topic};
 
 const PERCENTILES: [f64; 4] = [0.5, 0.9, 0.99, 0.999];
 const NANOSECONDS_PER_MICROSECOND: f64 = 1_000.0;
@@ -206,60 +206,8 @@ fn microseconds(nanoseconds: u64) -> String {
 }
 
 impl Strategy for LatencyBench {
-    fn on_bbo(&mut self, bbo: &Bbo, received_at_nanoseconds: NonZeroU64) {
-        let topic = Topic {
-            instrument: bbo.instrument,
-            market_data_type: MarketDataType::Bbo,
-        };
-        self.record(topic, bbo.latency_metric, received_at_nanoseconds);
-    }
-
-    fn on_trade(&mut self, trade: &Trade, received_at_nanoseconds: NonZeroU64) {
-        let topic = Topic {
-            instrument: trade.instrument,
-            market_data_type: MarketDataType::Trade,
-        };
-        self.record(topic, trade.latency_metric, received_at_nanoseconds);
-    }
-
-    fn on_aggregate_trade(&mut self, trade: &Trade, received_at_nanoseconds: NonZeroU64) {
-        let topic = Topic {
-            instrument: trade.instrument,
-            market_data_type: MarketDataType::AggregateTrade,
-        };
-        self.record(topic, trade.latency_metric, received_at_nanoseconds);
-    }
-
-    fn on_order_book(&mut self, order_book: &OrderBook, received_at_nanoseconds: NonZeroU64) {
-        let topic = Topic {
-            instrument: order_book.instrument,
-            market_data_type: MarketDataType::OrderBook,
-        };
-        self.record(topic, order_book.latency_metric, received_at_nanoseconds);
-    }
-
-    fn on_mark_price(&mut self, price: &Price, received_at_nanoseconds: NonZeroU64) {
-        let topic = Topic {
-            instrument: price.instrument,
-            market_data_type: MarketDataType::MarkPrice,
-        };
-        self.record(topic, price.latency_metric, received_at_nanoseconds);
-    }
-
-    fn on_index_price(&mut self, price: &Price, received_at_nanoseconds: NonZeroU64) {
-        let topic = Topic {
-            instrument: price.instrument,
-            market_data_type: MarketDataType::IndexPrice,
-        };
-        self.record(topic, price.latency_metric, received_at_nanoseconds);
-    }
-
-    fn on_kline(&mut self, kline: &Kline, received_at_nanoseconds: NonZeroU64) {
-        let topic = Topic {
-            instrument: kline.instrument,
-            market_data_type: MarketDataType::Kline,
-        };
-        self.record(topic, kline.latency_metric, received_at_nanoseconds);
+    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
+        self.record(data.topic(), data.latency_metric(), received_at_nanoseconds);
     }
 }
 
@@ -269,7 +217,9 @@ mod tests {
 
     use super::*;
     use layline::testing::test_order_book;
-    use layline::types::{Currency, Exchange, Instrument, MarketData, Side, UnderlyingType};
+    use layline::types::{
+        Bbo, Currency, Exchange, Instrument, MarketData, OrderBook, Side, Trade, UnderlyingType,
+    };
 
     /// The most a reported percentile may differ from the exact one.
     const PERCENTILE_RELATIVE_TOLERANCE: f64 = 0.001;

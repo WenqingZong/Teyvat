@@ -75,13 +75,13 @@ impl WorkerHandle {
     pub(crate) async fn backfill_klines(
         &self,
         strategy_name: &StrategyName,
-        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
+        klines_by_topic: HashMap<Topic, Vec<Kline>>,
     ) -> WorkerReply {
         let (reply_sender, reply_receiver) = oneshot::channel();
         let topics: HashSet<Topic> = klines_by_topic.keys().copied().collect();
         let command = WorkerCommand::BackfillKlines(BackfillKlines {
             strategy_name: strategy_name.clone(),
-            klines_by_topic: klines_by_topic.clone(),
+            klines_by_topic,
             reply_sender,
         });
         self.send(command, topics, reply_receiver).await
@@ -163,6 +163,28 @@ struct StrategyRings {
     writers: HashMap<RingKey, MarketDataWriter>,
 }
 
+impl StrategyRings {
+    /// The strategy's writer for `ring_key`, opening the ring on first use.
+    fn writer(
+        &mut self,
+        root_directory: &Path,
+        strategy_name: &StrategyName,
+        ring_key: RingKey,
+    ) -> Result<&mut MarketDataWriter> {
+        if let Entry::Vacant(entry) = self.writers.entry(ring_key) {
+            entry.insert(MarketDataWriter::open(
+                root_directory,
+                strategy_name,
+                ring_key,
+            )?);
+        }
+        Ok(self
+            .writers
+            .get_mut(&ring_key)
+            .expect("the writer was opened above"))
+    }
+}
+
 /// Writes every bar of `entries` into `writer`, which already points at the ring.
 fn write_klines(writer: &MarketDataWriter, entries: &[(Topic, &Vec<Kline>)]) {
     for (_, klines) in entries {
@@ -196,6 +218,10 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                 }
                 data = self.connector.next_event() => self.publish(&data),
             }
+            // A strategy with neither topics nor rings is gone; a backfilled strategy keeps its
+            // writers until `set_topics` joins the rings.
+            self.strategies
+                .retain(|_, rings| !rings.topics.is_empty() || !rings.writers.is_empty());
             if self.strategies.is_empty() {
                 break;
             }
@@ -223,35 +249,18 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
         }
         for (ring_key, entries) in klines_by_ring {
             let rings = self.strategies.entry(strategy_name.clone()).or_default();
-            if let Entry::Vacant(entry) = rings.writers.entry(ring_key) {
-                match MarketDataWriter::open(&self.root_directory, strategy_name, ring_key) {
-                    Ok(writer) => {
-                        entry.insert(writer);
-                    }
-                    Err(error) => {
-                        let reason = format!("{error:#}");
-                        for (topic, _) in entries {
-                            failures.insert(topic, reason.clone());
-                        }
-                        continue;
+            match rings.writer(&self.root_directory, strategy_name, ring_key) {
+                Ok(writer) => {
+                    writer.reset();
+                    write_klines(writer, &entries);
+                }
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    for (topic, _) in entries {
+                        failures.insert(topic, reason.clone());
                     }
                 }
             }
-            let writer = rings
-                .writers
-                .get_mut(&ring_key)
-                .expect("the writer was opened above");
-            writer.reset();
-            write_klines(writer, &entries);
-        }
-        // A backfill always precedes its subscription on the same command channel. If every ring
-        // failed, leave no empty strategy behind so the worker can stop as usual.
-        if self
-            .strategies
-            .get(strategy_name)
-            .is_some_and(|rings| rings.topics.is_empty() && rings.writers.is_empty())
-        {
-            self.strategies.remove(strategy_name);
         }
         failures
     }
@@ -266,8 +275,9 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
         let mut failures = WorkerReply::new();
         let rings = self.strategies.entry(strategy_name.clone()).or_default();
         let dropped: Vec<Topic> = rings.topics.difference(topics).copied().collect();
+        let added: Vec<Topic> = topics.difference(&rings.topics).copied().collect();
         let mut opened = HashSet::new();
-        for topic in topics.difference(&rings.topics) {
+        for topic in added {
             // The router groups topics by exchange, so a topic of another exchange is a bug; the
             // panic stops the whole provider.
             let exchange = Connector::EXCHANGE;
@@ -275,19 +285,14 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                 exchange, topic.instrument.exchange,
                 "{exchange} worker was sent {topic}"
             );
-            if let Entry::Vacant(entry) = rings.writers.entry(topic.ring_key()) {
-                match MarketDataWriter::open(&self.root_directory, strategy_name, topic.ring_key())
-                {
-                    Ok(writer) => {
-                        entry.insert(writer);
-                    }
-                    Err(error) => {
-                        failures.insert(*topic, format!("{error:#}"));
-                        continue;
-                    }
+            match rings.writer(&self.root_directory, strategy_name, topic.ring_key()) {
+                Ok(_) => {
+                    opened.insert(topic);
+                }
+                Err(error) => {
+                    failures.insert(topic, format!("{error:#}"));
                 }
             }
-            opened.insert(*topic);
         }
 
         let newly_wanted: HashSet<Topic> = opened
@@ -317,9 +322,6 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
         }
         let used: HashSet<RingKey> = rings.topics.iter().map(Topic::ring_key).collect();
         rings.writers.retain(|ring_key, _| used.contains(ring_key));
-        if rings.topics.is_empty() {
-            self.strategies.remove(strategy_name);
-        }
 
         let unwanted: HashSet<Topic> = dropped
             .into_iter()
@@ -631,7 +633,7 @@ pub(super) mod tests {
 
         assert!(
             worker
-                .backfill_klines(&strategy_name, &history)
+                .backfill_klines(&strategy_name, history)
                 .await
                 .is_empty()
         );
@@ -671,7 +673,7 @@ pub(super) mod tests {
 
         assert!(
             worker
-                .backfill_klines(&strategy_name, &history)
+                .backfill_klines(&strategy_name, history)
                 .await
                 .is_empty()
         );
@@ -710,7 +712,7 @@ pub(super) mod tests {
         )]);
         assert!(
             worker
-                .backfill_klines(&strategy_name, &history)
+                .backfill_klines(&strategy_name, history)
                 .await
                 .is_empty()
         );
@@ -749,7 +751,7 @@ pub(super) mod tests {
         )]);
         assert!(
             worker
-                .backfill_klines(&second_strategy_name, &history)
+                .backfill_klines(&second_strategy_name, history)
                 .await
                 .is_empty()
         );

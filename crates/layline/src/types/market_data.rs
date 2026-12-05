@@ -1,4 +1,4 @@
-use crate::types::{Bbo, Kline, MarketDataType, OrderBook, Price, Topic, Trade};
+use crate::types::{Bbo, Kline, LatencyMetric, MarketDataType, OrderBook, Price, Topic, Trade};
 
 // Deliberately inline: boxing the order book would add an allocation on the market data path. The
 // enum is about 700 bytes; revisit if the latency benches show the copies matter.
@@ -16,6 +16,17 @@ pub enum MarketData {
 }
 
 impl MarketData {
+    /// The timestamps every variant carries, for a strategy that records latency generically.
+    pub fn latency_metric(&self) -> LatencyMetric {
+        match self {
+            MarketData::Bbo(bbo) => bbo.latency_metric,
+            MarketData::Trade(trade) | MarketData::AggregateTrade(trade) => trade.latency_metric,
+            MarketData::OrderBook(order_book) => order_book.latency_metric,
+            MarketData::MarkPrice(price) | MarketData::IndexPrice(price) => price.latency_metric,
+            MarketData::Kline(kline) => kline.latency_metric,
+        }
+    }
+
     pub fn topic(&self) -> Topic {
         match self {
             MarketData::Bbo(bbo) => Topic {

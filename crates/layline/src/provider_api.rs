@@ -153,13 +153,6 @@ impl Deref for SortedTopics {
         &self.0
     }
 }
-
-impl From<HashSet<Topic>> for SortedTopics {
-    fn from(topics: HashSet<Topic>) -> Self {
-        Self(topics)
-    }
-}
-
 impl From<SortedTopics> for HashSet<Topic> {
     fn from(topics: SortedTopics) -> Self {
         topics.0

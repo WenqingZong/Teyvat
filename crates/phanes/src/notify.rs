@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::error;
 
-use crate::clients::ClientName;
+use crate::clients::{ClientName, Reporter};
 use crate::request_details::RequestDetails;
 use crate::service::{Language, Service};
 use layline::bark::{BarkMessage, Notifier};
@@ -63,28 +63,24 @@ pub enum Notification {
     /// A reporting process finished the Celestia handshake: `client` is the machine its key
     /// belongs to, `process_name` the process its `Hello` named.
     CelestiaConnected {
-        client: ClientName,
-        process_name: String,
+        reporter: Reporter,
     },
     /// A reporting process connected again while Phanes still held its old connection, whose
     /// link had died unnoticed; `silence` is how long ago the old connection last heard from it.
     CelestiaReconnected {
-        client: ClientName,
-        process_name: String,
+        reporter: Reporter,
         silence: Duration,
     },
     /// A reporting process closed its connection on purpose; `reason` is the one it gave, such as
     /// the signal that stopped it.
     CelestiaClosed {
-        client: ClientName,
-        process_name: String,
+        reporter: Reporter,
         reason: String,
     },
     /// The connection of a reporting process was lost: a dropped link, an idle timeout or an
     /// error, which `reason` names.
     CelestiaDisconnected {
-        client: ClientName,
-        process_name: String,
+        reporter: Reporter,
         reason: String,
     },
 }
@@ -158,20 +154,13 @@ impl Notification {
                 format!("原因: {reason}"),
                 ALARM_SOUND,
             ),
-            Self::CelestiaConnected {
-                client,
-                process_name,
-            } => (
+            Self::CelestiaConnected { reporter } => (
                 "已连接至天空岛".to_owned(),
-                format_reporter(client, process_name),
+                format_reporter(reporter),
                 DEFAULT_SOUND,
             ),
-            Self::CelestiaReconnected {
-                client,
-                process_name,
-                silence,
-            } => {
-                let reporter = format_reporter(client, process_name);
+            Self::CelestiaReconnected { reporter, silence } => {
+                let reporter = format_reporter(reporter);
                 let silence_seconds = silence.as_secs();
                 (
                     "已重新连接至天空岛".to_owned(),
@@ -179,24 +168,16 @@ impl Notification {
                     DEFAULT_SOUND,
                 )
             }
-            Self::CelestiaClosed {
-                client,
-                process_name,
-                reason,
-            } => {
-                let reporter = format_reporter(client, process_name);
+            Self::CelestiaClosed { reporter, reason } => {
+                let reporter = format_reporter(reporter);
                 (
                     "魔神断绝了与天空岛的连接".to_owned(),
                     format!("{reporter}\n原因: {reason}"),
                     DEFAULT_SOUND,
                 )
             }
-            Self::CelestiaDisconnected {
-                client,
-                process_name,
-                reason,
-            } => {
-                let reporter = format_reporter(client, process_name);
+            Self::CelestiaDisconnected { reporter, reason } => {
+                let reporter = format_reporter(reporter);
                 (
                     "天空岛监控丢失".to_owned(),
                     format!("{reporter}\n原因: {reason}"),
@@ -214,8 +195,8 @@ impl Notification {
 }
 
 /// The body of the Celestia connection pushes: which machine, and which process on it.
-fn format_reporter(client: &ClientName, process_name: &str) -> String {
-    format!("魔神: {client}\n服务: {process_name}")
+fn format_reporter(reporter: &Reporter) -> String {
+    format!("魔神: {}\n服务: {}", reporter.client, reporter.process_name)
 }
 
 /// Pushes at most one `Unauthenticated` per interval and counts the rest.
@@ -402,8 +383,10 @@ mod tests {
     #[test]
     fn celestia_connected_message_names_client_and_process() {
         let message = Notification::CelestiaConnected {
-            client: "Osaka".into(),
-            process_name: "market_data_provider".to_owned(),
+            reporter: Reporter {
+                client: "Osaka".into(),
+                process_name: "market_data_provider".to_owned(),
+            },
         }
         .to_bark_message();
         assert_eq!(message.title, "已连接至天空岛");
@@ -415,8 +398,10 @@ mod tests {
     #[test]
     fn celestia_disconnected_message_names_client_process_and_reason() {
         let message = Notification::CelestiaDisconnected {
-            client: "Osaka".into(),
-            process_name: "market_data_provider".to_owned(),
+            reporter: Reporter {
+                client: "Osaka".into(),
+                process_name: "market_data_provider".to_owned(),
+            },
             reason: "no message within 90s".to_owned(),
         }
         .to_bark_message();
@@ -432,8 +417,10 @@ mod tests {
     #[test]
     fn celestia_closed_message_names_client_process_and_reason() {
         let message = Notification::CelestiaClosed {
-            client: "Osaka".into(),
-            process_name: "market_data_provider".to_owned(),
+            reporter: Reporter {
+                client: "Osaka".into(),
+                process_name: "market_data_provider".to_owned(),
+            },
             reason: "SIGINT".to_owned(),
         }
         .to_bark_message();
@@ -447,8 +434,10 @@ mod tests {
     #[test]
     fn celestia_reconnected_message_names_client_process_and_silence() {
         let message = Notification::CelestiaReconnected {
-            client: "Osaka".into(),
-            process_name: "market_data_provider".to_owned(),
+            reporter: Reporter {
+                client: "Osaka".into(),
+                process_name: "market_data_provider".to_owned(),
+            },
             silence: Duration::from_secs(42),
         }
         .to_bark_message();

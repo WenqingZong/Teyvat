@@ -55,7 +55,7 @@ pub async fn serve(
 ) -> Result<()> {
     let rest = RestClient::new(rest_budgets());
     let context = ConnectorContext {
-        gnosis_client: GnosisClient::new(config.gnosis_client)?,
+        gnosis_client: GnosisClient::new(config.gnosis_client_config)?,
         notifier: Notifier::new(RELEASE_BUILD, config.bark)?,
         rest_client: rest.clone(),
     };

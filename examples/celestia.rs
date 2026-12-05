@@ -12,20 +12,15 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use secrecy::SecretString;
-use tokio::spawn;
-use tokio::sync::mpsc::channel;
+use tokio::runtime::Handle;
 use tracing::info;
 use url::Url;
 
-use layline::celestia::client::{
-    CelestiaClientConfig, ReporterConfig, SAMPLE_CHANNEL_CAPACITY, run_celestia_reporter,
-};
+use layline::celestia::client::{CelestiaClientConfig, ReporterConfig, spawn_reporting};
 use layline::config::LogUrl;
 use layline::logging::init_tracing;
 use layline::noise::decode_key;
-use layline::process_metrics::run_process_monitor;
 use layline::secrets::read_secret_file;
-use layline::shutdown::shutdown_signal;
 
 #[derive(Parser)]
 struct Arguments {
@@ -56,17 +51,12 @@ async fn main() -> Result<()> {
         )?)?,
         phanes_celestia_public_key: decode_key(&arguments.celestia_public_key)?,
     };
-    let reporter_config = ReporterConfig::new(celestia_client, arguments.process_name)?;
+    celestia_client.validate()?;
+    let reporter_config = ReporterConfig::new(celestia_client, arguments.process_name);
     let interval = Duration::from_secs(arguments.process_metrics_interval_seconds.get());
-    let (sample_sender, sample_receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
-    spawn(run_process_monitor(interval, Some(sample_sender)));
-    run_celestia_reporter(
-        reporter_config,
-        interval,
-        sample_receiver,
-        shutdown_signal(),
-    )
-    .await;
+    spawn_reporting(&Handle::current(), reporter_config, interval)
+        .await
+        .expect("the reporter task does not panic");
     info!("exiting");
     Ok(())
 }

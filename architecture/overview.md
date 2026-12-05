@@ -42,7 +42,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 | bin `phanes` | `src/bin/phanes.rs` | RedmiBook |
 | bin `market_data_provider` | `src/bin/market_data_provider.rs` | Osaka |
 | bin `dummy_strategy` | `src/bin/dummy_strategy.rs` | Osaka |
-| example `fetch` / `bark_push` / `celestia` | `examples/`：模拟 Osaka 取 key、发一条 Bark 推送、Celestia 上报的冒烟测试 | 在 RedmiBook 编译，按需拷贝 |
+| example `bark_push` / `celestia` | `examples/`：发一条 Bark 推送、Celestia 上报的冒烟测试 | 在 RedmiBook 编译，按需拷贝 |
 
 其余代码都在 `crates/` 下的库里：
 
