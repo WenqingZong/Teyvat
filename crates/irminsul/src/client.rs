@@ -113,6 +113,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use layline::config::LogUrl;
 
     #[derive(Debug, PartialEq, Row, Serialize, Deserialize)]
     struct TestRow {
@@ -122,7 +123,7 @@ mod tests {
 
     fn config(mock: &Mock) -> IrminsulConfig {
         IrminsulConfig {
-            url: Url::parse(mock.url()).expect("the mock URL parses"),
+            url: LogUrl(Url::parse(mock.url()).expect("the mock URL parses")),
             database: "phanes".to_owned(),
             user: "phanes".to_owned(),
             password: SecretString::from("secret"),

@@ -1,15 +1,16 @@
 //! The `[irminsul]` table of a service TOML config.
 
+use layline::config::LogUrl;
 use secrecy::SecretString;
 use serde::Deserialize;
-use url::{Host, Url};
+use url::Host;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IrminsulConfig {
     /// Base URL, such as `http://127.0.0.1:8123`. Plain HTTP is only accepted to a loopback
     /// address; a remote endpoint must use HTTPS, because the password travels in a header
-    pub url: Url,
+    pub url: LogUrl,
     pub database: String,
     pub user: String,
     pub password: SecretString,
@@ -58,8 +59,8 @@ impl IrminsulConfig {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
+fn is_loopback(url: &LogUrl) -> bool {
+    match url.0.host() {
         Some(Host::Ipv4(address)) => address.is_loopback(),
         Some(Host::Ipv6(address)) => address.is_loopback(),
         Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
@@ -79,8 +80,10 @@ fn is_identifier(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use secrecy::{ExposeSecret, SecretString};
+    use url::Url;
 
     use super::*;
+    use layline::config::LogUrl;
 
     const VALID: &str = r#"
 url = "http://127.0.0.1:8123"
@@ -132,7 +135,7 @@ password = "secret"
         ));
 
         let config = IrminsulConfig {
-            url: Url::parse("http://127.0.0.1:8123").expect("url parses"),
+            url: LogUrl(Url::parse("http://127.0.0.1:8123").expect("url parses")),
             database: "phanes".to_owned(),
             user: String::new(),
             password: SecretString::from("secret"),
