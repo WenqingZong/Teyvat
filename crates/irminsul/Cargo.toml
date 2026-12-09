@@ -1,0 +1,24 @@
+[package]
+name = "irminsul"
+description = "Common code for communicating with database (The Irminsul)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+clickhouse.workspace = true
+layline.workspace = true
+serde.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+clickhouse = { workspace = true, features = ["test-util"] }
+layline-testing.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

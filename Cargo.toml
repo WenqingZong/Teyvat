@@ -14,6 +14,7 @@ publish = false
 
 [dependencies]
 dummy_strategy.workspace = true
+irminsul.workspace = true
 layline.workspace = true
 market_data_provider.workspace = true
 phanes.workspace = true
@@ -62,6 +63,7 @@ authors = ["Wenqing Zong"]
 
 [workspace.dependencies]
 dummy_strategy = { path = "crates/dummy_strategy" }
+irminsul = { path = "crates/irminsul" }
 layline = { path = "crates/layline" }
 layline-testing = { path = "crates/layline-testing" }
 market_data_provider = { path = "crates/market_data_provider" }

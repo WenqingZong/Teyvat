@@ -11,8 +11,11 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
+use clickhouse::Row;
+use clickhouse::error::Error as ClickHouseError;
 use futures::SinkExt;
 use secrecy::SecretBox;
+use serde::{Deserialize, Serialize};
 use tokio::select;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot::error::TryRecvError;
@@ -26,12 +29,12 @@ use crate::clients::{ClientName, Clients, Reporter, identify};
 use crate::notify::{Notification, ThrottledNotificationSender, enqueue};
 use crate::request_details::{LOG_INDENT, RequestDetails, RequestHead};
 use crate::service::Service;
-use crate::storage::ClickHouseStore;
+use irminsul::IrminsulClient;
 use layline::celestia::{
     Accepted, Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Responder, Session,
 };
 use layline::noise::{MAX_NOISE_MESSAGE_LENGTH, StaticKey};
-use layline::process_metrics::THREAD_METRICS_LEGEND;
+use layline::process_metrics::{ProcessSample, THREAD_METRICS_LEGEND};
 use layline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,7 +50,7 @@ const CLOSED_BY_CLIENT_REASON: &str = "原因未汇报";
 
 pub struct CelestiaState {
     celestia_private_key: SecretBox<StaticKey>,
-    store: Arc<ClickHouseStore>,
+    irminsul_client: Arc<IrminsulClient>,
     clients: Arc<Clients>,
     notification_sender: UnboundedSender<Notification>,
     unauthenticated_notification_sender: ThrottledNotificationSender,
@@ -61,12 +64,12 @@ impl CelestiaState {
         celestia_private_key: SecretBox<StaticKey>,
         clients: Arc<Clients>,
         notification_sender: UnboundedSender<Notification>,
-        store: Arc<ClickHouseStore>,
+        irminsul_client: Arc<IrminsulClient>,
     ) -> Self {
         Self {
             celestia_private_key,
             clients,
-            store,
+            irminsul_client,
             unauthenticated_notification_sender: ThrottledNotificationSender::new(
                 notification_sender.clone(),
             ),
@@ -119,7 +122,7 @@ async fn upgrade(
     request_head: RequestHead,
     websocket: WebSocketUpgrade,
 ) -> HttpResponse {
-    if !state.store.is_healthy() {
+    if !state.irminsul_client.is_healthy() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     websocket
@@ -158,7 +161,7 @@ async fn upgrade(
             let exchange = exchange_batches(
                 socket,
                 &mut session,
-                state.store.as_ref(),
+                state.irminsul_client.as_ref(),
                 &reporter,
                 &mut last_message_at,
             );
@@ -249,7 +252,7 @@ fn report_connection_error(
 async fn exchange_batches(
     mut socket: WebSocket,
     session: &mut Session,
-    store: &ClickHouseStore,
+    irminsul_client: &IrminsulClient,
     reporter: &Reporter,
     last_message_at: &mut Instant,
 ) -> Result<String, ConnectionError> {
@@ -271,9 +274,7 @@ async fn exchange_batches(
                     },
                     CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
-                store
-                    .insert_batch(reporter, &batch, current_timestamp_seconds())
-                    .await?;
+                insert_batch(irminsul_client, reporter, &batch).await?;
                 let Batch { sequence, samples } = batch;
                 // The timestamp tells a resent sample from a fresh one.
                 for sample in &samples {
@@ -380,17 +381,143 @@ async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Message, Con
     }
 }
 
+/// Process-level rows; one per sample in the batch.
+const PROCESS_SAMPLES_TABLE: &str = "process_samples";
+/// Thread-level rows; one per thread of each sample.
+const THREAD_SAMPLES_TABLE: &str = "thread_samples";
+
+#[derive(Debug, Serialize, Deserialize, Row)]
+struct ProcessSampleRow {
+    pub timestamp: u32,
+    pub received_at: u32,
+    pub client: String,
+    pub process: String,
+    pub sequence: u64,
+    pub sample_index: u32,
+    pub cpu_percent: f32,
+    pub anonymous_memory_bytes: u64,
+    pub file_memory_bytes: u64,
+    pub shared_memory_bytes: u64,
+    pub open_file_descriptors: u32,
+    pub voluntary_context_switches_per_second: f32,
+    pub involuntary_context_switches_per_second: f32,
+    pub tcp_received_bytes_per_second: f32,
+    pub tcp_sent_bytes_per_second: f32,
+    pub thread_count: u32,
+    pub sampling_duration_microseconds: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, Row)]
+struct ThreadSampleRow {
+    pub timestamp: u32,
+    pub received_at: u32,
+    pub client: String,
+    pub process: String,
+    pub sequence: u64,
+    pub sample_index: u32,
+    pub thread_id: u32,
+    pub thread_name: String,
+    pub cpu_percent: f32,
+    pub voluntary_context_switches_per_second: f32,
+    pub involuntary_context_switches_per_second: f32,
+}
+
+/// Writes the process rows first and the thread rows second. A failure leaves the batch
+/// unacknowledged; the client resends it, and `ReplacingMergeTree` collapses rows written before
+/// the failure.
+async fn insert_batch(
+    irminsul_client: &IrminsulClient,
+    reporter: &Reporter,
+    batch: &Batch,
+) -> Result<(), ClickHouseError> {
+    let (process_rows, thread_rows) = rows_for_batch(reporter, batch, current_timestamp_seconds());
+    irminsul_client
+        .insert(PROCESS_SAMPLES_TABLE, &process_rows)
+        .await?;
+    irminsul_client
+        .insert(THREAD_SAMPLES_TABLE, &thread_rows)
+        .await?;
+    Ok(())
+}
+
+/// A batch belongs to one reporter, so every row carries the same client and process. Samples keep
+/// their order as `sample_index`; threads keep the sample's index and their own id.
+fn rows_for_batch(
+    reporter: &Reporter,
+    batch: &Batch,
+    received_at: u32,
+) -> (Vec<ProcessSampleRow>, Vec<ThreadSampleRow>) {
+    let mut process_rows = Vec::with_capacity(batch.samples.len());
+    let mut thread_rows = Vec::new();
+    for (index, sample) in batch.samples.iter().enumerate() {
+        let sample_index = u32::try_from(index).expect("a batch has fewer than u32::MAX samples");
+        process_rows.push(process_row(
+            reporter,
+            sample,
+            batch.sequence,
+            sample_index,
+            received_at,
+        ));
+        for thread in &sample.threads {
+            thread_rows.push(ThreadSampleRow {
+                timestamp: sample.timestamp_seconds.get(),
+                received_at,
+                client: reporter.client.as_str().to_owned(),
+                process: reporter.process_name.clone(),
+                sequence: batch.sequence,
+                sample_index,
+                thread_id: thread.thread_id,
+                thread_name: thread.name.clone(),
+                cpu_percent: thread.cpu_percent,
+                voluntary_context_switches_per_second: thread.voluntary_context_switches_per_second,
+                involuntary_context_switches_per_second: thread
+                    .involuntary_context_switches_per_second,
+            });
+        }
+    }
+    (process_rows, thread_rows)
+}
+
+fn process_row(
+    reporter: &Reporter,
+    sample: &ProcessSample,
+    sequence: u64,
+    sample_index: u32,
+    received_at: u32,
+) -> ProcessSampleRow {
+    let kibibytes_to_bytes = |kibibytes: u32| u64::from(kibibytes) * 1024;
+    ProcessSampleRow {
+        timestamp: sample.timestamp_seconds.get(),
+        received_at,
+        client: reporter.client.as_str().to_owned(),
+        process: reporter.process_name.clone(),
+        sequence,
+        sample_index,
+        cpu_percent: sample.cpu_percent,
+        anonymous_memory_bytes: kibibytes_to_bytes(sample.memory.anonymous_kibibytes),
+        file_memory_bytes: kibibytes_to_bytes(sample.memory.file_kibibytes),
+        shared_memory_bytes: kibibytes_to_bytes(sample.memory.shared_memory_kibibytes),
+        open_file_descriptors: sample.open_file_descriptors,
+        voluntary_context_switches_per_second: sample.voluntary_context_switches_per_second,
+        involuntary_context_switches_per_second: sample.involuntary_context_switches_per_second,
+        tcp_received_bytes_per_second: sample.tcp_received_bytes_per_second,
+        tcp_sent_bytes_per_second: sample.tcp_sent_bytes_per_second,
+        thread_count: u32::try_from(sample.threads.len())
+            .expect("a process has fewer than u32::MAX threads"),
+        sampling_duration_microseconds: sample.sampling_duration_microseconds,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
 
     use axum::body::Bytes;
     use axum::serve;
-    use clickhouse::Client;
-    use clickhouse::Compression;
     use clickhouse::Row;
     use clickhouse::test::{Mock, handlers};
     use futures::{SinkExt, StreamExt};
+    use secrecy::SecretString;
     use serde::Serialize;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::spawn;
@@ -399,11 +526,12 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+    use url::Url;
 
     use super::*;
     use crate::clients::ClientConfig;
     use crate::clients::tests::test_client;
-    use crate::storage::ClickHouseStore;
+    use irminsul::{IrminsulClient, IrminsulConfig};
     use layline::celestia::{CELESTIA_PROLOGUE, Initiator};
     use layline::noise::{build_initiator, encrypt};
     use layline::testing::{test_keypair, test_process_sample};
@@ -427,6 +555,22 @@ mod tests {
         id: u32,
     }
 
+    fn test_config(mock: &Mock) -> IrminsulConfig {
+        IrminsulConfig {
+            url: Url::parse(mock.url()).expect("the mock URL parses"),
+            database: "phanes".to_owned(),
+            user: "phanes".to_owned(),
+            password: SecretString::from("secret"),
+        }
+    }
+
+    fn reporter() -> Reporter {
+        Reporter {
+            client: ClientName::from(CLIENT_NAME),
+            process_name: PROCESS_NAME.to_owned(),
+        }
+    }
+
     struct Harness {
         url: String,
         client_private_key: SecretBox<StaticKey>,
@@ -441,14 +585,10 @@ mod tests {
 
     async fn harness_with_store(healthy: bool) -> Harness {
         let mock = Mock::new();
-        let store = ClickHouseStore::from_client(
-            Client::default()
-                .with_url(mock.url())
-                .with_validation(false)
-                .with_compression(Compression::None),
-        );
+        let store = IrminsulClient::new(&test_config(&mock));
         if healthy {
-            store.mark_healthy();
+            let _control = mock.add(handlers::record_ddl());
+            store.check_health().await;
         }
         let (celestia_private_key, celestia_public_key) = test_keypair();
         let (client_private_key, client_public_key) = test_keypair();
@@ -587,6 +727,84 @@ mod tests {
         assert_eq!((service, suppressed), (Service::Celestia, 0));
         assert_eq!(request.head.uri.path(), CELESTIA_PATH);
         request.payload
+    }
+
+    #[tokio::test]
+    async fn writes_process_rows_then_thread_rows() {
+        let mock = Mock::new();
+        let client = IrminsulClient::new(&test_config(&mock));
+        let sample = test_process_sample();
+        let process_control = mock.add(handlers::record::<ProcessSampleRow>());
+        let thread_control = mock.add(handlers::record::<ThreadSampleRow>());
+        insert_batch(
+            &client,
+            &reporter(),
+            &Batch {
+                sequence: 7,
+                samples: vec![sample.clone()],
+            },
+        )
+        .await
+        .expect("the mock stores both tables");
+
+        let process_rows: Vec<ProcessSampleRow> = process_control.collect().await;
+        assert_eq!(process_rows.len(), 1);
+        let row = &process_rows[0];
+        assert_eq!(row.client, CLIENT_NAME);
+        assert_eq!(row.process, PROCESS_NAME);
+        assert_eq!(row.sequence, 7);
+        assert_eq!(row.sample_index, 0);
+        assert_eq!(row.thread_count, sample.threads.len() as u32);
+        assert_eq!(
+            row.anonymous_memory_bytes,
+            u64::from(sample.memory.anonymous_kibibytes) * 1024
+        );
+
+        let thread_rows: Vec<ThreadSampleRow> = thread_control.collect().await;
+        assert_eq!(thread_rows.len(), sample.threads.len());
+        assert!(client.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn multiple_samples_get_increasing_indices() {
+        let mock = Mock::new();
+        let client = IrminsulClient::new(&test_config(&mock));
+        let sample = test_process_sample();
+        let process_control = mock.add(handlers::record::<ProcessSampleRow>());
+        let thread_control = mock.add(handlers::record::<ThreadSampleRow>());
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![sample.clone(), sample],
+        };
+        insert_batch(&client, &reporter(), &batch)
+            .await
+            .expect("the mock stores both tables");
+
+        let process_rows: Vec<ProcessSampleRow> = process_control.collect().await;
+        assert_eq!(
+            process_rows
+                .iter()
+                .map(|row| row.sample_index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        let thread_rows: Vec<ThreadSampleRow> = thread_control.collect().await;
+        assert!(thread_rows.iter().any(|row| row.sample_index == 1));
+    }
+
+    #[tokio::test]
+    async fn a_failed_process_insert_leaves_the_client_unhealthy() {
+        let mock = Mock::new();
+        let client = IrminsulClient::new(&test_config(&mock));
+        let _control = mock.add(handlers::failure(
+            clickhouse::test::status::INTERNAL_SERVER_ERROR,
+        ));
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![test_process_sample()],
+        };
+        assert!(insert_batch(&client, &reporter(), &batch).await.is_err());
+        assert!(!client.is_healthy());
     }
 
     #[tokio::test]

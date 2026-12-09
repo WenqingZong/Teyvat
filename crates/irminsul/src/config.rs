@@ -1,5 +1,4 @@
-//! The `[clickhouse]` table of `phanes.toml`. It lives with the store because Phanes is the only
-//! writer today; a second service that needs ClickHouse can move it out then.
+//! The `[irminsul]` table of a service TOML config.
 
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -7,9 +6,9 @@ use url::{Host, Url};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClickHouseConfig {
+pub struct IrminsulConfig {
     /// Base URL, such as `http://127.0.0.1:8123`. Plain HTTP is only accepted to a loopback
-    /// address; a remote endpoint must use HTTPS, because the password travels in a header.
+    /// address; a remote endpoint must use HTTPS, because the password travels in a header
     pub url: Url,
     pub database: String,
     pub user: String,
@@ -17,7 +16,7 @@ pub struct ClickHouseConfig {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ClickHouseConfigError {
+pub enum IrminsulConfigError {
     #[error("{url} must use http or https")]
     UnsupportedScheme { url: String },
     #[error("{url} must not contain a user name or password")]
@@ -32,28 +31,28 @@ pub enum ClickHouseConfigError {
     EmptyUser,
 }
 
-impl ClickHouseConfig {
-    pub fn validate(&self) -> Result<(), ClickHouseConfigError> {
+impl IrminsulConfig {
+    pub fn validate(&self) -> Result<(), IrminsulConfigError> {
         let url = self.url.origin().ascii_serialization();
         if !matches!(self.url.scheme(), "http" | "https") {
-            return Err(ClickHouseConfigError::UnsupportedScheme { url });
+            return Err(IrminsulConfigError::UnsupportedScheme { url });
         }
         if !self.url.username().is_empty() || self.url.password().is_some() {
-            return Err(ClickHouseConfigError::CredentialsInUrl { url });
+            return Err(IrminsulConfigError::CredentialsInUrl { url });
         }
         if self.url.path() != "/" || self.url.query().is_some() || self.url.fragment().is_some() {
-            return Err(ClickHouseConfigError::NotAnOrigin { url });
+            return Err(IrminsulConfigError::NotAnOrigin { url });
         }
         if self.url.scheme() == "http" && !is_loopback(&self.url) {
-            return Err(ClickHouseConfigError::NonLoopbackHttp { url });
+            return Err(IrminsulConfigError::NonLoopbackHttp { url });
         }
         if !is_identifier(&self.database) {
-            return Err(ClickHouseConfigError::InvalidDatabase {
+            return Err(IrminsulConfigError::InvalidDatabase {
                 database: self.database.clone(),
             });
         }
         if self.user.is_empty() {
-            return Err(ClickHouseConfigError::EmptyUser);
+            return Err(IrminsulConfigError::EmptyUser);
         }
         Ok(())
     }
@@ -90,7 +89,7 @@ user = "phanes"
 password = "secret"
 "#;
 
-    fn config(text: &str) -> ClickHouseConfig {
+    fn config(text: &str) -> IrminsulConfig {
         toml::from_str(text).expect("the config parses")
     }
 
@@ -106,7 +105,7 @@ password = "secret"
         let config = config(&VALID.replace("http://127.0.0.1:8123", "http://192.0.2.1:8123"));
         assert!(matches!(
             config.validate(),
-            Err(ClickHouseConfigError::NonLoopbackHttp { .. })
+            Err(IrminsulConfigError::NonLoopbackHttp { .. })
         ));
     }
 
@@ -119,7 +118,7 @@ password = "secret"
         let error = config.validate().expect_err("credentials are refused");
         assert!(matches!(
             error,
-            ClickHouseConfigError::CredentialsInUrl { .. }
+            IrminsulConfigError::CredentialsInUrl { .. }
         ));
         assert!(!error.to_string().contains("leaked_password"));
     }
@@ -129,10 +128,10 @@ password = "secret"
         let config = config(&VALID.replace("phanes", "phanes; DROP DATABASE phanes"));
         assert!(matches!(
             config.validate(),
-            Err(ClickHouseConfigError::InvalidDatabase { .. })
+            Err(IrminsulConfigError::InvalidDatabase { .. })
         ));
 
-        let config = ClickHouseConfig {
+        let config = IrminsulConfig {
             url: Url::parse("http://127.0.0.1:8123").expect("url parses"),
             database: "phanes".to_owned(),
             user: String::new(),
@@ -140,7 +139,7 @@ password = "secret"
         };
         assert!(matches!(
             config.validate(),
-            Err(ClickHouseConfigError::EmptyUser)
+            Err(IrminsulConfigError::EmptyUser)
         ));
     }
 }

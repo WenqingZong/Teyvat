@@ -7,4 +7,3 @@ pub mod notify;
 pub mod request_details;
 pub mod server;
 pub mod service;
-pub mod storage;

@@ -52,9 +52,14 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 | `market_data_provider` | 连接交易所，标准化行情，经共享内存发布给策略 | [`market_data_provider.md`](market_data_provider.md) |
 | `dummy_strategy` | 开发用的占位策略，兼行情延迟测试 | [`dummy_strategy.md`](dummy_strategy.md) |
 | `layline-testing` | 只给测试用的源码检查：模块循环、import 分组、格式串；不是生产依赖 | — |
+| `irminsul` | 世界树：ClickHouse 客户端和配置 | 本文下一节 |
 | `layline` | 地脉：各 crate 共用的代码 | 本文下一节 |
 
 部署文件（脚本、systemd unit、配置模板）在顶层 [`deploy/`](../deploy/README.md)，crate 里只有代码。
+
+## irminsul（世界树）
+
+数据库的公共代码：`IrminsulConfig` 是服务配置里的 `[clickhouse]` 表（`url`、`database`、`user`、`password`），加载时校验（只允许 http/https，明文 http 只能到回环地址，URL 不能带凭据、路径、query 或 fragment，数据库名必须是标识符；错误只引用 URL 的 origin）。`IrminsulClient` 用官方 `clickhouse` crate 建客户端，关闭 schema 元数据校验、打开 `fsync_after_insert`，提供通用 `insert`、`check_health` 和 30 秒探测；表结构和行类型归使用它的服务。
 
 ## layline（地脉）
 

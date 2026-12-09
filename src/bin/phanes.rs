@@ -18,6 +18,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
+use irminsul::IrminsulClient;
 use layline::bark::Notifier;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::logging::init_tracing;
@@ -31,7 +32,6 @@ use phanes::config::PhanesConfig;
 use phanes::gnosis::server::GnosisState;
 use phanes::notify::{self, Notification, enqueue};
 use phanes::server;
-use phanes::storage::ClickHouseStore;
 
 const CRASH_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often Phanes asks ClickHouse whether it is back; /celestia refuses connections until it is.
@@ -184,7 +184,7 @@ async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()
     let (notification_sender, notification_receiver) = unbounded_channel();
     spawn(notify::run_dispatcher(notifier, notification_receiver));
 
-    let store = Arc::new(ClickHouseStore::new(&config.clickhouse));
+    let store = Arc::new(IrminsulClient::new(&config.irminsul));
     spawn(Arc::clone(&store).run_health_probe(CLICKHOUSE_HEALTH_PROBE_INTERVAL));
 
     let clients = Arc::new(config.clients);

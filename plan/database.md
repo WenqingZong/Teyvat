@@ -15,7 +15,7 @@
 
 ## 2. 选型
 
-**ClickHouse 单实例**存全部四类数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端使用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift，只监听 `127.0.0.1`，由 [`deploy/grafana/grafana.sh`](../deploy/grafana/grafana.sh) 部署。
+**ClickHouse 单实例**存全部四类数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端经 `irminsul` 使用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift，只监听 `127.0.0.1`，由 [`deploy/grafana/grafana.sh`](../deploy/grafana/grafana.sh) 部署。
 
 ## 3. 表设计
 

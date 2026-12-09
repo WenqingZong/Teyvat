@@ -14,7 +14,7 @@ use tracing::info;
 use crate::clients::{ClientName, Clients};
 use crate::gnosis::config::Gnoses;
 use crate::service::Service;
-use crate::storage::{ClickHouseConfig, ClickHouseConfigError};
+use irminsul::{IrminsulConfig, IrminsulConfigError};
 use layline::bark::BarkConfig;
 use layline::gnosis::GnosisId;
 use layline::noise::{StaticKey, deserialize_key};
@@ -47,7 +47,7 @@ pub enum PhanesConfigError {
         gnosis_id: GnosisId,
     },
     #[error(transparent)]
-    ClickHouse(#[from] ClickHouseConfigError),
+    Irminsul(#[from] IrminsulConfigError),
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,7 +63,7 @@ pub struct PhanesConfig {
     pub max_clock_skew_seconds: u64,
     /// How often the process logs its own CPU, memory, threads and TCP traffic.
     pub process_metrics_interval_seconds: NonZeroU64,
-    pub clickhouse: ClickHouseConfig,
+    pub irminsul: IrminsulConfig,
     pub clients: Clients,
     /// Phanes may hold gnoses no client is allowed yet.
     #[serde(default)]
@@ -82,7 +82,7 @@ impl PhanesConfig {
     /// be chmod 600; parse errors never quote it.
     pub fn load(path: &Path) -> Result<Self, PhanesConfigError> {
         let config: Self = read_secret_toml(path)?;
-        config.clickhouse.validate()?;
+        config.irminsul.validate()?;
         config.check_addresses_are_distinct()?;
         config.check_public_keys_are_distinct()?;
         config.check_allowed_gnoses_exist()?;
@@ -209,7 +209,7 @@ gnosis_private_key = "{gnosis_private_key}"
 celestia_private_key = "{celestia_private_key}"
 process_metrics_interval_seconds = 10
 
-[clickhouse]
+[irminsul]
 url = "http://127.0.0.1:8123"
 database = "phanes"
 user = "phanes"
@@ -280,7 +280,7 @@ secret_key = "released"
             DEFAULT_MAX_CLOCK_SKEW_SECONDS
         );
         assert_eq!(10, config.process_metrics_interval_seconds.get());
-        assert_eq!(config.clickhouse.database, "phanes");
+        assert_eq!(config.irminsul.database, "phanes");
         assert!(config.bark.is_none());
         assert_eq!(
             fixture.gnosis_private_key.expose_secret(),
@@ -422,7 +422,7 @@ secret_key = "released"
             .replace("http://127.0.0.1:8123", "http://192.0.2.1:8123");
         assert!(matches!(
             fixture.load(&text),
-            Err(PhanesConfigError::ClickHouse(_))
+            Err(PhanesConfigError::Irminsul(_))
         ));
     }
 
