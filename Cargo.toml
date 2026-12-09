@@ -111,6 +111,10 @@ tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter"] }
 ureq = { version = "3.4.2", default-features = false, features = ["json"] }
 url = { version = "2.5.8", features = ["serde"] }
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+
 [workspace.lints.clippy]
 dbg_macro = "deny"
 print_stderr = "deny"

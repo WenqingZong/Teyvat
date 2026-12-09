@@ -71,16 +71,16 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 cargo test --workspace                        # unit, integration and example tests of every crate
 cargo test -p <crate> <name> -- --nocapture   # one test
-cargoscope scan . --checks inventory,unused   # unused-dependency report; CI fails if any
+cargo shear                                   # unused and misplaced dependencies; CI fails if any
 cargo test --workspace --test module_dependencies --test import_groups --test format_strings
 cargo llvm-cov --workspace --summary-only     # line coverage; CI requires 90%
 cargo bench -p market_data_provider           # criterion latency benches
 deploy/phanes/phanes.sh install               # deploy; see deploy/README.md
 ```
 
-CI (`.github/workflows/rust_ci.yml`) runs fmt, clippy, the module cycle, import grouping and
-format string checks, tests and coverage with `RUSTFLAGS=-Dwarnings`. Dependabot opens dependency
-PRs daily.
+CI (`.github/workflows/rust_ci.yml`) runs fmt, clippy, Cargo's unused-dependency lints, cargo-shear,
+the module cycle, import grouping and format string checks, tests and coverage with
+`RUSTFLAGS=-Dwarnings`. Dependabot opens dependency PRs daily.
 
 ## Coding standards
 
@@ -91,7 +91,8 @@ PRs daily.
   before declaring any change done.
 - **Workspace lints** (`[workspace.lints.clippy]`, inherited by every crate through
   `[lints] workspace = true`): `unwrap_used`, `print_stdout`, `print_stderr` and `dbg_macro` are
-  denied, in tests too. Use `expect("reason")` where a failure is a bug.
+  denied, in tests too. Use `expect("reason")` where a failure is a bug. Cargo's own
+  `unused_dependencies` and `unused_workspace_dependencies` lints are denied the same way.
 - **Dependencies:** versions are declared once in `[workspace.dependencies]`; crates use
   `<name>.workspace = true` and add features locally.
 - **Compiler over convention:** whatever rustc, clippy or cargo can enforce is enforced by them,
