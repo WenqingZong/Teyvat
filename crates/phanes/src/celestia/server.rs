@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use axum::Error as AxumError;
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response as HttpResponse;
@@ -21,6 +19,7 @@ use tokio::sync::oneshot::{Receiver as OneshotReceiver, Sender as OneshotSender,
 use tokio::time::timeout;
 use tracing::{info, warn};
 
+use super::ConnectionError;
 use crate::client_filter::IpClientName;
 use crate::clients::{ClientName, Clients, Reporter, identify};
 use crate::notify::{Notification, ThrottledNotificationSender, enqueue};
@@ -53,33 +52,6 @@ pub struct CelestiaState {
     /// connection's sender ends it.
     connections: Mutex<HashMap<Reporter, OneshotSender<()>>>,
 }
-
-#[derive(Debug, thiserror::Error)]
-enum ConnectionError {
-    #[error("websocket: {0}")]
-    WebSocket(#[from] AxumError),
-    /// Security events, pushed to the phone with the rejected frame: a failed handshake, a key of
-    /// no client or of a client the address does not belong to, or a forged frame.
-    #[error("{reason}")]
-    Rejected { reason: String, frame: Bytes },
-    #[error(transparent)]
-    Celestia(CelestiaError),
-    /// The client is known, so a malformed `Hello` is a bug on its side, not a security event.
-    #[error("client {client} sent a malformed hello: {error}")]
-    MalformedHello {
-        client: ClientName,
-        error: CelestiaError,
-    },
-    #[error("no message within {0:?}")]
-    Timeout(Duration),
-    #[error("replaced by a new connection of the same reporter")]
-    Replaced,
-    #[error("client closed the connection during the handshake")]
-    Closed,
-    #[error("unexpected text frame")]
-    UnexpectedText,
-}
-
 impl CelestiaState {
     pub fn new(
         celestia_private_key: SecretBox<StaticKey>,
@@ -263,8 +235,12 @@ async fn exchange_batches(
     last_message_at: &mut Instant,
 ) -> Result<String, ConnectionError> {
     loop {
-        let Some(message) = receive(&mut socket, IDLE_TIMEOUT).await? else {
-            return Ok(CLOSED_BY_CLIENT_REASON.to_owned());
+        let message = match receive(&mut socket, IDLE_TIMEOUT).await {
+            Ok(message) => message,
+            // The stream ended without a close frame: the client still went away, so this is the
+            // same intentional close as an empty Close frame.
+            Err(ConnectionError::Closed) => return Ok(CLOSED_BY_CLIENT_REASON.to_owned()),
+            Err(error) => return Err(error),
         };
         *last_message_at = Instant::now();
         match message {
@@ -274,7 +250,7 @@ async fn exchange_batches(
                         reason: format!("frame failed decryption: {error}"),
                         frame: ciphertext,
                     },
-                    CelestiaError::Payload(_) => ConnectionError::Celestia(error),
+                    CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
                 let Batch { sequence, samples } = batch;
                 // The timestamp tells a resent sample from a fresh one.
@@ -317,9 +293,9 @@ async fn handshake(
     ip_client_name_option: Option<&ClientName>,
 ) -> Result<(Session, Reporter), ConnectionError> {
     let first_message = match receive(socket, HANDSHAKE_TIMEOUT).await? {
-        Some(Message::Binary(first_message)) => first_message,
-        Some(Message::Text(_)) => return Err(ConnectionError::UnexpectedText),
-        Some(_) | None => return Err(ConnectionError::Closed),
+        Message::Binary(first_message) => first_message,
+        Message::Text(_) => return Err(ConnectionError::UnexpectedText),
+        _ => return Err(ConnectionError::Closed),
     };
     let responder = match Responder::read_first_message(&state.celestia_private_key, &first_message)
     {
@@ -351,7 +327,10 @@ async fn handshake(
         second_message,
     } = match responder.finish() {
         Ok(accepted) => accepted,
-        Err(error) => return Err(ConnectionError::MalformedHello { client, error }),
+        Err(CelestiaError::Noise(error)) => return Err(ConnectionError::Noise(error)),
+        Err(CelestiaError::Payload(error)) => {
+            return Err(ConnectionError::MalformedHello { client, error });
+        }
     };
     socket.send(Message::Binary(second_message.into())).await?;
     Ok((
@@ -363,13 +342,12 @@ async fn handshake(
     ))
 }
 
-/// `None` once the client has gone away.
-async fn receive(
-    socket: &mut WebSocket,
-    limit: Duration,
-) -> Result<Option<Message>, ConnectionError> {
+/// `Closed` once the client has gone away.
+async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Message, ConnectionError> {
     match timeout(limit, socket.recv()).await {
-        Ok(message) => Ok(message.transpose()?),
+        Ok(Some(Ok(message))) => Ok(message),
+        Ok(Some(Err(error))) => Err(ConnectionError::WebSocket(error)),
+        Ok(None) => Err(ConnectionError::Closed),
         Err(_) => Err(ConnectionError::Timeout(limit)),
     }
 }
@@ -378,6 +356,7 @@ async fn receive(
 mod tests {
     use std::net::Ipv4Addr;
 
+    use axum::body::Bytes;
     use axum::serve;
     use futures::{SinkExt, StreamExt};
     use tokio::net::{TcpListener, TcpStream};

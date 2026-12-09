@@ -32,6 +32,8 @@ pub struct Hello {
     pub process_name: String,
 }
 
+/// One reporting process's samples in one batch. Every sample is an observation of the same
+/// process
 /// `sequence` increases across reconnects and restarts, so the server can deduplicate resends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Batch {
