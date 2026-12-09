@@ -10,9 +10,8 @@ process_metrics_interval_seconds = 10                # how often to log the proc
 # ClickHouse on this machine. Phanes writes every Celestia batch here before acknowledging it.
 [clickhouse]
 url = "http://127.0.0.1:8123"
-# AI TODO: 这里database和user也用<DATABASE>和<DATABASE_USER>占位符来替代. 这个文件是会发布到github开源的, 所以包含的信息越少越好
-database = "phanes"
-user = "phanes"
+database = "<DATABASE>"
+user = "<DATABASE_USER>"
 password = "<ClickHouse password>"
 
 # One table per client. Every client may call every service: Phanes knows it by the public key it

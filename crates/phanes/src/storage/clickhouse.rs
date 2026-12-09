@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clickhouse::error::Error as ClickHouseError;
 use clickhouse::{Client, Compression, Row, RowOwned, RowWrite};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -98,8 +99,7 @@ impl ClickHouseStore {
         Self::with_client(client)
     }
 
-    // AI TODO: 拒绝这类inline的长path, 直接在import时就改成ClickhouseError
-    async fn ping(&self) -> Result<(), clickhouse::error::Error> {
+    async fn ping(&self) -> Result<(), ClickHouseError> {
         self.client.query("SELECT 1").execute().await?;
         Ok(())
     }
@@ -108,7 +108,7 @@ impl ClickHouseStore {
         &self,
         table: &str,
         rows: &[T],
-    ) -> Result<(), clickhouse::error::Error> {
+    ) -> Result<(), ClickHouseError> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -165,13 +165,12 @@ impl ClickHouseStore {
         reporter: &Reporter,
         batch: &Batch,
         received_at: u32,
-        // AI TODO: 同样的, 不要在这里添加长路径, 直接在import里携程ClickhouseError
-    ) -> Result<(), clickhouse::error::Error> {
+    ) -> Result<(), ClickHouseError> {
         let (process_rows, thread_rows) = rows_for_batch(reporter, batch, received_at);
         let result = async {
             self.insert(PROCESS_SAMPLES_TABLE, &process_rows).await?;
             self.insert(THREAD_SAMPLES_TABLE, &thread_rows).await?;
-            Ok::<(), clickhouse::error::Error>(())
+            Ok::<(), ClickHouseError>(())
         }
         .await;
         match result {

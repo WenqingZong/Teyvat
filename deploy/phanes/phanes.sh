@@ -27,6 +27,8 @@ install_service() {
     grep -q '<API ' "$CONFIG_FILE" && missing+=("the keys in the [gnoses.<gnosis_id>] tables of $CONFIG_FILE")
     grep -q '<fill me' "$CONFIG_FILE" && missing+=("[bark] credentials in $CONFIG_FILE")
     grep -q '^\[clickhouse\]' "$CONFIG_FILE" || missing+=("the [clickhouse] table in $CONFIG_FILE, copied from deploy/phanes/phanes.example.toml")
+    grep -q '<DATABASE>' "$CONFIG_FILE" && missing+=("database in [clickhouse] of $CONFIG_FILE")
+    grep -q '<DATABASE_USER>' "$CONFIG_FILE" && missing+=("user in [clickhouse] of $CONFIG_FILE")
     grep -q '<ClickHouse password' "$CONFIG_FILE" && missing+=("the ClickHouse password in $CONFIG_FILE")
     if report_missing "${missing[@]}"; then
         restart_service
