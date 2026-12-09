@@ -97,6 +97,7 @@ mod tests {
     use crate::config::DEFAULT_MAX_CLOCK_SKEW_SECONDS;
     use crate::gnosis::config::Gnoses;
     use crate::notify::Notification;
+    use crate::storage::ClickHouseStore;
     use layline::celestia::CELESTIA_PATH;
     use layline::gnosis::GNOSIS_PATH;
     use layline::testing::test_keypair;
@@ -119,8 +120,14 @@ mod tests {
             DEFAULT_MAX_CLOCK_SKEW_SECONDS,
             notification_sender.clone(),
         );
-        let celestia_state =
-            CelestiaState::new(celestia_private_key, Arc::default(), notification_sender);
+        let store = ClickHouseStore::from_client(clickhouse::Client::default());
+        store.mark_healthy();
+        let celestia_state = CelestiaState::new(
+            celestia_private_key,
+            Arc::default(),
+            notification_sender,
+            Arc::new(store),
+        );
         router(
             Arc::new(gnosis_state),
             Arc::new(celestia_state),

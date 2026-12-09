@@ -1,6 +1,6 @@
 # ClickHouse（RedmiBook）手动安装记录
 
-开发期间库结构还会反复推倒重来，所以先不脚本化，只记录 RedmiBook 上做过什么、留下了什么、怎么清干净。开发期间的数据都可以丢。
+安装仍是手动步骤；库结构已经放进 [`schema.sql`](schema.sql)，建表和开发期间清库都用它。开发期间的数据都可以丢。
 
 ## 现状
 
@@ -8,6 +8,7 @@
 - systemd：`clickhouse-server.service`（包自带），已 enable。
 - 只监听 `127.0.0.1:8123`（HTTP）和 `127.0.0.1:9000`（原生协议）。
 - 库：`phanes`。账号：`default` 已移除；`phanes`（`phanes.*` 全部权限）；`grafana`（只读，`readonly=2`）。
+- 表：`process_samples`、`thread_samples`，由 `schema.sql` 创建，按月分区，不设 TTL。
 
 ## 安装步骤
 
@@ -24,6 +25,19 @@ sudo systemctl stop clickhouse-server   # 写好配置前不要启动，否则�
 ```
 
 然后写下面的配置文件（属主 `clickhouse:clickhouse`，权限 400），再 `sudo systemctl start clickhouse-server`，最后 `clickhouse-client -q "CREATE DATABASE IF NOT EXISTS phanes"`。
+
+## 建表 / 更新表结构
+
+```bash
+cd ~/Projects/Teyvat
+clickhouse-client --multiquery < deploy/clickhouse/schema.sql
+```
+
+`schema.sql` 用 `CREATE TABLE IF NOT EXISTS`，重复执行安全。开发期间改表结构时先 `DROP TABLE` 再执行；当前版本不保留旧数据。
+
+## Grafana 只读账号
+
+`grafana` 用户的密码在配置 Grafana 时使用；`deploy/grafana/grafana.sh install` 会从 `~/.clickhouse-client/grafana.password` 读取（或环境变量 `CLICKHOUSE_GRAFANA_PASSWORD`，或提示输入），写进 Grafana 的 datasource provisioning。
 
 ## 留下的文件
 
@@ -122,6 +136,7 @@ sudo find /var/lib/clickhouse -mindepth 1 -delete
 sudo find /var/log/clickhouse-server -type f -delete
 sudo systemctl start clickhouse-server
 clickhouse-client -q "CREATE DATABASE IF NOT EXISTS phanes"
+clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 ```
 
 改了 `config.d/` 或 `users.d/` 只需 `sudo systemctl restart clickhouse-server`。

@@ -1,6 +1,6 @@
 # Osaka 监控（Celestia）计划
 
-状态：简化版已实现——market_data_provider 和策略经 `layline::process_metrics` 采样、`layline::celestia::client` 上报（内存 Outbox、重连补发），Phanes 收到后只打日志并回 ack；`examples/celestia.rs` 是同一套上报的冒烟测试。已实现部分见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 简化版的现状」和 [`architecture/overview.md`](../architecture/overview.md)「进程监控」，本文只写未实现的部分：**磁盘 spool 与限速补发（§4.3）、ClickHouse 入库与按 `sequence` 去重（§5.1）、Grafana 看板与部署（§5.2）**。标 **【待定】** 的条目需要确认后再动手。
+状态：简化版已实现——market_data_provider 和策略经 `layline::process_metrics` 采样、`layline::celestia::client` 上报（内存 Outbox、重连补发），Phanes 把 batch 写入 ClickHouse 后才回 ack，Grafana 看板的代码和部署脚本已实现、待 RedmiBook 部署；`examples/celestia.rs` 是同一套上报的冒烟测试。已实现部分见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 简化版的现状」和 [`architecture/overview.md`](../architecture/overview.md)「进程监控」，本文只写未实现的部分：**磁盘 spool 与限速补发（§4.3）、心跳、阈值告警**。标 **【待定】** 的条目需要确认后再动手。
 
 ## 1. 目标与约束
 
@@ -61,19 +61,19 @@ Celestia 出任何错（断线、磁盘满、编码失败）都只能**降级**�
 
 ### 5.1 Phanes 的 Celestia 模块
 
-接收、解密、回 ack、安全事件推送、客户端和进程识别均已实现（见 [`architecture/phanes.md`](../architecture/phanes.md)），剩余：
+接收、解密、写 ClickHouse、回 ack、去重、安全事件推送、客户端和进程识别、ClickHouse 健康探测均已实现（见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 入库」）。剩余：
 
-- **写入即确认**：解密 → 校验 → 写入 ClickHouse → **写成功后**才回加密的 `Ack { sequence }`；写失败不推送、不回 ack。`phanes.toml` 到时候要加 ClickHouse 地址等配置。
-- **去重**：按 `sequence` 去重，重复补发不产生重复点。
 - **心跳**：双方每 30 秒发一次 ping，防止 Cloudflare 回收空闲连接（现在靠 90 秒无消息断开加客户端重连）。
-- **故障隔离**：同一进程意味着 Celestia 出问题会波及 Gnosis。约定：Noise 握手或解密失败是安全事件，断开并 Bark 推送（10 分钟节流）；其他运行时错误（ClickHouse 写失败、断线、超时、载荷解码失败）只记日志、断开当前连接或不回 ack，由 Osaka 重发，不推送、不上报 supervisor。panic 仍让整个 Phanes 退出并推送、由 systemd 拉起，因此 Celestia 代码同样禁止 `unwrap()`。
-- **告警**：复用 `layline::bark::Notifier`（release 走 Bark，debug 打日志），只推安全事件（已实现）：Noise 握手失败、解密失败推送"未授权的天空岛监控连接"并节流 10 分钟；断线、没数据、补发都不推送。阈值告警（CPU、内存）：【待定 Q4】。
+- **阈值告警**：CPU、内存超过阈值时推送。【待定 Q4】
+- **故障隔离**：入库失败已经按运行时错误处理（不推"丢失"）；panic 仍让整个 Phanes 退出并推送、由 systemd 拉起，Celestia 代码禁止 `unwrap()`。
 
 ### 5.2 存储、看板与公网访问
 
-- 存储：ClickHouse，表结构和容量管理见 [`database.md`](database.md)。**Grafana** 做看板，用官方 ClickHouse 插件：实时自动刷新（比如 5 秒），历史任意选时间范围，跨周期对比用 Time shift，只监听 `127.0.0.1`。两者都用 systemd 管理，由 `deploy/` 统一安装和卸载。
-- cloudflared 把 Grafana 发布到一个子域名，**前面必须挂 Cloudflare Access**（Zero Trust，个人免费额度够用），比如用邮箱 OTP，只允许你自己的邮箱访问；Grafana 自身的登录作为第二层。
-- 注意：看板这条链路上 Cloudflare **能看到明文**（展示出来的图表数据）。端到端加密保护的是 Osaka → RedmiBook 的传输，不保护公网看板；监控数据不含密钥，这个代价可以接受，在此明确记录。【待定 Q5】另外，`/celestia` 这条入口**不能**挂 Access 的交互式登录，否则 Osaka 连不上，它的安全性由 Noise 保证。
+代码已实现，待 RedmiBook 部署：
+
+- **存储**：ClickHouse，表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，容量管理见 [`database.md`](database.md)。Phanes 的 `[clickhouse]` 配置指向本机，两张表按月分区，不设 TTL。
+- **看板**：Grafana 只监听 `127.0.0.1:3000`，用官方 ClickHouse 插件；数据源和 `Celestia` 看板由 [`deploy/grafana/grafana.sh`](../deploy/grafana/grafana.sh) provisioning。
+- **公网访问**：用户在 Cloudflare 面板把 `celestia.wenqing.dev` 指向 `http://127.0.0.1:3000`，并在前面挂 Cloudflare Access；Cloudflare 能看到图表明文，监控数据不含密钥，这个代价可接受。`/celestia` 入口不能挂 Access 的交互式登录，否则 Osaka 连不上，它的安全性由 Noise 保证。
 
 ## 6. 待定问题
 

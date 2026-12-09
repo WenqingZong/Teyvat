@@ -1,0 +1,326 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "panels": [
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "description": "Last sample and its age per reporting process.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorMode": "code",
+          "format": 1,
+          "queryType": "sql",
+          "rawSql": "SELECT client, process, max(timestamp) AS last_sample, dateDiff('second', max(timestamp), now()) AS age_seconds FROM phanes.process_samples FINAL GROUP BY client, process ORDER BY client, process",
+          "refId": "A"
+        }
+      ],
+      "title": "Reporters",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "description": "100% is one full core; a multi-threaded process can exceed 100%.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "id": 2,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorMode": "code",
+          "format": 0,
+          "queryType": "sql",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(cpu_percent) AS cpu_percent FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "CPU",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "description": "Anonymous + file-backed + shared memory; shared rings are counted once per process.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "id": 3,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorMode": "code",
+          "format": 0,
+          "queryType": "sql",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(anonymous_memory_bytes + file_memory_bytes + shared_memory_bytes) AS memory_bytes FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Memory (RSS approximation)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "description": null,
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      },
+      "id": 4,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorMode": "code",
+          "format": 0,
+          "queryType": "sql",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(thread_count) AS threads, avg(open_file_descriptors) AS file_descriptors FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Threads and file descriptors",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "description": null,
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "id": 5,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorMode": "code",
+          "format": 0,
+          "queryType": "sql",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(tcp_received_bytes_per_second) AS received, avg(tcp_sent_bytes_per_second) AS sent FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "TCP throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "description": "received_at - sample timestamp: a spike means a resend after a disconnect.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "id": 6,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorMode": "code",
+          "format": 0,
+          "queryType": "sql",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(dateDiff('second', timestamp, received_at)) AS lag_seconds FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Backlog age",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "description": "Drill down into the threads of the selected processes.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "id": 7,
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorMode": "code",
+          "format": 0,
+          "queryType": "sql",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, thread_name, avg(cpu_percent) AS cpu_percent FROM phanes.thread_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process, thread_name ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Per-thread CPU",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": [
+    "phanes",
+    "celestia"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse"
+        },
+        "definition": "SELECT DISTINCT client FROM phanes.process_samples FINAL ORDER BY client",
+        "includeAll": true,
+        "label": "Client",
+        "multi": true,
+        "name": "client",
+        "query": "SELECT DISTINCT client FROM phanes.process_samples FINAL ORDER BY client",
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse"
+        },
+        "definition": "SELECT DISTINCT process FROM phanes.process_samples FINAL WHERE client IN (${client:sqlstring}) ORDER BY process",
+        "includeAll": true,
+        "label": "Process",
+        "multi": true,
+        "name": "process",
+        "query": "SELECT DISTINCT process FROM phanes.process_samples FINAL WHERE client IN (${client:sqlstring}) ORDER BY process",
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Celestia",
+  "uid": "celestia",
+  "version": 1
+}

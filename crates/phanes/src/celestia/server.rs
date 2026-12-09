@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response as HttpResponse;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
 use futures::SinkExt;
 use secrecy::SecretBox;
@@ -25,11 +26,13 @@ use crate::clients::{ClientName, Clients, Reporter, identify};
 use crate::notify::{Notification, ThrottledNotificationSender, enqueue};
 use crate::request_details::{LOG_INDENT, RequestDetails, RequestHead};
 use crate::service::Service;
+use crate::storage::ClickHouseStore;
 use layline::celestia::{
     Accepted, Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Responder, Session,
 };
 use layline::noise::{MAX_NOISE_MESSAGE_LENGTH, StaticKey};
 use layline::process_metrics::THREAD_METRICS_LEGEND;
+use layline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The client pings every 30 seconds besides sending its samples, so silence means it is gone.
@@ -44,6 +47,7 @@ const CLOSED_BY_CLIENT_REASON: &str = "原因未汇报";
 
 pub struct CelestiaState {
     celestia_private_key: SecretBox<StaticKey>,
+    store: Arc<ClickHouseStore>,
     clients: Arc<Clients>,
     notification_sender: UnboundedSender<Notification>,
     unauthenticated_notification_sender: ThrottledNotificationSender,
@@ -57,10 +61,12 @@ impl CelestiaState {
         celestia_private_key: SecretBox<StaticKey>,
         clients: Arc<Clients>,
         notification_sender: UnboundedSender<Notification>,
+        store: Arc<ClickHouseStore>,
     ) -> Self {
         Self {
             celestia_private_key,
             clients,
+            store,
             unauthenticated_notification_sender: ThrottledNotificationSender::new(
                 notification_sender.clone(),
             ),
@@ -113,6 +119,9 @@ async fn upgrade(
     request_head: RequestHead,
     websocket: WebSocketUpgrade,
 ) -> HttpResponse {
+    if !state.store.is_healthy() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     websocket
         .max_message_size(MAX_NOISE_MESSAGE_LENGTH)
         .on_upgrade(move |mut socket| async move {
@@ -146,7 +155,13 @@ async fn upgrade(
                 );
             }
             let mut last_message_at = Instant::now();
-            let exchange = exchange_batches(socket, &mut session, &reporter, &mut last_message_at);
+            let exchange = exchange_batches(
+                socket,
+                &mut session,
+                state.store.as_ref(),
+                &reporter,
+                &mut last_message_at,
+            );
             let exchange_result = select! {
                 exchange_result = exchange => exchange_result,
                 _ = &mut new_receiver => Err(ConnectionError::Replaced),
@@ -167,13 +182,16 @@ async fn upgrade(
             let notification_option = match own_sender_option {
                 // A newer connection of the reporter replaced this one.
                 None => reconnect_notification(reporter, last_message_at.elapsed()),
-                Some(_own_sender) => Some(match exchange_result {
-                    Ok(reason) => Notification::CelestiaClosed { reporter, reason },
-                    Err(error) => Notification::CelestiaDisconnected {
+                Some(_own_sender) => match exchange_result {
+                    Ok(reason) => Some(Notification::CelestiaClosed { reporter, reason }),
+                    // A store failure is Phanes' problem, not a lost link: the client keeps the
+                    // batches and resends them, so do not tell the phone the reporter vanished.
+                    Err(ConnectionError::Storage(_)) => None,
+                    Err(error) => Some(Notification::CelestiaDisconnected {
                         reporter,
                         reason: error.to_string(),
-                    },
-                }),
+                    }),
+                },
             };
             if let Some(notification) = notification_option {
                 enqueue(&state.notification_sender, notification);
@@ -231,6 +249,7 @@ fn report_connection_error(
 async fn exchange_batches(
     mut socket: WebSocket,
     session: &mut Session,
+    store: &ClickHouseStore,
     reporter: &Reporter,
     last_message_at: &mut Instant,
 ) -> Result<String, ConnectionError> {
@@ -252,6 +271,9 @@ async fn exchange_batches(
                     },
                     CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
+                store
+                    .insert_batch(reporter, &batch, current_timestamp_seconds())
+                    .await?;
                 let Batch { sequence, samples } = batch;
                 // The timestamp tells a resent sample from a fresh one.
                 for sample in &samples {
@@ -342,6 +364,12 @@ async fn handshake(
     ))
 }
 
+fn current_timestamp_seconds() -> u32 {
+    let seconds = get_current_timestamp_nanoseconds().get() / NANOSECONDS_PER_SECOND;
+    u32::try_from(seconds)
+        .expect("the clock reads a time after 1970-01-01 00:00:01 and before 2106")
+}
+
 /// `Closed` once the client has gone away.
 async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Message, ConnectionError> {
     match timeout(limit, socket.recv()).await {
@@ -358,7 +386,12 @@ mod tests {
 
     use axum::body::Bytes;
     use axum::serve;
+    use clickhouse::Client;
+    use clickhouse::Compression;
+    use clickhouse::Row;
+    use clickhouse::test::{Mock, handlers};
     use futures::{SinkExt, StreamExt};
+    use serde::Serialize;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::spawn;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -370,6 +403,7 @@ mod tests {
     use super::*;
     use crate::clients::ClientConfig;
     use crate::clients::tests::test_client;
+    use crate::storage::ClickHouseStore;
     use layline::celestia::{CELESTIA_PROLOGUE, Initiator};
     use layline::noise::{build_initiator, encrypt};
     use layline::testing::{test_keypair, test_process_sample};
@@ -386,14 +420,36 @@ mod tests {
 
     type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+    /// Any row type works for a handler whose only job is to return 200; the request body is not
+    /// interpreted here.
+    #[derive(Row, Serialize)]
+    struct AcceptedRow {
+        id: u32,
+    }
+
     struct Harness {
         url: String,
         client_private_key: SecretBox<StaticKey>,
         celestia_public_key: SecretBox<StaticKey>,
         notification_receiver: UnboundedReceiver<Notification>,
+        mock: Mock,
     }
 
     async fn harness() -> Harness {
+        harness_with_store(true).await
+    }
+
+    async fn harness_with_store(healthy: bool) -> Harness {
+        let mock = Mock::new();
+        let store = ClickHouseStore::from_client(
+            Client::default()
+                .with_url(mock.url())
+                .with_validation(false)
+                .with_compression(Compression::None),
+        );
+        if healthy {
+            store.mark_healthy();
+        }
         let (celestia_private_key, celestia_public_key) = test_keypair();
         let (client_private_key, client_public_key) = test_keypair();
         let (notification_sender, notification_receiver) = unbounded_channel();
@@ -406,6 +462,7 @@ mod tests {
             celestia_private_key,
             Arc::new(clients),
             notification_sender,
+            Arc::new(store),
         ));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -417,6 +474,7 @@ mod tests {
             client_private_key,
             celestia_public_key,
             notification_receiver,
+            mock,
         }
     }
 
@@ -534,6 +592,9 @@ mod tests {
     #[tokio::test]
     async fn batches_are_acknowledged() {
         let mut harness = harness().await;
+        for _ in 0..4 {
+            let _control = harness.mock.add(handlers::provide::<AcceptedRow>([]));
+        }
         let (mut socket, mut session) = harness.connect().await;
         for sequence in [7, 8] {
             let batch = Batch {
@@ -556,6 +617,42 @@ mod tests {
             harness.next_notification().await,
             Some(closed(CLOSED_BY_CLIENT_REASON))
         );
+    }
+
+    #[tokio::test]
+    async fn storage_failure_does_not_ack_or_push_a_loss() {
+        let mut harness = harness().await;
+        let _control = harness.mock.add(handlers::failure(
+            clickhouse::test::status::INTERNAL_SERVER_ERROR,
+        ));
+        let (mut socket, mut session) = harness.connect().await;
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![test_process_sample()],
+        };
+        let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
+        socket
+            .send(ClientMessage::Binary(ciphertext.into()))
+            .await
+            .expect("batch is sent");
+        assert_disconnected(&mut socket).await;
+        assert_eq!(
+            harness.next_notification().await,
+            None,
+            "a store failure is not a lost link"
+        );
+    }
+
+    #[tokio::test]
+    async fn unhealthy_store_rejects_the_websocket() {
+        let harness = harness_with_store(false).await;
+        let error = connect_async(harness.url.as_str())
+            .await
+            .expect_err("the store is unhealthy");
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("expected an HTTP rejection, got {error:?}");
+        };
+        assert_eq!(response.status().as_u16(), 503);
     }
 
     #[tokio::test]

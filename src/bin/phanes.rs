@@ -31,8 +31,11 @@ use phanes::config::PhanesConfig;
 use phanes::gnosis::server::GnosisState;
 use phanes::notify::{self, Notification, enqueue};
 use phanes::server;
+use phanes::storage::ClickHouseStore;
 
 const CRASH_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often Phanes asks ClickHouse whether it is back; /celestia refuses connections until it is.
+const CLICKHOUSE_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(about = "Phanes, the Control Center of a Quant Trading Bot")]
@@ -181,6 +184,9 @@ async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()
     let (notification_sender, notification_receiver) = unbounded_channel();
     spawn(notify::run_dispatcher(notifier, notification_receiver));
 
+    let store = Arc::new(ClickHouseStore::new(&config.clickhouse));
+    spawn(Arc::clone(&store).run_health_probe(CLICKHOUSE_HEALTH_PROBE_INTERVAL));
+
     let clients = Arc::new(config.clients);
     let gnosis_state = GnosisState::new(
         config.gnosis_private_key,
@@ -193,6 +199,7 @@ async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()
         config.celestia_private_key,
         Arc::clone(&clients),
         notification_sender.clone(),
+        store,
     );
     let client_filter = Arc::new(ClientFilter::new(
         Arc::clone(&clients),
