@@ -5,7 +5,7 @@
 -- only a few million rows even with several processes. There is no TTL; capacity is watched by
 -- hand, as plan/database.md says.
 
-CREATE TABLE IF NOT EXISTS phanes.process_samples
+CREATE TABLE IF NOT EXISTS Celestia.process_samples
 (
     timestamp DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),
     received_at DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),
@@ -29,7 +29,7 @@ ENGINE = ReplacingMergeTree(received_at)
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (client, process, timestamp, sequence, sample_index);
 
-CREATE TABLE IF NOT EXISTS phanes.thread_samples
+CREATE TABLE IF NOT EXISTS Celestia.thread_samples
 (
     timestamp DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),
     received_at DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),

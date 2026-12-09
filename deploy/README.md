@@ -28,7 +28,7 @@ deploy/phanes/phanes.sh install
 - `[clients.<名字>]`：`ipv4` 必填、`ipv6` 可选，填 Cloudflare 看到的公网 IP（Osaka 有 IPv6，访问 Cloudflare 时可能走 IPv6）；`client_gnosis_service_public_key`、`client_celestia_service_public_key` 填该客户端安装时打印的公钥（Celestia 公钥按机器共用，只跑 example 的机器见下节）；`allowed_gnosis_ids` 只能是 `binance_real`、`binance_demo`、`binance_sbe_real`、`binance_sbe_demo`，可为空。IP 或公钥重复、无效，或引用了没有表的 gnosis 时，Phanes 拒绝启动。
 - `[gnoses.<gnosis_id>]`：交易 key（`binance_real`、`binance_demo`）要 `api_key` 和 `secret_key`，SBE key（`binance_sbe_real`、`binance_sbe_demo`）只要 `api_key`；缺字段、多字段或未知 id 都拒绝启动，报错只给行号和字段名，不会把 key 打进日志。
 - `[bark]`：`device_key`，以及 `encryption_key`（32 位，Bark App 里设为 AES-256-CBC）。
-- `[clickhouse]`：`url` 默认 `http://127.0.0.1:8123`；`database` 填 `<DATABASE>` 处的库名（本部署是 `phanes`）；`user` 填 `<DATABASE_USER>` 处的用户名（本部署是 `phanes`）；`password` 填该用户的密码（见 [`clickhouse/clickhouse.md`](clickhouse/clickhouse.md)）。Phanes 启动时只校验配置，不要求 ClickHouse 当时在线；写库失败时不回 ack，客户端会重发。
+- `[irminsul]`：`url` 默认 `http://127.0.0.1:8123`；`database` 填 `<DATABASE>` 处的库名（本部署是 `phanes`）；`user` 填 `<DATABASE_USER>` 处的用户名（本部署是 `phanes`）；`password` 填该用户的密码（见 [`clickhouse/clickhouse.md`](clickhouse/clickhouse.md)）。Phanes 启动时只校验配置，不要求 ClickHouse 当时在线；写库失败时不回 ack，客户端会重发。
 
 再跑一次 `deploy/phanes/phanes.sh install`：这次会启动服务并检查 `/info`，手机应收到"天理降临"。
 
@@ -126,7 +126,7 @@ deploy/grafana/grafana.sh install
 
 脚本会：装 Grafana 并锁版本；写 `/etc/grafana/grafana.ini`（只监听 `127.0.0.1:3000`，域名为 `celestia.wenqing.dev`）；装官方 ClickHouse 插件；写入 ClickHouse 只读数据源和 `Celestia` 看板；生成管理员密码到 `/etc/grafana/admin.password`（600）并打印。
 
-ClickHouse `grafana` 用户的密码默认从 `~/.clickhouse-client/grafana.password` 读，也可以设置 `CLICKHOUSE_GRAFANA_PASSWORD`，或按提示输入。装好后删除那个密码文件。
+ClickHouse `readonly` 用户的密码默认从 `~/.clickhouse-client/readonly.password` 读，也可以设置 `CLICKHOUSE_READONLY_PASSWORD`，或按提示输入。装好后删除那个密码文件。
 
 Cloudflare 部分在面板里做（不需要脚本）：Tunnel 增加 `celestia.wenqing.dev -> http://127.0.0.1:3000`，再给这个主机名加 Cloudflare Access（邮箱 OTP），只允许自己的邮箱；Grafana 自己的登录是第二层。
 

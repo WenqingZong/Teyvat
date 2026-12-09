@@ -26,9 +26,9 @@ install_service() {
     grep -q '<base64' "$CONFIG_FILE" && missing+=("each client's client_gnosis_service_public_key / client_celestia_service_public_key in $CONFIG_FILE")
     grep -q '<API ' "$CONFIG_FILE" && missing+=("the keys in the [gnoses.<gnosis_id>] tables of $CONFIG_FILE")
     grep -q '<fill me' "$CONFIG_FILE" && missing+=("[bark] credentials in $CONFIG_FILE")
-    grep -q '^\[clickhouse\]' "$CONFIG_FILE" || missing+=("the [clickhouse] table in $CONFIG_FILE, copied from deploy/phanes/phanes.example.toml")
-    grep -q '<DATABASE>' "$CONFIG_FILE" && missing+=("database in [clickhouse] of $CONFIG_FILE")
-    grep -q '<DATABASE_USER>' "$CONFIG_FILE" && missing+=("user in [clickhouse] of $CONFIG_FILE")
+    grep -q '^\[irminsul\]' "$CONFIG_FILE" || missing+=("the [irminsul] table in $CONFIG_FILE, copied from deploy/phanes/phanes.example.toml")
+    grep -q '<DATABASE>' "$CONFIG_FILE" && missing+=("database in [irminsul] of $CONFIG_FILE")
+    grep -q '<DATABASE_USER>' "$CONFIG_FILE" && missing+=("user in [irminsul] of $CONFIG_FILE")
     grep -q '<ClickHouse password' "$CONFIG_FILE" && missing+=("the ClickHouse password in $CONFIG_FILE")
     if report_missing "${missing[@]}"; then
         restart_service

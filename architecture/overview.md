@@ -59,7 +59,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 
 ## irminsul（世界树）
 
-数据库的公共代码：`IrminsulConfig` 是服务配置里的 `[clickhouse]` 表（`url`、`database`、`user`、`password`），加载时校验（只允许 http/https，明文 http 只能到回环地址，URL 不能带凭据、路径、query 或 fragment，数据库名必须是标识符；错误只引用 URL 的 origin）。`IrminsulClient` 用官方 `clickhouse` crate 建客户端，关闭 schema 元数据校验、打开 `fsync_after_insert`，提供通用 `insert`、`check_health` 和 30 秒探测；表结构和行类型归使用它的服务。
+数据库的公共代码：`IrminsulConfig` 是服务配置里的 `[irminsul]` 表（`url`、`database`、`user`、`password`），加载时校验（只允许 http/https，明文 http 只能到回环地址，URL 不能带凭据、路径、query 或 fragment，数据库名必须是标识符；错误只引用 URL 的 origin）。`IrminsulClient` 用官方 `clickhouse` crate 建客户端，关闭 schema 元数据校验、打开 `fsync_after_insert`，提供通用 `insert`、`check_health` 和 30 秒探测；表结构和行类型归使用它的服务。
 
 ## layline（地脉）
 

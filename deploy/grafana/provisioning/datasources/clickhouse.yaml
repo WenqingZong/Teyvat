@@ -12,8 +12,8 @@ datasources:
       port: 8123
       protocol: http
       secure: false
-      username: grafana
+      username: readonly
       defaultDatabase: phanes
       validateSql: true
     secureJsonData:
-      password: "<ClickHouse grafana password>"
+      password: "<ClickHouse readonly password>"

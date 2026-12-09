@@ -7,7 +7,7 @@
 - 版本：26.8 LTS，官方 apt 源，`apt-mark hold` 锁版本。
 - systemd：`clickhouse-server.service`（包自带），已 enable。
 - 只监听 `127.0.0.1:8123`（HTTP）和 `127.0.0.1:9000`（原生协议）。
-- 库：`phanes`。账号：`default` 已移除；`phanes`（`phanes.*` 全部权限）；`grafana`（只读，`readonly=2`）。
+- 库：`phanes`。账号：`default` 已移除；`wenqing`（管理员）、`phanes`（只能向 `phanes.*` 写入）、`readonly`（只读，`readonly=2`；日常查询和 Grafana 用）。
 - 表：`process_samples`、`thread_samples`，由 `schema.sql` 创建，按月分区，不设 TTL。
 
 ## 安装步骤
@@ -37,7 +37,7 @@ clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 
 ## Grafana 只读账号
 
-`grafana` 用户的密码在配置 Grafana 时使用；`deploy/grafana/grafana.sh install` 会从 `~/.clickhouse-client/grafana.password` 读取（或环境变量 `CLICKHOUSE_GRAFANA_PASSWORD`，或提示输入），写进 Grafana 的 datasource provisioning。
+Grafana 用 `readonly` 用户。`deploy/grafana/grafana.sh install` 会从 `~/.clickhouse-client/readonly.password` 读取（或环境变量 `CLICKHOUSE_READONLY_PASSWORD`，或提示输入），写进 Grafana 的 datasource provisioning。
 
 ## 留下的文件
 
@@ -87,39 +87,57 @@ clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 
 ### `/etc/clickhouse-server/users.d/phanes.xml`
 
+三个账号：`wenqing`（管理员）、`phanes`（Phanes 写库）、`readonly`（日常查询和 Grafana）。只放账号和权限，密码不在这里：每个账号以 `<generate_password/>` 声明由 ClickHouse 保存，密码在启动后用 `ALTER USER ... IDENTIFIED BY` 设置，ClickHouse 只存哈希。
+
 ```xml
 <clickhouse>
-    <profiles>
-        <grafana>
-            <readonly>2</readonly>
-        </grafana>
-    </profiles>
     <users>
         <default remove="1"/>
-        <phanes>
-            <password_sha256_hex><!-- sha256 of the phanes password --></password_sha256_hex>
+        <wenqing>
+            <generate_password/>
             <networks><ip>127.0.0.1</ip></networks>
             <profile>default</profile>
             <quota>default</quota>
-            <grants><query>GRANT ALL ON phanes.*</query></grants>
-        </phanes>
-        <grafana>
-            <password_sha256_hex><!-- sha256 of the grafana password --></password_sha256_hex>
+            <access_management>1</access_management>
+        </wenqing>
+        <phanes>
+            <generate_password/>
             <networks><ip>127.0.0.1</ip></networks>
-            <profile>grafana</profile>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants><query>GRANT INSERT ON phanes.*</query></grants>
+        </phanes>
+        <readonly>
+            <generate_password/>
+            <networks><ip>127.0.0.1</ip></networks>
+            <profile>readonly</profile>
             <quota>default</quota>
             <grants><query>GRANT SELECT ON phanes.*</query></grants>
-        </grafana>
+        </readonly>
     </users>
+    <profiles>
+        <readonly>
+            <readonly>2</readonly>
+        </readonly>
+    </profiles>
 </clickhouse>
 ```
 
-密码用 `openssl rand -hex 24` 生成，哈希用 `tr -d '\n' < 密码文件 | sha256sum | cut -d' ' -f1`。
+写这个文件时 `phanes` 还没有密码（`<generate_password/>` 生成一个随机密码，随后被覆盖），所以先用本机已经能登录的账号把它写进去，重启后 `wenqing` 才能接手：
+
+```sh
+PHANES_PASSWORD=$(cat ~/.clickhouse-client/phanes.password)
+clickhouse-client --password "$PHANES_PASSWORD" --query "
+    ALTER USER wenqing IDENTIFIED WITH sha256_password BY '${WENQING_PASSWORD}';
+    ALTER USER phanes IDENTIFIED WITH sha256_password BY '${PHANES_PASSWORD}';
+    ALTER USER readonly IDENTIFIED WITH sha256_password BY '${READONLY_PASSWORD}'"
+```
+
+`WENQING_PASSWORD`、`READONLY_PASSWORD` 用 `openssl rand -hex 24` 生成。
 
 ### `~/.clickhouse-client/`（600）
 
-- `config.xml`：`<config><user>phanes</user><password>…</password></config>`，`clickhouse-client` 默认以 `phanes` 登录。Phanes 入库代码写好后，这个密码要放进 `phanes.toml`。
-- `grafana.password`：配 Grafana 数据源后删除。
+`config.xml` 是 `<config><user>wenqing</user><password>…</password></config>`，`clickhouse-client` 默认以 `wenqing` 登录。另外两个密码各存一个文件（600）：`phanes.password` 的密码填进 `phanes.toml` 的 `[irminsul]`；`readonly.password` 由 `deploy/grafana/grafana.sh install` 读取，装好后删除。
 
 ### 其他
 

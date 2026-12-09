@@ -71,7 +71,7 @@ Celestia 出任何错（断线、磁盘满、编码失败）都只能**降级**�
 
 代码已实现，待 RedmiBook 部署：
 
-- **存储**：ClickHouse，表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，容量管理见 [`database.md`](database.md)。Phanes 的 `[clickhouse]` 配置指向本机，两张表按月分区，不设 TTL。
+- **存储**：ClickHouse，表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，容量管理见 [`database.md`](database.md)。Phanes 的 `[irminsul]` 配置指向本机，两张表按月分区，不设 TTL。
 - **看板**：Grafana 只监听 `127.0.0.1:3000`，用官方 ClickHouse 插件；数据源和 `Celestia` 看板由 [`deploy/grafana/grafana.sh`](../deploy/grafana/grafana.sh) provisioning。
 - **公网访问**：用户在 Cloudflare 面板把 `celestia.wenqing.dev` 指向 `http://127.0.0.1:3000`，并在前面挂 Cloudflare Access；Cloudflare 能看到图表明文，监控数据不含密钥，这个代价可接受。`/celestia` 入口不能挂 Access 的交互式登录，否则 Osaka 连不上，它的安全性由 Noise 保证。
 

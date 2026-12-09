@@ -6,8 +6,8 @@
 #   deploy/grafana/grafana.sh uninstall    remove Grafana, its data and the files this script added
 #
 # Add --yes to skip the uninstall confirmation. Run as your normal user from anywhere; sudo is
-# used where needed. The ClickHouse grafana user's password is read from
-# ~/.clickhouse-client/grafana.password (or CLICKHOUSE_GRAFANA_PASSWORD, or a prompt).
+# used where needed. The ClickHouse readonly user's password is read from
+# ~/.clickhouse-client/readonly.password (or CLICKHOUSE_READONLY_PASSWORD, or a prompt).
 
 readonly SERVICE=grafana
 readonly CONFIG_DIRECTORY=/etc/grafana
@@ -19,7 +19,7 @@ readonly ADMIN_PASSWORD_FILE=$CONFIG_DIRECTORY/admin.password
 readonly GRAFANA_HOMEPATH=/usr/share/grafana
 readonly GRAFANA_URL=http://127.0.0.1:3000
 readonly PUBLIC_URL=https://celestia.wenqing.dev/
-readonly CLICKHOUSE_PASSWORD_FILE=${CLICKHOUSE_PASSWORD_FILE:-$HOME/.clickhouse-client/grafana.password}
+readonly CLICKHOUSE_PASSWORD_FILE=${CLICKHOUSE_PASSWORD_FILE:-$HOME/.clickhouse-client/readonly.password}
 SCRIPT_DIRECTORY=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIRECTORY/../common.sh"
 
@@ -76,7 +76,7 @@ install_provisioning() {
     password=$(read_clickhouse_password)
     sudo install -d -m 755 "$PROVISIONING_DIRECTORY/datasources" "$PROVISIONING_DIRECTORY/dashboards"
     sudo install -d -m 755 "$DASHBOARD_DIRECTORY"
-    sed "s|<ClickHouse grafana password>|$password|" \
+    sed "s|<ClickHouse readonly password>|$password|" \
         "$REPOSITORY_ROOT/deploy/grafana/provisioning/datasources/clickhouse.yaml" \
         | sudo tee "$PROVISIONING_DIRECTORY/datasources/clickhouse.yaml" >/dev/null
     sudo chown root:grafana "$PROVISIONING_DIRECTORY/datasources/clickhouse.yaml"
@@ -91,15 +91,15 @@ install_provisioning() {
 }
 
 read_clickhouse_password() {
-    local password=${CLICKHOUSE_GRAFANA_PASSWORD:-}
+    local password=${CLICKHOUSE_READONLY_PASSWORD:-}
     if [[ -z $password && -f $CLICKHOUSE_PASSWORD_FILE ]]; then
         password=$(<"$CLICKHOUSE_PASSWORD_FILE")
     fi
     if [[ -z $password ]]; then
-        read -r -s -p "ClickHouse password for user grafana: " password
+        read -r -s -p "ClickHouse password for user readonly: " password
         printf '\n' >&2
     fi
-    [[ -n $password ]] || die "no ClickHouse password for user grafana"
+    [[ -n $password ]] || die "no ClickHouse password for user readonly"
     printf '%s' "$password"
 }
 
