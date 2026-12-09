@@ -97,6 +97,7 @@ mod tests {
     use crate::config::DEFAULT_MAX_CLOCK_SKEW_SECONDS;
     use crate::gnosis::config::Gnoses;
     use crate::notify::Notification;
+    use irminsul::{IrminsulClient, IrminsulConfig};
     use layline::celestia::CELESTIA_PATH;
     use layline::gnosis::GNOSIS_PATH;
     use layline::testing::test_keypair;
@@ -106,7 +107,7 @@ mod tests {
     const TOKYO_IPV4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
     const STRANGER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
 
-    fn phanes_router(
+    async fn phanes_router(
         notification_sender: UnboundedSender<Notification>,
         client_filter: Option<Arc<ClientFilter>>,
     ) -> Router {
@@ -119,8 +120,22 @@ mod tests {
             DEFAULT_MAX_CLOCK_SKEW_SECONDS,
             notification_sender.clone(),
         );
-        let celestia_state =
-            CelestiaState::new(celestia_private_key, Arc::default(), notification_sender);
+        let mock = clickhouse::test::Mock::new();
+        let config = IrminsulConfig {
+            url: url::Url::parse(mock.url()).expect("the mock URL parses"),
+            database: "phanes".to_owned(),
+            user: "phanes".to_owned(),
+            password: secrecy::SecretString::from("secret"),
+        };
+        let store = IrminsulClient::new(&config);
+        let _control = mock.add(clickhouse::test::handlers::record_ddl());
+        store.check_health().await;
+        let celestia_state = CelestiaState::new(
+            celestia_private_key,
+            Arc::default(),
+            notification_sender,
+            Arc::new(store),
+        );
         router(
             Arc::new(gnosis_state),
             Arc::new(celestia_state),
@@ -159,7 +174,7 @@ mod tests {
     #[tokio::test]
     async fn serves_every_service() {
         let (notification_sender, _) = unbounded_channel();
-        let router = phanes_router(notification_sender, None);
+        let router = phanes_router(notification_sender, None).await;
         assert_eq!(status(&router, get(INFO_PATH, None)).await, StatusCode::OK);
         // A plain GET without the upgrade headers is rejected by the WebSocket extractor, not 404.
         assert_ne!(
@@ -183,7 +198,8 @@ mod tests {
         let router = phanes_router(
             notification_sender.clone(),
             Some(client_filter(&notification_sender)),
-        );
+        )
+        .await;
         // Past the filter, GET /gnosis is 405 and a plain GET /celestia is not 404.
         for client_ip in [IpAddr::V4(OSAKA_IPV4), IpAddr::V4(TOKYO_IPV4)] {
             assert_eq!(
@@ -221,7 +237,8 @@ mod tests {
         let router = phanes_router(
             notification_sender.clone(),
             Some(client_filter(&notification_sender)),
-        );
+        )
+        .await;
         for path in UNKNOWN_PATHS {
             assert_eq!(
                 status(&router, get(path, Some(STRANGER_IP))).await,
@@ -237,7 +254,8 @@ mod tests {
         let router = phanes_router(
             notification_sender.clone(),
             Some(client_filter(&notification_sender)),
-        );
+        )
+        .await;
         for client_ip in [Some(STRANGER_IP), None] {
             assert_eq!(
                 status(&router, get(INFO_PATH, client_ip)).await,

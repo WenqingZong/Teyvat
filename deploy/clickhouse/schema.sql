@@ -1,0 +1,48 @@
+-- Phanes Celestia tables. Apply with:
+--   clickhouse-client --multiquery < deploy/clickhouse/schema.sql
+--
+-- Monthly partitions are enough: one reporter writes a sample every 10 seconds, so a month is
+-- only a few million rows even with several processes. There is no TTL; capacity is watched by
+-- hand, as plan/database.md says.
+
+CREATE TABLE IF NOT EXISTS phanes.process_samples
+(
+    timestamp DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),
+    received_at DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),
+    client LowCardinality(String),
+    process LowCardinality(String),
+    sequence UInt64 CODEC(Delta, ZSTD(3)),
+    sample_index UInt32,
+    cpu_percent Float32 CODEC(Gorilla, ZSTD(3)),
+    anonymous_memory_bytes UInt64 CODEC(ZSTD(3)),
+    file_memory_bytes UInt64 CODEC(ZSTD(3)),
+    shared_memory_bytes UInt64 CODEC(ZSTD(3)),
+    open_file_descriptors UInt32,
+    voluntary_context_switches_per_second Float32,
+    involuntary_context_switches_per_second Float32,
+    tcp_received_bytes_per_second Float32,
+    tcp_sent_bytes_per_second Float32,
+    thread_count UInt32,
+    sampling_duration_microseconds UInt32
+)
+ENGINE = ReplacingMergeTree(received_at)
+PARTITION BY toYYYYMM(timestamp)
+ORDER BY (client, process, timestamp, sequence, sample_index);
+
+CREATE TABLE IF NOT EXISTS phanes.thread_samples
+(
+    timestamp DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),
+    received_at DateTime('UTC') CODEC(DoubleDelta, ZSTD(3)),
+    client LowCardinality(String),
+    process LowCardinality(String),
+    sequence UInt64 CODEC(Delta, ZSTD(3)),
+    sample_index UInt32,
+    thread_id UInt32,
+    thread_name LowCardinality(String),
+    cpu_percent Float32 CODEC(Gorilla, ZSTD(3)),
+    voluntary_context_switches_per_second Float32,
+    involuntary_context_switches_per_second Float32
+)
+ENGINE = ReplacingMergeTree(received_at)
+PARTITION BY toYYYYMM(timestamp)
+ORDER BY (client, process, timestamp, sequence, sample_index, thread_id);

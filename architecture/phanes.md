@@ -5,7 +5,7 @@
 一个进程、一个端口上同时运行两个服务：
 
 - **Gnosis**（API Key 发放，寓意天理发放神之心）：Osaka 上的程序启动时经 Cloudflare Tunnel 来取 API Key。请求和回复都是 Noise `IK` 密文，Cloudflare 只能看到乱码。每次发放、拒绝、服务挂掉都通过 Bark 推送到手机。
-- **Celestia**（进程监控，寓意天空岛俯瞰提瓦特众生）：Osaka 上的进程每隔一个监控间隔上报自己的 CPU、内存、线程、TCP 流量（`layline::process_metrics` 的样本），经 WebSocket + Noise `IK` 加密传输。**目前 Phanes 收到后只打日志并回 ack**，入库和看板还没做。
+- **Celestia**（进程监控，寓意天空岛俯瞰提瓦特众生）：Osaka 上的进程每隔一个监控间隔上报自己的 CPU、内存、线程、TCP 流量（`layline::process_metrics` 的样本），经 WebSocket + Noise `IK` 加密传输。Phanes 把每个 batch 写入本机的 ClickHouse，**写成功才回 ack**；Grafana 从 ClickHouse 读数据做看板。
 
 ```text
 Osaka --HTTPS--> Cloudflare --tunnel--> cloudflared --> 127.0.0.1:8888 Phanes (RedmiBook)
@@ -36,7 +36,8 @@ Osaka --HTTPS--> Cloudflare --tunnel--> cloudflared --> 127.0.0.1:8888 Phanes (R
 - **Gnosis 和 Celestia 缺一不可**：任一服务的私钥缺失或有误（密钥无效、权限不是 600），Phanes 都拒绝启动。
 - **IP 白名单**（只在 release 构建挂载）：全局一张表，`[clients]` 里任何客户端的地址都能访问所有服务，`GET /info` 不过滤。白名单只挂在服务的路由上（`route_layer`）；未知路径回 404 并记完整请求日志，不推送。客户端 IP 只取 `CF-Connecting-IP`（不用 `X-Forwarded-For`）；头缺失、解析失败或不属于任何客户端，一律回空 404 并 Bark 推送（10 分钟节流）。放行的请求带上 IP 所属的客户端名；服务认出公钥之后，还要求两者是同一个客户端，否则按未认证处理（拿着 Osaka 的私钥从 Tokyo 的 IP 发来，也会被拒）。被拦截和未认证的请求，日志记录全部 header 和载荷（body 或出错的 WebSocket 帧）前 4096 字节的 hex；推送放不下这些，只带方法、路径、`User-Agent` / `Upgrade` / `CF-Ray` / `CF-IPCountry` / `CF-Worker` 和载荷长度；未认证的推送和日志另带拒绝原因，以及 IP 所属的客户端名（只凭 IP，未经密钥验证：Noise 解密失败时根本拿不到客户端公钥）。`listen_address` 必须是回环地址。IP 无效、同一 IP 出现在两个客户端下，都拒绝启动。Cloudflare 面板另有一层 WAF 规则。
 - **未认证**：握手失败、公钥不属于任何客户端、公钥和 IP 属于不同客户端，都回空 404（Celestia 为断开连接）并 Bark 推送（10 分钟节流）。公钥也按秘密处理（见"密钥"），日志里不写出未知的公钥。
-- **Celestia 的安全事件**：上面的未认证情况，以及某帧解密失败（伪造帧），断开连接并 Bark 推送（10 分钟节流）。其他运行时错误（断线、超时、载荷格式错）只断开当前连接、记日志，不推送，由客户端重连补发。
+- **Celestia 的安全事件**：上面的未认证情况，以及某帧解密失败（伪造帧），断开连接并 Bark 推送（10 分钟节流）。其他运行时错误（断线、超时、载荷格式错）只断开当前连接、记日志，不推送，由客户端重连补发。**入库失败**也是运行时错误：不回 ack、断开连接、记日志，但不推"监控丢失"，因为数据还在客户端的 Outbox 里。
+- **Celestia 入库**：`phanes.toml` 的 `[clickhouse]`（`url`、`database`、`user`、`password`）指向 RedmiBook 的 ClickHouse。连接用官方 `clickhouse` crate；每个 batch 先写 `process_samples`，再写 `thread_samples`，两张表都成功才回 `Ack`。表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，按月分区，`ReplacingMergeTree(received_at)` 按 `(client, process, timestamp, sequence, sample_index[, thread_id])` 去重；补发造成的重复行由 Grafana 查询里的 `FINAL` 消掉。`received_at` 是 Phanes 入库时间，和样本时间之差就是补发延迟。Phanes 后台每 30 秒 `SELECT 1` 探测 ClickHouse：不健康时 `GET /celestia` 直接回 503，客户端退避重连，不会反复触发"连接/丢失"推送；Gnosis 不受影响。启动时 ClickHouse 暂时不可用不算配置错误，Phanes 仍启动。
 - 客户端只在启动时取一次 key，之后常驻内存。
 - 每次发放或拒绝 gnosis，都通过 Bark 加密推送（`layline::bark`，AES-256-CBC）通知手机。Bark 凭据放在 `phanes.toml` 的 `[bark]` 表（`device_key` / `encryption_key`，可选 `server`）。所有配置只从 `phanes.toml` 读，该文件必须是 600 权限，不入库；解析错误只报 toml 的错误信息、key 路径和行号，不引用原文，所以字段名写错也不会把 gnosis 打进日志。
 - 每个服务用自己的密钥对和命名（Gnosis：`phanes.toml` 的 `gnosis_private_key`；Celestia：`celestia_private_key`），不用泛泛的 `server_*`。私钥和其他配置一样直接写在 `phanes.toml` 里（base64），不在配置里放指向其他文件的路径；部署脚本首次安装时用 openssl 生成，直接填进配置。公钥不存成文件：它可以由私钥推出，部署脚本需要打印时现推。
@@ -48,6 +49,7 @@ Osaka --HTTPS--> Cloudflare --tunnel--> cloudflared --> 127.0.0.1:8888 Phanes (R
 - `src/gnosis/config.rs`：`Gnoses`（`[gnoses]` 表，每个 `GnosisId` 一个同名字段，类型为该 id 的 key 类型；穷尽的 `match` 保证新增 id 时必须加字段，测试保证字段名和 id 拼写一致）和 `AnyGnosis`（任意一种 key，序列化成 key 本身）。
 - `src/gnosis/server.rs`：`GnosisState`、`POST /gnosis`。校验顺序：Noise 握手 → 按公钥认出客户端（并核对 IP）→ 时间窗口 → nonce 防重放 → 该客户端的 `allowed_gnosis_ids` 里有这个 id，再从 `Gnoses` 取出（`load` 已保证有表）。gnosis id 是 `layline::gnosis::GnosisId` 枚举：请求里的未知 id 解析失败，按畸形请求拒绝。握手失败或认不出客户端回空 404（推送 10 分钟节流）；认出之后的拒绝回加密的 `Denied{reason}`。加密回复（Gnosis 的消息 2、Celestia 的消息 2 和 ack）对正确的代码不会失败，所以用 `expect`：真失败了就是 bug，panic 经 panic hook 让 Phanes 推送崩溃并退出。
 - `src/celestia/`：`mod.rs` 定义服务端连接错误 `ConnectionError`，`server.rs`（协议的 `Hello`/`Batch`/`Ack`、`Responder`（`read_first_message` → `client_public_key` → `finish` 得到 `Accepted{session, hello, second_message}`）、`Session` 来自 `layline::celestia`；`GET /celestia`：握手认出客户端和进程（`Reporter`，日志里写作 `<客户端>/<进程名>`，连上、断开、出错和每个样本都用它）→ 推送"已连接至天空岛"（不节流）→ 解密 → 打日志 → 回 ack；连接结束时，客户端发来 Close 帧的推送"魔神断绝了与天空岛的连接"，断线、超时、出错的推送"天空岛监控丢失"，安全事件则先推安全事件再推它；同一个 `Reporter` 在旧连接还没结束时连上新连接（旧连接的链路已经悄悄断了），新连接取代旧连接：旧连接立即结束，不再推"已连接"和旧连接的"丢失"，旧连接沉默满 60 秒（`RECONNECT_PUSH_MIN_SILENCE`，编译期断言小于 90 秒的超时）才推一条"已重新连接至天空岛"，更短的只记日志；认不出或解密失败断开并节流推送；90 秒没有消息就断开）。
+- `src/celestia/server.rs`：Celestia 的 batch 行结构、`insert_batch` 辅助函数（两张表、先进程后线程）、健康探测接线；数据库客户端和 `[clickhouse]` 配置在 `irminsul` crate（见 [`overview.md`](overview.md)「irminsul」）。
 - `src/service.rs`：`Service` 枚举（Gnosis / Celestia）和 `Language`；`to_string(Language)` 给出英文日志名或中文推送名。它是叶子模块，服务可以引用自己的名字而不必 import `server`，避免循环依赖。
 - `src/server.rs`：`router()` / `run()`，把所有服务合并到一个 axum `Router`，并在服务路由上挂唯一的 `ClientFilter`（为 `None` 时不挂；`/info` 始终不挂），以及 `GET /info`（JSON：status / server_time（UTC）/ version / build / git_commit_hash）。
 - `src/client_filter.rs`：IP 白名单中间件 `filter_clients`，全局一个 `ClientFilter`；放行的请求在扩展里带上 IP 所属的 `ClientName`，handler 用 `IpClientName` 取出（没挂中间件时为 `None`）。
@@ -71,7 +73,7 @@ Osaka/market_data_provider #1794080694544 taken at 1794080757: process metrics: 
 Osaka/market_data_provider #1794080694544: thread metrics (cpu, voluntary/involuntary context switches per second): market_data_pro#45988 0.2% 1.3/0.0; ...
 ```
 
-`examples/celestia.rs` 是同一套上报的冒烟测试。目前的简化：缓存在内存里，进程重启会丢掉未确认的数据；Phanes 端只打日志、不去重、不入库。完整设计见 [`plan/celestia.md`](../plan/celestia.md)。
+`examples/celestia.rs` 是同一套上报的冒烟测试。目前的简化：客户端的 Outbox 缓存在内存里，进程重启会丢掉未确认的数据；Phanes 端已经入库并按 `sequence` 去重，但还没有磁盘 spool 和限速补发。完整设计见 [`plan/celestia.md`](../plan/celestia.md)。
 
 ## 客户端如何使用 Gnosis
 

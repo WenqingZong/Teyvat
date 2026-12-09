@@ -1,12 +1,12 @@
 # 数据库计划
 
-状态：规划中，未写代码。ClickHouse 已在 RedmiBook 上手动安装，见 [`deploy/clickhouse/clickhouse.md`](../deploy/clickhouse/clickhouse.md)。标 **【待定】** 的条目需要确认后再动手。
+状态：部分实现。ClickHouse 已在 RedmiBook 上手动安装（见 [`deploy/clickhouse/clickhouse.md`](../deploy/clickhouse/clickhouse.md)），Phanes 的 Celestia 进程指标入库代码已实现、表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，Grafana 看板的部署脚本在 [`deploy/grafana/`](../deploy/grafana/)。其余数据仍是规划。标 **【待定】** 的条目需要确认后再动手。
 
 ## 1. 数据范围（全部存在 RedmiBook）
 
 | # | 数据 | 来源 | 规模 | 容量上限 |
 |---|---|---|---|---|
-| 1 | Osaka 进程监控：CPU、内存、网络（进程口径） | Osaka Celestia，每秒一次 | 每秒几个点 | 10 GB |
+| 1 | 各服务器进程监控：CPU、内存、线程、网络（进程口径） | Celestia，10 秒一次 | 每进程少量行 | 10 GB |
 | 2 | Osaka 业务延迟数据：名字 + 数值，名字统一规划 | Osaka Celestia | 每秒十几个点 | 50 GB |
 | 3 | Osaka 交易记录 | Osaka 业务程序 | 很小（小时–天级别持仓） | 不设 |
 | 4 | 研究行情：单交易所约 50 个币种的逐笔成交；每 15 分钟一次、连续 10 秒的前 10 档 orderbook 快照 | RedmiBook 直连交易所 | 估算每天 0.3–0.6 GB，待实测校准 | 300 GB |
@@ -15,18 +15,21 @@
 
 ## 2. 选型
 
-**ClickHouse 单实例**存全部四类数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端读写用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift。
+**ClickHouse 单实例**存全部四类数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端经 `irminsul` 使用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift，只监听 `127.0.0.1`，由 [`deploy/grafana/grafana.sh`](../deploy/grafana/grafana.sh) 部署。
 
 ## 3. 表设计
 
-所有表按天分区（`PARTITION BY toYYYYMMDD(timestamp)`）；列编码：时间戳、id 用 `DoubleDelta`/`Delta`，价格用 `Gorilla`，统一叠加 `ZSTD`。
+按**月**分区（`PARTITION BY toYYYYMM(timestamp)`）就够：数据量很小，按天反而产生大量小分区。列编码：时间戳、id 用 `DoubleDelta`/`Delta`，浮点用 `Gorilla`，统一叠加 `ZSTD`。
 
 | 数据 | 表结构 | 引擎 / 排序键 |
 |---|---|---|
-| 1、2 | 窄表 `(timestamp, name, value)`；延迟分位数用 `quantileTDigest` | `ReplacingMergeTree`，`ORDER BY (name, timestamp)`，补发的重复点按排序键去重 |
+| 1 | `process_samples`（每个样本一行）和 `thread_samples`（每个线程一行）；时间戳、`client`、`process`、`sequence`、`sample_index`；内存存 bytes | `ReplacingMergeTree(received_at)`，`ORDER BY (client, process, timestamp, sequence, sample_index[, thread_id])`，补发按 `sequence` 去重 |
+| 2 | 窄表 `(timestamp, name, value)`；延迟分位数用 `quantileTDigest` | `ReplacingMergeTree`，`ORDER BY (name, timestamp)`，补发的重复点按排序键去重 |
 | 3 | 成交流水 | `ReplacingMergeTree`，按 (交易所, 成交 id) 去重 |
 | 4 | 逐笔成交、orderbook 快照各一张表；每条存交易所时间和本地接收时间 | `MergeTree`，`ORDER BY (symbol, timestamp)` |
 | 4 | 缺口表：记录采集断线区间 | `MergeTree`，`ORDER BY (symbol, start)` |
+
+不设 TTL；容量人工监控，和开头的约定一致。
 
 ## 4. 回测（跑实盘 Rust 代码，只把数据源从交易所 websocket 换成 ClickHouse）
 

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use axum::Error as AxumError;
 use axum::body::Bytes;
+use clickhouse::error::Error as ClickHouseError;
 use postcard::Error as PostcardError;
 use snow::Error as NoiseError;
 
@@ -23,6 +24,8 @@ pub(crate) enum ConnectionError {
     Noise(#[from] NoiseError),
     #[error("payload: {0}")]
     Payload(#[from] PostcardError),
+    #[error("storage: {0}")]
+    Storage(#[from] ClickHouseError),
     /// The client is known, so a malformed `Hello` is a bug on its side, not a security event.
     #[error("client {client} sent a malformed hello: {error}")]
     MalformedHello {

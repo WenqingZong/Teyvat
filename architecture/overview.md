@@ -52,9 +52,14 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 | `market_data_provider` | 连接交易所，标准化行情，经共享内存发布给策略 | [`market_data_provider.md`](market_data_provider.md) |
 | `dummy_strategy` | 开发用的占位策略，兼行情延迟测试 | [`dummy_strategy.md`](dummy_strategy.md) |
 | `layline-testing` | 只给测试用的源码检查：模块循环、import 分组、格式串；不是生产依赖 | — |
+| `irminsul` | 世界树：ClickHouse 客户端和配置 | 本文下一节 |
 | `layline` | 地脉：各 crate 共用的代码 | 本文下一节 |
 
 部署文件（脚本、systemd unit、配置模板）在顶层 [`deploy/`](../deploy/README.md)，crate 里只有代码。
+
+## irminsul（世界树）
+
+数据库的公共代码：`IrminsulConfig` 是服务配置里的 `[clickhouse]` 表（`url`、`database`、`user`、`password`），加载时校验（只允许 http/https，明文 http 只能到回环地址，URL 不能带凭据、路径、query 或 fragment，数据库名必须是标识符；错误只引用 URL 的 origin）。`IrminsulClient` 用官方 `clickhouse` crate 建客户端，关闭 schema 元数据校验、打开 `fsync_after_insert`，提供通用 `insert`、`check_health` 和 30 秒探测；表结构和行类型归使用它的服务。
 
 ## layline（地脉）
 
@@ -102,7 +107,7 @@ thread metrics (cpu, voluntary/involuntary context switches per second): dummy_s
 
 这些读取由内核在内存里现场生成，不拿其他线程会持有的锁（不读 `smaps`，它要拿 `mmap_lock`）。每次读取会占住所在 runtime 的 worker 1–3 ms，所以监控任务不放在热路径上。读取失败只 `warn!` 并跳过这个间隔，不让进程退出。唯一的例外是两次读数之间单调时钟没有前进：这说明机器本身坏了，监控任务 panic；三个服务的 panic hook 都会让整个进程退出（tokio 只会结束 panic 的那个任务，但 hook 先于它运行）。线程在被列出后退出、fd 在被列出后关闭都属正常，直接跳过。
 
-Phanes、market_data_provider 和 dummy_strategy 都在加载配置后立即启动监控；Phanes 在装好 panic hook 之后才启动，监控任务 panic 时和其他 panic 一样推送并退出。market_data_provider 和 dummy_strategy 还把每个样本交给 `layline::celestia::client` 上报给 Phanes（见 [`phanes.md`](phanes.md)「Celestia 简化版的现状」），Phanes 只打本地日志。
+Phanes、market_data_provider 和 dummy_strategy 都在加载配置后立即启动监控；Phanes 在装好 panic hook 之后才启动，监控任务 panic 时和其他 panic 一样推送并退出。market_data_provider 和 dummy_strategy 还把每个样本交给 `layline::celestia::client` 上报给 Phanes（见 [`phanes.md`](phanes.md)「Celestia 简化版的现状」），Phanes 写 ClickHouse 后才回 ack。
 
 ## 线程模型
 

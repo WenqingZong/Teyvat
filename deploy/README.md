@@ -1,6 +1,6 @@
 # 部署
 
-本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是三个脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)（尚未接入代码）。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
+本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 是 Grafana 的部署脚本、数据源和看板。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
 
 部署前在目标机器上执行 `uname -r` 确认内核 ≥ 4.2：进程监控从 `tcp_info` 读取 TCP 收发字节数；旧内核服务照常运行，但每个监控间隔打一条 warn，数据缺失。
 
@@ -28,6 +28,7 @@ deploy/phanes/phanes.sh install
 - `[clients.<名字>]`：`ipv4` 必填、`ipv6` 可选，填 Cloudflare 看到的公网 IP（Osaka 有 IPv6，访问 Cloudflare 时可能走 IPv6）；`client_gnosis_service_public_key`、`client_celestia_service_public_key` 填该客户端安装时打印的公钥（Celestia 公钥按机器共用，只跑 example 的机器见下节）；`allowed_gnosis_ids` 只能是 `binance_real`、`binance_demo`、`binance_sbe_real`、`binance_sbe_demo`，可为空。IP 或公钥重复、无效，或引用了没有表的 gnosis 时，Phanes 拒绝启动。
 - `[gnoses.<gnosis_id>]`：交易 key（`binance_real`、`binance_demo`）要 `api_key` 和 `secret_key`，SBE key（`binance_sbe_real`、`binance_sbe_demo`）只要 `api_key`；缺字段、多字段或未知 id 都拒绝启动，报错只给行号和字段名，不会把 key 打进日志。
 - `[bark]`：`device_key`，以及 `encryption_key`（32 位，Bark App 里设为 AES-256-CBC）。
+- `[clickhouse]`：`url` 默认 `http://127.0.0.1:8123`；`database` 填 `<DATABASE>` 处的库名（本部署是 `phanes`）；`user` 填 `<DATABASE_USER>` 处的用户名（本部署是 `phanes`）；`password` 填该用户的密码（见 [`clickhouse/clickhouse.md`](clickhouse/clickhouse.md)）。Phanes 启动时只校验配置，不要求 ClickHouse 当时在线；写库失败时不回 ack，客户端会重发。
 
 再跑一次 `deploy/phanes/phanes.sh install`：这次会启动服务并检查 `/info`，手机应收到"天理降临"。
 
@@ -107,7 +108,36 @@ done
 
 `celestia_client.key` 存这台机器的 base64 Celestia 私钥（行情服务配置里 `[celestia_client]` 的 `client_celestia_private_key`，或前面生成的），权限必须是 600。RedmiBook 每个间隔打两行日志；握手失败、解密失败等安全事件会断开并推送，详见 `architecture/phanes.md`。
 
-## 2. 行情服务 MarketDataProvider（Osaka）
+## 2. ClickHouse 表（RedmiBook）
+
+ClickHouse 已按 [`clickhouse/clickhouse.md`](clickhouse/clickhouse.md) 安装并建好 `phanes` 库。每次部署 Phanes 前建表：
+
+```bash
+clickhouse-client --multiquery < deploy/clickhouse/schema.sql
+```
+
+表是 `phanes.process_samples` 和 `phanes.thread_samples`，按月分区，不设 TTL。修改表结构时先 `DROP TABLE` 再执行；当前版本不保留旧数据。
+
+## 3. Grafana（RedmiBook）
+
+```bash
+deploy/grafana/grafana.sh install
+```
+
+脚本会：装 Grafana 并锁版本；写 `/etc/grafana/grafana.ini`（只监听 `127.0.0.1:3000`，域名为 `celestia.wenqing.dev`）；装官方 ClickHouse 插件；写入 ClickHouse 只读数据源和 `Celestia` 看板；生成管理员密码到 `/etc/grafana/admin.password`（600）并打印。
+
+ClickHouse `grafana` 用户的密码默认从 `~/.clickhouse-client/grafana.password` 读，也可以设置 `CLICKHOUSE_GRAFANA_PASSWORD`，或按提示输入。装好后删除那个密码文件。
+
+Cloudflare 部分在面板里做（不需要脚本）：Tunnel 增加 `celestia.wenqing.dev -> http://127.0.0.1:3000`，再给这个主机名加 Cloudflare Access（邮箱 OTP），只允许自己的邮箱；Grafana 自己的登录是第二层。
+
+| 场景 | 命令 |
+|---|---|
+| 代码更新后重新部署 | `git pull && deploy/grafana/grafana.sh install`（保留管理员密码） |
+| 看服务状态 | `systemctl status grafana-server`、`curl http://127.0.0.1:3000/api/health` |
+| 看日志 | `journalctl -u grafana-server -f` |
+| 彻底删除 | `deploy/grafana/grafana.sh uninstall`（会删除 Grafana 数据、配置和 apt 源） |
+
+## 4. 行情服务 MarketDataProvider（Osaka）
 
 以策略进程所用的用户执行：
 
@@ -135,7 +165,7 @@ deploy/market_data_provider/market_data_provider.sh install
 | 彻底删除 | `deploy/market_data_provider/market_data_provider.sh uninstall`（先停掉策略：它会删除 ring 文件） |
 | 从零重装 | `deploy/market_data_provider/market_data_provider.sh reinstall`（**会生成新的 Gnosis 和 Celestia 客户端密钥**；Phanes 要换两个公钥，每个策略都要再 `install` 一次以拷走新的 Celestia 密钥） |
 
-## 3. 占位策略 dummy_strategy（Osaka）
+## 5. 占位策略 dummy_strategy（Osaka）
 
 和行情服务同机、以**同一个用户**部署（它要读行情服务在 `/dev/shm` 里创建的 ring）：
 

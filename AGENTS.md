@@ -17,6 +17,7 @@ them all. All other code lives in library crates under `crates/`:
 | `market_data_provider` | Connects to exchanges and publishes market data to strategies over shared memory. |
 | `dummy_strategy` | Development stand-in strategy and latency bench. |
 | `layline` | LayLine (地脉): the code every other crate shares. |
+| `irminsul` | Irminsul (世界树): ClickHouse client and config shared by services. |
 | `layline-testing` | Dev-only source checks shared by the tests; never a production dependency. |
 
 Crates hold code only. Everything else lives at the top level: `architecture/` (implemented

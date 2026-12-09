@@ -14,6 +14,7 @@ use tracing::info;
 use crate::clients::{ClientName, Clients};
 use crate::gnosis::config::Gnoses;
 use crate::service::Service;
+use irminsul::{IrminsulConfig, IrminsulConfigError};
 use layline::bark::BarkConfig;
 use layline::gnosis::GnosisId;
 use layline::noise::{StaticKey, deserialize_key};
@@ -45,6 +46,8 @@ pub enum PhanesConfigError {
         client: ClientName,
         gnosis_id: GnosisId,
     },
+    #[error(transparent)]
+    Irminsul(#[from] IrminsulConfigError),
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +63,7 @@ pub struct PhanesConfig {
     pub max_clock_skew_seconds: u64,
     /// How often the process logs its own CPU, memory, threads and TCP traffic.
     pub process_metrics_interval_seconds: NonZeroU64,
+    pub irminsul: IrminsulConfig,
     pub clients: Clients,
     /// Phanes may hold gnoses no client is allowed yet.
     #[serde(default)]
@@ -74,14 +78,16 @@ fn default_max_clock_skew_seconds() -> u64 {
 
 impl PhanesConfig {
     /// Parses the file and checks it, so the services can take a loaded config as valid. It holds
-    /// the private keys, the gnoses and the Bark credentials, so it must be chmod 600; parse
-    /// errors never quote it.
+    /// the private keys, the gnoses, the Bark credentials and the ClickHouse password, so it must
+    /// be chmod 600; parse errors never quote it.
     pub fn load(path: &Path) -> Result<Self, PhanesConfigError> {
         let config: Self = read_secret_toml(path)?;
+        config.irminsul.validate()?;
         config.check_addresses_are_distinct()?;
         config.check_public_keys_are_distinct()?;
         config.check_allowed_gnoses_exist()?;
-        // Every key, gnosis and Bark credential is a `secrecy` type, which `Debug` redacts.
+        // Every key, gnosis, Bark credential and password is a `secrecy` type, which `Debug`
+        // redacts.
         let path = path.display();
         info!("loaded {path}: {config:#?}");
         Ok(config)
@@ -203,6 +209,12 @@ gnosis_private_key = "{gnosis_private_key}"
 celestia_private_key = "{celestia_private_key}"
 process_metrics_interval_seconds = 10
 
+[irminsul]
+url = "http://127.0.0.1:8123"
+database = "phanes"
+user = "phanes"
+password = "phanes-password"
+
 [clients.Osaka]
 ipv4 = "{OSAKA_IPV4}"
 ipv6 = "{OSAKA_IPV6}"
@@ -268,6 +280,7 @@ secret_key = "released"
             DEFAULT_MAX_CLOCK_SKEW_SECONDS
         );
         assert_eq!(10, config.process_metrics_interval_seconds.get());
+        assert_eq!(config.irminsul.database, "phanes");
         assert!(config.bark.is_none());
         assert_eq!(
             fixture.gnosis_private_key.expose_secret(),
@@ -299,6 +312,7 @@ secret_key = "released"
         }
         assert!(!debug_output.contains(GNOSIS_API_KEY), "{debug_output}");
         assert!(!debug_output.contains(GNOSIS_SECRET_KEY), "{debug_output}");
+        assert!(!debug_output.contains("phanes-password"), "{debug_output}");
     }
 
     #[test]
@@ -398,6 +412,18 @@ secret_key = "released"
         let message = fixture.expect_invalid_toml(&text);
         assert!(message.contains("secret_kye"), "{message}");
         assert!(!message.contains(GNOSIS_SECRET_KEY), "{message}");
+    }
+
+    #[test]
+    fn invalid_clickhouse_config_is_rejected() {
+        let fixture = Fixture::new();
+        let text = fixture
+            .valid_text()
+            .replace("http://127.0.0.1:8123", "http://192.0.2.1:8123");
+        assert!(matches!(
+            fixture.load(&text),
+            Err(PhanesConfigError::Irminsul(_))
+        ));
     }
 
     #[test]

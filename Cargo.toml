@@ -14,6 +14,7 @@ publish = false
 
 [dependencies]
 dummy_strategy.workspace = true
+irminsul.workspace = true
 layline.workspace = true
 market_data_provider.workspace = true
 phanes.workspace = true
@@ -62,6 +63,7 @@ authors = ["Wenqing Zong"]
 
 [workspace.dependencies]
 dummy_strategy = { path = "crates/dummy_strategy" }
+irminsul = { path = "crates/irminsul" }
 layline = { path = "crates/layline" }
 layline-testing = { path = "crates/layline-testing" }
 market_data_provider = { path = "crates/market_data_provider" }
@@ -73,6 +75,7 @@ axum = "0.8.9"
 base64 = "0.23.1"
 bcast = { version = "0.0.31", features = ["mmap"] }
 cbc = { version = "0.2.1", features = ["alloc", "block-padding"] }
+clickhouse = "0.15.3"
 chrono = "0.4.42"
 clap = { version = "4.6.7", features = ["derive"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }

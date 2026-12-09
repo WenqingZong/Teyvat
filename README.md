@@ -17,12 +17,12 @@
                          ▼
   RedmiBook：Phanes（总控）
     Gnosis   发放 API Key
-    Celestia 接收进程指标（目前只记日志，入库与看板未做）
+    Celestia 接收进程指标 → ClickHouse → Grafana
 ```
 
 - **行情**：`market_data_provider` 连交易所，把 BBO、逐笔成交和现货/永续的前 10 档盘口写进每个策略自己的共享内存 ring；策略忙轮询读取，不经过网络栈。
 - **策略**：通过本机 HTTP 向行情服务订阅 topic，订阅带租约；行情服务与策略可以各自独立重启。
-- **总控**：Phanes 持有所有 API Key 与 Bark 凭据，客户端凭 X25519 密钥认领；同时接收各机器、各进程的指标。
+- **总控**：Phanes 持有所有 API Key 与 Bark 凭据，客户端凭 X25519 密钥认领；同时接收各机器、各进程的指标，写入 ClickHouse，由 Grafana 展示。
 
 ## 机器
 
@@ -31,7 +31,7 @@
 | **Osaka** | Oracle 免费 AMD 实例（1/8 OCPU、1 GB），测试环境：验证正确性，不测延迟 |
 | **Tokyo** | Oracle 免费 ARM 实例（4 核、24 GB），生产环境，也是延迟实测的基准 |
 | **Xian** | 廉价 NAT 云服务器，基准测试机（只测系统内部延迟），暂未启用 |
-| **RedmiBook** | 家用笔记本，无公网 IP，经 Cloudflare Tunnel 运行 Phanes；以后也放 ClickHouse |
+| **RedmiBook** | 家用笔记本，无公网 IP，经 Cloudflare Tunnel 运行 Phanes、ClickHouse 和 Grafana |
 
 细节（网络、内核、磁盘）见 [`architecture/overview.md`](architecture/overview.md)。
 
@@ -51,6 +51,7 @@
 | Crate | 作用 |
 |---|---|
 | `layline` | 地脉：各 crate 共用的行情类型、共享内存、Phanes 协议、日志、密钥 |
+| `irminsul` | 世界树：ClickHouse 客户端和配置 |
 | `phanes` / `market_data_provider` / `dummy_strategy` | 三个服务的实现 |
 | `layline-testing` | 只给测试用的源码检查（模块循环、import 分组、格式串） |
 

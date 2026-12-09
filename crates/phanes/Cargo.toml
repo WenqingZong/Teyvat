@@ -6,9 +6,11 @@ edition.workspace = true
 authors.workspace = true
 
 [dependencies]
+clickhouse.workspace = true
 layline.workspace = true
 axum = { workspace = true, features = ["ws"] }
 futures.workspace = true
+irminsul.workspace = true
 hex.workspace = true
 postcard.workspace = true
 secrecy.workspace = true
@@ -20,6 +22,7 @@ tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 
 [dev-dependencies]
+clickhouse = { workspace = true, features = ["test-util"] }
 layline-testing.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process"] }
@@ -27,6 +30,7 @@ tokio-tungstenite.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 tower.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true
