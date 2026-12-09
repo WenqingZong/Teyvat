@@ -30,8 +30,6 @@ impl IrminsulClient {
             .with_password(config.password.expose_secret().to_owned())
             // Every row type names its columns, so the extra metadata round trip is not needed.
             .with_validation(false)
-            // The caller acknowledges a batch only after this returns, so it must reach disk.
-            .with_setting("fsync_after_insert", "1")
             .with_compression(Compression::None);
         Self {
             client,
@@ -62,6 +60,9 @@ impl IrminsulClient {
             Ok(())
         }
         .await;
+        if let Err(error) = &result {
+            warn!(error = %error, "Irminsul insert into {table} failed");
+        }
         self.set_healthy(result.is_ok());
         result
     }
@@ -70,11 +71,19 @@ impl IrminsulClient {
         self.healthy.load(Ordering::Relaxed)
     }
 
-    /// One `SELECT 1`, logging only when the answer changes.
+    /// One `SELECT 1`, logging every failure and every answer change.
     pub async fn check_health(&self) -> bool {
-        let healthy = self.ping().await.is_ok();
-        self.set_healthy(healthy);
-        healthy
+        match self.ping().await {
+            Ok(()) => {
+                self.set_healthy(true);
+                true
+            }
+            Err(error) => {
+                warn!(error = %error, "Irminsul health check failed");
+                self.set_healthy(false);
+                false
+            }
+        }
     }
 
     pub async fn run_health_probe(self: Arc<Self>, period: Duration) {

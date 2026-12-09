@@ -31,7 +31,7 @@
           "editorMode": "code",
           "format": 1,
           "queryType": "sql",
-          "rawSql": "SELECT client, process, max(timestamp) AS last_sample, dateDiff('second', max(timestamp), now()) AS age_seconds FROM phanes.process_samples FINAL GROUP BY client, process ORDER BY client, process",
+          "rawSql": "SELECT client, process, max(timestamp) AS last_sample, dateDiff('second', max(timestamp), now()) AS age_seconds FROM Celestia.process_samples FINAL GROUP BY client, process ORDER BY client, process",
           "refId": "A"
         }
       ],
@@ -67,7 +67,7 @@
           "editorMode": "code",
           "format": 0,
           "queryType": "sql",
-          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(cpu_percent) AS cpu_percent FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(cpu_percent) AS cpu_percent FROM Celestia.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
           "refId": "A"
         }
       ],
@@ -103,7 +103,7 @@
           "editorMode": "code",
           "format": 0,
           "queryType": "sql",
-          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(anonymous_memory_bytes + file_memory_bytes + shared_memory_bytes) AS memory_bytes FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(anonymous_memory_bytes + file_memory_bytes + shared_memory_bytes) AS memory_bytes FROM Celestia.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
           "refId": "A"
         }
       ],
@@ -139,7 +139,7 @@
           "editorMode": "code",
           "format": 0,
           "queryType": "sql",
-          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(thread_count) AS threads, avg(open_file_descriptors) AS file_descriptors FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(thread_count) AS threads, avg(open_file_descriptors) AS file_descriptors FROM Celestia.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
           "refId": "A"
         }
       ],
@@ -175,7 +175,7 @@
           "editorMode": "code",
           "format": 0,
           "queryType": "sql",
-          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(tcp_received_bytes_per_second) AS received, avg(tcp_sent_bytes_per_second) AS sent FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(tcp_received_bytes_per_second) AS received, avg(tcp_sent_bytes_per_second) AS sent FROM Celestia.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
           "refId": "A"
         }
       ],
@@ -211,7 +211,7 @@
           "editorMode": "code",
           "format": 0,
           "queryType": "sql",
-          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(dateDiff('second', timestamp, received_at)) AS lag_seconds FROM phanes.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, avg(dateDiff('second', timestamp, received_at)) AS lag_seconds FROM Celestia.process_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process ORDER BY time",
           "refId": "A"
         }
       ],
@@ -247,7 +247,7 @@
           "editorMode": "code",
           "format": 0,
           "queryType": "sql",
-          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, thread_name, avg(cpu_percent) AS cpu_percent FROM phanes.thread_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process, thread_name ORDER BY time",
+          "rawSql": "SELECT $__timeInterval(timestamp) AS time, client, process, thread_name, avg(cpu_percent) AS cpu_percent FROM Celestia.thread_samples FINAL WHERE $__timeFilter(timestamp) AND client IN (${client:sqlstring}) AND process IN (${process:sqlstring}) GROUP BY time, client, process, thread_name ORDER BY time",
           "refId": "A"
         }
       ],
@@ -278,12 +278,12 @@
           "type": "grafana-clickhouse-datasource",
           "uid": "clickhouse"
         },
-        "definition": "SELECT DISTINCT client FROM phanes.process_samples FINAL ORDER BY client",
+        "definition": "SELECT DISTINCT client FROM Celestia.process_samples FINAL ORDER BY client",
         "includeAll": true,
         "label": "Client",
         "multi": true,
         "name": "client",
-        "query": "SELECT DISTINCT client FROM phanes.process_samples FINAL ORDER BY client",
+        "query": "SELECT DISTINCT client FROM Celestia.process_samples FINAL ORDER BY client",
         "refresh": 1,
         "sort": 1,
         "type": "query"
@@ -303,12 +303,12 @@
           "type": "grafana-clickhouse-datasource",
           "uid": "clickhouse"
         },
-        "definition": "SELECT DISTINCT process FROM phanes.process_samples FINAL WHERE client IN (${client:sqlstring}) ORDER BY process",
+        "definition": "SELECT DISTINCT process FROM Celestia.process_samples FINAL WHERE client IN (${client:sqlstring}) ORDER BY process",
         "includeAll": true,
         "label": "Process",
         "multi": true,
         "name": "process",
-        "query": "SELECT DISTINCT process FROM phanes.process_samples FINAL WHERE client IN (${client:sqlstring}) ORDER BY process",
+        "query": "SELECT DISTINCT process FROM Celestia.process_samples FINAL WHERE client IN (${client:sqlstring}) ORDER BY process",
         "refresh": 1,
         "sort": 1,
         "type": "query"

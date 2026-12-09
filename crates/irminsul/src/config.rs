@@ -1,9 +1,10 @@
 //! The `[irminsul]` table of a service TOML config.
 
-use layline::config::LogUrl;
 use secrecy::SecretString;
 use serde::Deserialize;
 use url::Host;
+
+use layline::config::LogUrl;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

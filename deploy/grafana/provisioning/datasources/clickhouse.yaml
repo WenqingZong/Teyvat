@@ -13,7 +13,7 @@ datasources:
       protocol: http
       secure: false
       username: readonly
-      defaultDatabase: phanes
+      defaultDatabase: Celestia
       validateSql: true
     secureJsonData:
       password: "<ClickHouse readonly password>"

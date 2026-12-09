@@ -99,6 +99,7 @@ mod tests {
     use crate::notify::Notification;
     use irminsul::{IrminsulClient, IrminsulConfig};
     use layline::celestia::CELESTIA_PATH;
+    use layline::config::LogUrl;
     use layline::gnosis::GNOSIS_PATH;
     use layline::testing::test_keypair;
 
@@ -122,7 +123,7 @@ mod tests {
         );
         let mock = clickhouse::test::Mock::new();
         let config = IrminsulConfig {
-            url: url::Url::parse(mock.url()).expect("the mock URL parses"),
+            url: LogUrl(url::Url::parse(mock.url()).expect("the mock URL parses")),
             database: "phanes".to_owned(),
             user: "phanes".to_owned(),
             password: secrecy::SecretString::from("secret"),

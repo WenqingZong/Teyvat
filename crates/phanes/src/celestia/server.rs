@@ -533,6 +533,7 @@ mod tests {
     use crate::clients::tests::test_client;
     use irminsul::{IrminsulClient, IrminsulConfig};
     use layline::celestia::{CELESTIA_PROLOGUE, Initiator};
+    use layline::config::LogUrl;
     use layline::noise::{build_initiator, encrypt};
     use layline::testing::{test_keypair, test_process_sample};
 
@@ -557,7 +558,7 @@ mod tests {
 
     fn test_config(mock: &Mock) -> IrminsulConfig {
         IrminsulConfig {
-            url: Url::parse(mock.url()).expect("the mock URL parses"),
+            url: LogUrl(Url::parse(mock.url()).expect("the mock URL parses")),
             database: "phanes".to_owned(),
             user: "phanes".to_owned(),
             password: SecretString::from("secret"),

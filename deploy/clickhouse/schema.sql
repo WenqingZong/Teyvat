@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS Celestia.process_samples
 )
 ENGINE = ReplacingMergeTree(received_at)
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (client, process, timestamp, sequence, sample_index);
+ORDER BY (client, process, timestamp, sequence, sample_index)
+-- A table setting, not a query setting: Phanes acks a batch only after the insert reached disk.
+SETTINGS fsync_after_insert = 1;
 
 CREATE TABLE IF NOT EXISTS Celestia.thread_samples
 (
@@ -45,4 +47,11 @@ CREATE TABLE IF NOT EXISTS Celestia.thread_samples
 )
 ENGINE = ReplacingMergeTree(received_at)
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (client, process, timestamp, sequence, sample_index, thread_id);
+ORDER BY (client, process, timestamp, sequence, sample_index, thread_id)
+-- A table setting, not a query setting: Phanes acks a batch only after the insert reached disk.
+SETTINGS fsync_after_insert = 1;
+
+-- `CREATE TABLE IF NOT EXISTS` leaves an existing table's settings alone, so apply the setting to
+-- tables created before it was added.
+ALTER TABLE Celestia.process_samples MODIFY SETTING fsync_after_insert = 1;
+ALTER TABLE Celestia.thread_samples MODIFY SETTING fsync_after_insert = 1;
