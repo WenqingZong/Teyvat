@@ -44,7 +44,7 @@ RedmiBook: phanes（解密 -> 校验 -> 写 ClickHouse -> 写成功才回 Ack）
 
 ### 4.2 打包与编码
 
-- 后台任务每秒把这一秒的所有点打成一个 `Batch { sequence, points }`；`sequence` 单调递增并持久化到磁盘，程序重启后也不回退。编码用 postcard（紧凑二进制），估算每秒几百字节，一天约 40 MB 量级。
+- `Batch { sequence, samples }` 可以携带同一进程的多次观测（当前客户端每个 batch 只放一个 `ProcessSample`，完整设计里业务数据可能按秒把多个点打进一个 batch）；`sequence` 从毫秒时钟起算并单调递增，重启后也不回退。编码用 postcard（紧凑二进制），估算每秒几百字节，一天约 40 MB 量级。
 
 ### 4.3 磁盘 spool（断网缓存）【待定】
 

@@ -839,7 +839,7 @@ mod tests {
     fn full_outbox_drops_oldest() {
         let mut outbox = Outbox::new(0, 2);
         for _ in 0..3 {
-            outbox.push(Vec::new());
+            outbox.push(vec![test_process_sample()]);
         }
         assert_eq!(sequences(&outbox), [1, 2]);
     }
