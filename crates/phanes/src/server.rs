@@ -128,14 +128,14 @@ mod tests {
             user: "phanes".to_owned(),
             password: secrecy::SecretString::from("secret"),
         };
-        let store = IrminsulClient::new(&config);
+        let database = IrminsulClient::new(&config);
         let _control = mock.add(clickhouse::test::handlers::record_ddl());
-        store.check_health().await;
+        database.check_health().await;
         let celestia_state = CelestiaState::new(
             celestia_private_key,
             Arc::default(),
             notification_sender,
-            Arc::new(store),
+            Some(Arc::new(database)),
         );
         router(
             Arc::new(gnosis_state),

@@ -50,7 +50,9 @@ const CLOSED_BY_CLIENT_REASON: &str = "原因未汇报";
 
 pub struct CelestiaState {
     celestia_private_key: SecretBox<StaticKey>,
-    irminsul_client: Arc<IrminsulClient>,
+    /// `None` in debug builds: samples are logged, never stored. `src/bin/phanes.rs` makes that
+    /// choice from the build profile; request handling only checks whether a database is attached.
+    irminsul_client: Option<Arc<IrminsulClient>>,
     clients: Arc<Clients>,
     notification_sender: UnboundedSender<Notification>,
     unauthenticated_notification_sender: ThrottledNotificationSender,
@@ -64,7 +66,7 @@ impl CelestiaState {
         celestia_private_key: SecretBox<StaticKey>,
         clients: Arc<Clients>,
         notification_sender: UnboundedSender<Notification>,
-        irminsul_client: Arc<IrminsulClient>,
+        irminsul_client: Option<Arc<IrminsulClient>>,
     ) -> Self {
         Self {
             celestia_private_key,
@@ -122,7 +124,11 @@ async fn upgrade(
     request_head: RequestHead,
     websocket: WebSocketUpgrade,
 ) -> HttpResponse {
-    if !state.irminsul_client.is_healthy() {
+    if state
+        .irminsul_client
+        .as_ref()
+        .is_some_and(|client| !client.is_healthy())
+    {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     websocket
@@ -161,7 +167,7 @@ async fn upgrade(
             let exchange = exchange_batches(
                 socket,
                 &mut session,
-                state.irminsul_client.as_ref(),
+                state.irminsul_client.as_deref(),
                 &reporter,
                 &mut last_message_at,
             );
@@ -187,7 +193,7 @@ async fn upgrade(
                 None => reconnect_notification(reporter, last_message_at.elapsed()),
                 Some(_own_sender) => match exchange_result {
                     Ok(reason) => Some(Notification::CelestiaClosed { reporter, reason }),
-                    // A store failure is Phanes' problem, not a lost link: the client keeps the
+                    // A database failure is Phanes' problem, not a lost link: the client keeps the
                     // batches and resends them, so do not tell the phone the reporter vanished.
                     Err(ConnectionError::Storage(_)) => None,
                     Err(error) => Some(Notification::CelestiaDisconnected {
@@ -252,7 +258,7 @@ fn report_connection_error(
 async fn exchange_batches(
     mut socket: WebSocket,
     session: &mut Session,
-    irminsul_client: &IrminsulClient,
+    irminsul_client: Option<&IrminsulClient>,
     reporter: &Reporter,
     last_message_at: &mut Instant,
 ) -> Result<String, ConnectionError> {
@@ -274,7 +280,9 @@ async fn exchange_batches(
                     },
                     CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
-                insert_batch(irminsul_client, reporter, &batch).await?;
+                if let Some(irminsul_client) = irminsul_client {
+                    insert_batch(irminsul_client, reporter, &batch).await?;
+                }
                 let Batch { sequence, samples } = batch;
                 // The timestamp tells a resent sample from a fresh one.
                 for sample in &samples {
@@ -581,16 +589,30 @@ mod tests {
     }
 
     async fn harness() -> Harness {
-        harness_with_store(true).await
+        harness_with_database(true).await
     }
 
-    async fn harness_with_store(healthy: bool) -> Harness {
+    async fn harness_with_database(healthy: bool) -> Harness {
+        harness_with_irminsul(Some(healthy)).await
+    }
+
+    async fn harness_without_database() -> Harness {
+        harness_with_irminsul(None).await
+    }
+
+    async fn harness_with_irminsul(healthy_option: Option<bool>) -> Harness {
         let mock = Mock::new();
-        let store = IrminsulClient::new(&test_config(&mock));
-        if healthy {
-            let _control = mock.add(handlers::record_ddl());
-            store.check_health().await;
-        }
+        let irminsul_client = match healthy_option {
+            Some(healthy) => {
+                let database = IrminsulClient::new(&test_config(&mock));
+                if healthy {
+                    let _control = mock.add(handlers::record_ddl());
+                    database.check_health().await;
+                }
+                Some(Arc::new(database))
+            }
+            None => None,
+        };
         let (celestia_private_key, celestia_public_key) = test_keypair();
         let (client_private_key, client_public_key) = test_keypair();
         let (notification_sender, notification_receiver) = unbounded_channel();
@@ -603,7 +625,7 @@ mod tests {
             celestia_private_key,
             Arc::new(clients),
             notification_sender,
-            Arc::new(store),
+            irminsul_client,
         ));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -839,7 +861,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_failure_does_not_ack_or_push_a_loss() {
+    async fn batches_are_acknowledged_without_a_database() {
+        let mut harness = harness_without_database().await;
+        let (mut socket, mut session) = harness.connect().await;
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![test_process_sample()],
+        };
+        let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
+        socket
+            .send(ClientMessage::Binary(ciphertext.into()))
+            .await
+            .expect("batch is sent");
+        let Some(Ok(ClientMessage::Binary(reply))) = socket.next().await else {
+            panic!("server should ack the batch without a database");
+        };
+        let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
+        assert_eq!(ack, Ack { sequence: 7 });
+        socket.close(None).await.expect("client closes");
+        assert_eq!(
+            harness.next_notification().await,
+            Some(closed(CLOSED_BY_CLIENT_REASON))
+        );
+    }
+
+    #[tokio::test]
+    async fn database_failure_does_not_ack_or_push_a_loss() {
         let mut harness = harness().await;
         let _control = harness.mock.add(handlers::failure(
             clickhouse::test::status::INTERNAL_SERVER_ERROR,
@@ -858,16 +905,16 @@ mod tests {
         assert_eq!(
             harness.next_notification().await,
             None,
-            "a store failure is not a lost link"
+            "a database failure is not a lost link"
         );
     }
 
     #[tokio::test]
-    async fn unhealthy_store_rejects_the_websocket() {
-        let harness = harness_with_store(false).await;
+    async fn unhealthy_database_rejects_the_websocket() {
+        let harness = harness_with_database(false).await;
         let error = connect_async(harness.url.as_str())
             .await
-            .expect_err("the store is unhealthy");
+            .expect_err("the database is unhealthy");
         let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
             panic!("expected an HTTP rejection, got {error:?}");
         };

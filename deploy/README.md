@@ -28,7 +28,7 @@ deploy/phanes/phanes.sh install
 - `[clients.<名字>]`：`ipv4` 必填、`ipv6` 可选，填 Cloudflare 看到的公网 IP（Osaka 有 IPv6，访问 Cloudflare 时可能走 IPv6）；`client_gnosis_service_public_key`、`client_celestia_service_public_key` 填该客户端安装时打印的公钥（Celestia 公钥按机器共用，只跑 example 的机器见下节）；`allowed_gnosis_ids` 只能是 `binance_real`、`binance_demo`、`binance_sbe_real`、`binance_sbe_demo`，可为空。IP 或公钥重复、无效，或引用了没有表的 gnosis 时，Phanes 拒绝启动。
 - `[gnoses.<gnosis_id>]`：交易 key（`binance_real`、`binance_demo`）要 `api_key` 和 `secret_key`，SBE key（`binance_sbe_real`、`binance_sbe_demo`）只要 `api_key`；缺字段、多字段或未知 id 都拒绝启动，报错只给行号和字段名，不会把 key 打进日志。
 - `[bark]`：`device_key`，以及 `encryption_key`（32 位，Bark App 里设为 AES-256-CBC）。
-- `[irminsul]`：`url` 默认 `http://127.0.0.1:8123`；`database` 填 `<DATABASE>` 处的库名（本部署是 `Celestia`）；`user` 填 `<DATABASE_USER>` 处的用户名（见 `clickhouse/clickhouse.md`）；`password` 填该用户的密码（见 [`clickhouse/clickhouse.md`](clickhouse/clickhouse.md)）。Phanes 启动时只校验配置，不要求 ClickHouse 当时在线；写库失败时不回 ack，客户端会重发。
+- `[irminsul]`：release 构建必需；debug 构建不碰数据库，可省略这张表，Celestia 样本只打日志。`url` 默认 `http://127.0.0.1:8123`；`database` 填 `<DATABASE>` 处的库名（本部署是 `Celestia`）；`user` 填 `<DATABASE_USER>` 处的用户名（见 `clickhouse/clickhouse.md`）；`password` 填该用户的密码（见 [`clickhouse/clickhouse.md`](clickhouse/clickhouse.md)）。Phanes 启动时只校验配置，不要求 ClickHouse 当时在线；写库失败时不回 ack，客户端会重发。
 
 再跑一次 `deploy/phanes/phanes.sh install`：这次会启动服务并检查 `/info`，手机应收到"天理降临"。
 
