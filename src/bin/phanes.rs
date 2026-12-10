@@ -184,8 +184,18 @@ async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()
     let (notification_sender, notification_receiver) = unbounded_channel();
     spawn(notify::run_dispatcher(notifier, notification_receiver));
 
-    let store = Arc::new(IrminsulClient::new(&config.irminsul));
-    spawn(Arc::clone(&store).run_health_probe(CLICKHOUSE_HEALTH_PROBE_INTERVAL));
+    let irminsul_client = if RELEASE_BUILD {
+        let irminsul_config = config
+            .irminsul
+            .as_ref()
+            .expect("release configs are loaded with [irminsul]");
+        let irminsul = Arc::new(IrminsulClient::new(irminsul_config));
+        spawn(Arc::clone(&irminsul).run_health_probe(CLICKHOUSE_HEALTH_PROBE_INTERVAL));
+        Some(irminsul)
+    } else {
+        warn!("debug build: ClickHouse writes disabled, Celestia samples are only logged");
+        None
+    };
 
     let clients = Arc::new(config.clients);
     let gnosis_state = GnosisState::new(
@@ -199,7 +209,7 @@ async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()
         config.celestia_private_key,
         Arc::clone(&clients),
         notification_sender.clone(),
-        store,
+        irminsul_client,
     );
     let client_filter = Arc::new(ClientFilter::new(
         Arc::clone(&clients),

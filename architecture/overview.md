@@ -59,7 +59,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 
 ## irminsul（世界树）
 
-数据库的公共代码：`IrminsulConfig` 是服务配置里的 `[irminsul]` 表（`url`、`database`、`user`、`password`），加载时校验（只允许 http/https，明文 http 只能到回环地址，URL 不能带凭据、路径、query 或 fragment，数据库名必须是标识符；错误只引用 URL 的 origin）。`IrminsulClient` 用官方 `clickhouse` crate 建客户端，关闭 schema 元数据校验，提供通用 `insert`、`check_health` 和 30 秒探测；`fsync_after_insert = 1` 是表级设置，写在服务的建表语句里，不能当查询设置传给客户端。插入失败和健康探测失败每次都会 warn，带表名或原始错误；健康状态变化时另记 reachable / unavailable。表结构和行类型归使用它的服务。
+数据库的公共代码：`IrminsulConfig` 是服务配置里的 `[irminsul]` 表（`url`、`database`、`user`、`password`），加载时校验（只允许 http/https，明文 http 只能到回环地址，URL 不能带凭据、路径、query 或 fragment，数据库名必须是标识符；错误只引用 URL 的 origin）。`IrminsulClient` 用官方 `clickhouse` crate 建客户端，关闭 schema 元数据校验，提供通用 `insert`、`check_health` 和 30 秒探测；只有 release 构建的 Phanes 创建它，debug 构建跳过连接、探测和写入，只打印 Celestia 样本；`fsync_after_insert = 1` 是表级设置，写在服务的建表语句里，不能当查询设置传给客户端。插入失败和健康探测失败每次都会 warn，带表名或原始错误；健康状态变化时另记 reachable / unavailable。表结构和行类型归使用它的服务。
 
 ## layline（地脉）
 

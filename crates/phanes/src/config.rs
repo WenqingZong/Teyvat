@@ -16,6 +16,7 @@ use crate::gnosis::config::Gnoses;
 use crate::service::Service;
 use irminsul::{IrminsulConfig, IrminsulConfigError};
 use layline::bark::BarkConfig;
+use layline::build::RELEASE_BUILD;
 use layline::gnosis::GnosisId;
 use layline::noise::{StaticKey, deserialize_key};
 use layline::secrets::{SecretFileError, read_secret_toml};
@@ -46,6 +47,8 @@ pub enum PhanesConfigError {
         client: ClientName,
         gnosis_id: GnosisId,
     },
+    #[error("release builds must configure the [irminsul] table")]
+    MissingIrminsul,
     #[error(transparent)]
     Irminsul(#[from] IrminsulConfigError),
 }
@@ -63,7 +66,8 @@ pub struct PhanesConfig {
     pub max_clock_skew_seconds: u64,
     /// How often the process logs its own CPU, memory, threads and TCP traffic.
     pub process_metrics_interval_seconds: NonZeroU64,
-    pub irminsul: IrminsulConfig,
+    /// Required by release builds only; debug builds log every sample instead of storing it.
+    pub irminsul: Option<IrminsulConfig>,
     pub clients: Clients,
     /// Phanes may hold gnoses no client is allowed yet.
     #[serde(default)]
@@ -82,7 +86,13 @@ impl PhanesConfig {
     /// be chmod 600; parse errors never quote it.
     pub fn load(path: &Path) -> Result<Self, PhanesConfigError> {
         let config: Self = read_secret_toml(path)?;
-        config.irminsul.validate()?;
+        if RELEASE_BUILD {
+            let irminsul = config
+                .irminsul
+                .as_ref()
+                .ok_or(PhanesConfigError::MissingIrminsul)?;
+            irminsul.validate()?;
+        }
         config.check_addresses_are_distinct()?;
         config.check_public_keys_are_distinct()?;
         config.check_allowed_gnoses_exist()?;
@@ -239,6 +249,18 @@ secret_key = "released"
             )
         }
 
+        /// The valid config without its `[irminsul]` table, which debug builds do not need.
+        fn without_irminsul(&self) -> String {
+            let text = self.valid_text();
+            let (before, after) = text
+                .split_once("[irminsul]")
+                .expect("the test config has an [irminsul] table");
+            let (_, after) = after
+                .split_once("[clients.")
+                .expect("the [irminsul] table is followed by [clients]");
+            format!("{before}[clients.{after}")
+        }
+
         fn load(&self, text: &str) -> Result<PhanesConfig, PhanesConfigError> {
             let path = self.path("phanes.toml");
             write_secret_file(&path, text);
@@ -263,6 +285,26 @@ secret_key = "released"
         }
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_build_does_not_require_irminsul() {
+        let fixture = Fixture::new();
+        let config = fixture
+            .load(&fixture.without_irminsul())
+            .expect("debug builds do not need [irminsul]");
+        assert!(config.irminsul.is_none());
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_requires_irminsul() {
+        let fixture = Fixture::new();
+        assert!(matches!(
+            fixture.load(&fixture.without_irminsul()),
+            Err(PhanesConfigError::MissingIrminsul)
+        ));
+    }
+
     #[test]
     fn loads_clients_keys_and_defaults() {
         let fixture = Fixture::new();
@@ -280,7 +322,14 @@ secret_key = "released"
             DEFAULT_MAX_CLOCK_SKEW_SECONDS
         );
         assert_eq!(10, config.process_metrics_interval_seconds.get());
-        assert_eq!(config.irminsul.database, "phanes");
+        assert_eq!(
+            config
+                .irminsul
+                .as_ref()
+                .expect("the test config has [irminsul]")
+                .database,
+            "phanes"
+        );
         assert!(config.bark.is_none());
         assert_eq!(
             fixture.gnosis_private_key.expose_secret(),
@@ -414,6 +463,17 @@ secret_key = "released"
         assert!(!message.contains(GNOSIS_SECRET_KEY), "{message}");
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_build_ignores_invalid_irminsul() {
+        let fixture = Fixture::new();
+        let text = fixture
+            .valid_text()
+            .replace("http://127.0.0.1:8123", "http://192.0.2.1:8123");
+        assert!(fixture.load(&text).is_ok());
+    }
+
+    #[cfg(not(debug_assertions))]
     #[test]
     fn invalid_clickhouse_config_is_rejected() {
         let fixture = Fixture::new();

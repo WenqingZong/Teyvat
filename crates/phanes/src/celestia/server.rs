@@ -50,7 +50,8 @@ const CLOSED_BY_CLIENT_REASON: &str = "原因未汇报";
 
 pub struct CelestiaState {
     celestia_private_key: SecretBox<StaticKey>,
-    irminsul_client: Arc<IrminsulClient>,
+    /// `None` in debug builds: samples are logged, never stored.
+    irminsul_client: Option<Arc<IrminsulClient>>,
     clients: Arc<Clients>,
     notification_sender: UnboundedSender<Notification>,
     unauthenticated_notification_sender: ThrottledNotificationSender,
@@ -64,7 +65,7 @@ impl CelestiaState {
         celestia_private_key: SecretBox<StaticKey>,
         clients: Arc<Clients>,
         notification_sender: UnboundedSender<Notification>,
-        irminsul_client: Arc<IrminsulClient>,
+        irminsul_client: Option<Arc<IrminsulClient>>,
     ) -> Self {
         Self {
             celestia_private_key,
@@ -122,7 +123,13 @@ async fn upgrade(
     request_head: RequestHead,
     websocket: WebSocketUpgrade,
 ) -> HttpResponse {
-    if !state.irminsul_client.is_healthy() {
+    // AI TODO: 这里的逻辑写的不好. 你的代码逻辑为: Release build导致irminsul client是Some, irminsul client是Some, 才检测是否是healthy. 这里的逻辑应该
+    // 简化为: 只有在release build时, 我们才需要检测数据库是否healthy. 我们在layline build.rs里已经定义过RELEASE BUILD了, 直接用它
+    if state
+        .irminsul_client
+        .as_ref()
+        .is_some_and(|client| !client.is_healthy())
+    {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     websocket
@@ -161,7 +168,7 @@ async fn upgrade(
             let exchange = exchange_batches(
                 socket,
                 &mut session,
-                state.irminsul_client.as_ref(),
+                state.irminsul_client.as_deref(),
                 &reporter,
                 &mut last_message_at,
             );
@@ -252,7 +259,7 @@ fn report_connection_error(
 async fn exchange_batches(
     mut socket: WebSocket,
     session: &mut Session,
-    irminsul_client: &IrminsulClient,
+    irminsul_client: Option<&IrminsulClient>,
     reporter: &Reporter,
     last_message_at: &mut Instant,
 ) -> Result<String, ConnectionError> {
@@ -274,7 +281,11 @@ async fn exchange_batches(
                     },
                     CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
-                insert_batch(irminsul_client, reporter, &batch).await?;
+                // AI TODO: 这里同理, 不要靠irminsul client是Some才insert batch, 而是在release模式下, 才insert batch, 直接用layline build.rs中
+                // 定义的RELEASE BUILD boolean做判断就好.
+                if let Some(irminsul_client) = irminsul_client {
+                    insert_batch(irminsul_client, reporter, &batch).await?;
+                }
                 let Batch { sequence, samples } = batch;
                 // The timestamp tells a resent sample from a fresh one.
                 for sample in &samples {
@@ -580,17 +591,32 @@ mod tests {
         mock: Mock,
     }
 
+    // AI TODO: 不要再用store这个词了, 用database吧, 这样更加方便理解.
     async fn harness() -> Harness {
         harness_with_store(true).await
     }
 
     async fn harness_with_store(healthy: bool) -> Harness {
+        harness_with_irminsul(Some(healthy)).await
+    }
+
+    async fn harness_without_store() -> Harness {
+        harness_with_irminsul(None).await
+    }
+
+    async fn harness_with_irminsul(healthy_option: Option<bool>) -> Harness {
         let mock = Mock::new();
-        let store = IrminsulClient::new(&test_config(&mock));
-        if healthy {
-            let _control = mock.add(handlers::record_ddl());
-            store.check_health().await;
-        }
+        let irminsul_client = match healthy_option {
+            Some(healthy) => {
+                let store = IrminsulClient::new(&test_config(&mock));
+                if healthy {
+                    let _control = mock.add(handlers::record_ddl());
+                    store.check_health().await;
+                }
+                Some(Arc::new(store))
+            }
+            None => None,
+        };
         let (celestia_private_key, celestia_public_key) = test_keypair();
         let (client_private_key, client_public_key) = test_keypair();
         let (notification_sender, notification_receiver) = unbounded_channel();
@@ -603,7 +629,7 @@ mod tests {
             celestia_private_key,
             Arc::new(clients),
             notification_sender,
-            Arc::new(store),
+            irminsul_client,
         ));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -831,6 +857,31 @@ mod tests {
             let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
             assert_eq!(ack, Ack { sequence });
         }
+        socket.close(None).await.expect("client closes");
+        assert_eq!(
+            harness.next_notification().await,
+            Some(closed(CLOSED_BY_CLIENT_REASON))
+        );
+    }
+
+    #[tokio::test]
+    async fn batches_are_acknowledged_without_a_store() {
+        let mut harness = harness_without_store().await;
+        let (mut socket, mut session) = harness.connect().await;
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![test_process_sample()],
+        };
+        let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
+        socket
+            .send(ClientMessage::Binary(ciphertext.into()))
+            .await
+            .expect("batch is sent");
+        let Some(Ok(ClientMessage::Binary(reply))) = socket.next().await else {
+            panic!("server should ack the batch without a store");
+        };
+        let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
+        assert_eq!(ack, Ack { sequence: 7 });
         socket.close(None).await.expect("client closes");
         assert_eq!(
             harness.next_notification().await,

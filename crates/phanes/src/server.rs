@@ -135,7 +135,7 @@ mod tests {
             celestia_private_key,
             Arc::default(),
             notification_sender,
-            Arc::new(store),
+            Some(Arc::new(store)),
         );
         router(
             Arc::new(gnosis_state),
