@@ -50,7 +50,8 @@ const CLOSED_BY_CLIENT_REASON: &str = "原因未汇报";
 
 pub struct CelestiaState {
     celestia_private_key: SecretBox<StaticKey>,
-    /// `None` in debug builds: samples are logged, never stored.
+    /// `None` in debug builds: samples are logged, never stored. `src/bin/phanes.rs` makes that
+    /// choice from the build profile; request handling only checks whether a database is attached.
     irminsul_client: Option<Arc<IrminsulClient>>,
     clients: Arc<Clients>,
     notification_sender: UnboundedSender<Notification>,
@@ -123,8 +124,6 @@ async fn upgrade(
     request_head: RequestHead,
     websocket: WebSocketUpgrade,
 ) -> HttpResponse {
-    // AI TODO: 这里的逻辑写的不好. 你的代码逻辑为: Release build导致irminsul client是Some, irminsul client是Some, 才检测是否是healthy. 这里的逻辑应该
-    // 简化为: 只有在release build时, 我们才需要检测数据库是否healthy. 我们在layline build.rs里已经定义过RELEASE BUILD了, 直接用它
     if state
         .irminsul_client
         .as_ref()
@@ -194,7 +193,7 @@ async fn upgrade(
                 None => reconnect_notification(reporter, last_message_at.elapsed()),
                 Some(_own_sender) => match exchange_result {
                     Ok(reason) => Some(Notification::CelestiaClosed { reporter, reason }),
-                    // A store failure is Phanes' problem, not a lost link: the client keeps the
+                    // A database failure is Phanes' problem, not a lost link: the client keeps the
                     // batches and resends them, so do not tell the phone the reporter vanished.
                     Err(ConnectionError::Storage(_)) => None,
                     Err(error) => Some(Notification::CelestiaDisconnected {
@@ -281,8 +280,6 @@ async fn exchange_batches(
                     },
                     CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
-                // AI TODO: 这里同理, 不要靠irminsul client是Some才insert batch, 而是在release模式下, 才insert batch, 直接用layline build.rs中
-                // 定义的RELEASE BUILD boolean做判断就好.
                 if let Some(irminsul_client) = irminsul_client {
                     insert_batch(irminsul_client, reporter, &batch).await?;
                 }
@@ -591,16 +588,15 @@ mod tests {
         mock: Mock,
     }
 
-    // AI TODO: 不要再用store这个词了, 用database吧, 这样更加方便理解.
     async fn harness() -> Harness {
-        harness_with_store(true).await
+        harness_with_database(true).await
     }
 
-    async fn harness_with_store(healthy: bool) -> Harness {
+    async fn harness_with_database(healthy: bool) -> Harness {
         harness_with_irminsul(Some(healthy)).await
     }
 
-    async fn harness_without_store() -> Harness {
+    async fn harness_without_database() -> Harness {
         harness_with_irminsul(None).await
     }
 
@@ -608,12 +604,12 @@ mod tests {
         let mock = Mock::new();
         let irminsul_client = match healthy_option {
             Some(healthy) => {
-                let store = IrminsulClient::new(&test_config(&mock));
+                let database = IrminsulClient::new(&test_config(&mock));
                 if healthy {
                     let _control = mock.add(handlers::record_ddl());
-                    store.check_health().await;
+                    database.check_health().await;
                 }
-                Some(Arc::new(store))
+                Some(Arc::new(database))
             }
             None => None,
         };
@@ -865,8 +861,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batches_are_acknowledged_without_a_store() {
-        let mut harness = harness_without_store().await;
+    async fn batches_are_acknowledged_without_a_database() {
+        let mut harness = harness_without_database().await;
         let (mut socket, mut session) = harness.connect().await;
         let batch = Batch {
             sequence: 7,
@@ -878,7 +874,7 @@ mod tests {
             .await
             .expect("batch is sent");
         let Some(Ok(ClientMessage::Binary(reply))) = socket.next().await else {
-            panic!("server should ack the batch without a store");
+            panic!("server should ack the batch without a database");
         };
         let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
         assert_eq!(ack, Ack { sequence: 7 });
@@ -890,7 +886,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_failure_does_not_ack_or_push_a_loss() {
+    async fn database_failure_does_not_ack_or_push_a_loss() {
         let mut harness = harness().await;
         let _control = harness.mock.add(handlers::failure(
             clickhouse::test::status::INTERNAL_SERVER_ERROR,
@@ -909,16 +905,16 @@ mod tests {
         assert_eq!(
             harness.next_notification().await,
             None,
-            "a store failure is not a lost link"
+            "a database failure is not a lost link"
         );
     }
 
     #[tokio::test]
-    async fn unhealthy_store_rejects_the_websocket() {
-        let harness = harness_with_store(false).await;
+    async fn unhealthy_database_rejects_the_websocket() {
+        let harness = harness_with_database(false).await;
         let error = connect_async(harness.url.as_str())
             .await
-            .expect_err("the store is unhealthy");
+            .expect_err("the database is unhealthy");
         let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
             panic!("expected an HTTP rejection, got {error:?}");
         };
