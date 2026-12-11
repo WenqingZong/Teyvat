@@ -1,6 +1,6 @@
 # 部署
 
-本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 是 Grafana 的部署脚本、数据源和看板。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
+本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 只有[说明](grafana/README.md)，Grafana 是手动部署的，不在仓库里保留脚本。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
 
 部署前在目标机器上执行 `uname -r` 确认内核 ≥ 4.2：进程监控从 `tcp_info` 读取 TCP 收发字节数；旧内核服务照常运行，但每个监控间隔打一条 warn，数据缺失。
 
@@ -120,22 +120,7 @@ clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 
 ## 3. Grafana（RedmiBook）
 
-```bash
-deploy/grafana/grafana.sh install
-```
-
-脚本会：装 Grafana 并锁版本；写 `/etc/grafana/grafana.ini`（只监听 `127.0.0.1:3000`，域名为 `celestia.wenqing.dev`）；装官方 ClickHouse 插件；写入 ClickHouse 只读数据源和 `Celestia` 看板；生成管理员密码到 `/etc/grafana/admin.password`（600）并打印。
-
-ClickHouse `readonly` 用户的密码默认从 `~/.clickhouse-client/readonly.password` 读，也可以设置 `CLICKHOUSE_READONLY_PASSWORD`，或按提示输入。装好后删除那个密码文件。
-
-Cloudflare 部分在面板里做（不需要脚本）：Tunnel 增加 `celestia.wenqing.dev -> http://127.0.0.1:3000`，再给这个主机名加 Cloudflare Access（邮箱 OTP），只允许自己的邮箱；Grafana 自己的登录是第二层。
-
-| 场景 | 命令 |
-|---|---|
-| 代码更新后重新部署 | `git pull && deploy/grafana/grafana.sh install`（保留管理员密码） |
-| 看服务状态 | `systemctl status grafana-server`、`curl http://127.0.0.1:3000/api/health` |
-| 看日志 | `journalctl -u grafana-server -f` |
-| 彻底删除 | `deploy/grafana/grafana.sh uninstall`（会删除 Grafana 数据、配置和 apt 源） |
+Grafana 已手动部署在 `127.0.0.1:3000`，并配置为无需登录的只读访问。仓库只保留[说明](grafana/README.md)，不再提供部署脚本、数据源或看板文件。
 
 ## 4. 行情服务 MarketDataProvider（Osaka）
 

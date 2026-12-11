@@ -1,6 +1,6 @@
 # Osaka 监控（Celestia）计划
 
-状态：简化版已实现——market_data_provider 和策略经 `layline::process_metrics` 采样、`layline::celestia::client` 上报（内存 Outbox、重连补发），Phanes 把 batch 写入 ClickHouse 后才回 ack，Grafana 看板的代码和部署脚本已实现、待 RedmiBook 部署；`examples/celestia.rs` 是同一套上报的冒烟测试。已实现部分见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 简化版的现状」和 [`architecture/overview.md`](../architecture/overview.md)「进程监控」，本文只写未实现的部分：**磁盘 spool 与限速补发（§4.3）、心跳、阈值告警**。标 **【待定】** 的条目需要确认后再动手。
+状态：简化版已实现——market_data_provider 和策略经 `layline::process_metrics` 采样、`layline::celestia::client` 上报（内存 Outbox、重连补发），Phanes 把 batch 写入 ClickHouse 后才回 ack，Grafana 看板已在 RedmiBook 上手动部署；`examples/celestia.rs` 是同一套上报的冒烟测试。已实现部分见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 简化版的现状」和 [`architecture/overview.md`](../architecture/overview.md)「进程监控」，本文只写未实现的部分：**磁盘 spool 与限速补发（§4.3）、心跳、阈值告警**。标 **【待定】** 的条目需要确认后再动手。
 
 ## 1. 目标与约束
 
@@ -69,10 +69,10 @@ Celestia 出任何错（断线、磁盘满、编码失败）都只能**降级**�
 
 ### 5.2 存储、看板与公网访问
 
-代码已实现，待 RedmiBook 部署：
+存储和看板已部署，公网访问按下述配置：
 
 - **存储**：ClickHouse，表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，容量管理见 [`database.md`](database.md)。Phanes 的 `[irminsul]` 配置指向本机，两张表按月分区，不设 TTL。
-- **看板**：Grafana 只监听 `127.0.0.1:3000`，用官方 ClickHouse 插件；数据源和 `Celestia` 看板由 [`deploy/grafana/grafana.sh`](../deploy/grafana/grafana.sh) provisioning。
+- **看板**：Grafana 只监听 `127.0.0.1:3000`，用官方 ClickHouse 插件；数据源和 `Celestia` 看板在 Grafana 里手动维护，说明见 [`deploy/grafana/README.md`](../deploy/grafana/README.md)。
 - **公网访问**：用户在 Cloudflare 面板把 `celestia.wenqing.dev` 指向 `http://127.0.0.1:3000`，并在前面挂 Cloudflare Access；Cloudflare 能看到图表明文，监控数据不含密钥，这个代价可接受。`/celestia` 入口不能挂 Access 的交互式登录，否则 Osaka 连不上，它的安全性由 Noise 保证。
 
 ## 6. 待定问题

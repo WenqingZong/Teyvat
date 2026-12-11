@@ -1,6 +1,6 @@
 # 数据库计划
 
-状态：部分实现。ClickHouse 已在 RedmiBook 上手动安装（见 [`deploy/clickhouse/clickhouse.md`](../deploy/clickhouse/clickhouse.md)），Phanes 的 Celestia 进程指标入库代码已实现、表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，Grafana 看板的部署脚本在 [`deploy/grafana/`](../deploy/grafana/)。其余数据仍是规划。标 **【待定】** 的条目需要确认后再动手。
+状态：部分实现。ClickHouse 已在 RedmiBook 上手动安装（见 [`deploy/clickhouse/clickhouse.md`](../deploy/clickhouse/clickhouse.md)），Phanes 的 Celestia 进程指标入库代码已实现、表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，Grafana 已手动部署（见 [`deploy/grafana/README.md`](../deploy/grafana/README.md)）。其余数据仍是规划。标 **【待定】** 的条目需要确认后再动手。
 
 ## 1. 数据范围（全部存在 RedmiBook）
 
@@ -15,7 +15,7 @@
 
 ## 2. 选型
 
-**ClickHouse 单实例**存全部四类数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端经 `irminsul` 使用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift，只监听 `127.0.0.1`，由 [`deploy/grafana/grafana.sh`](../deploy/grafana/grafana.sh) 部署。
+**ClickHouse 单实例**存全部四类数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端经 `irminsul` 使用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift，只监听 `127.0.0.1`，手动部署，见 [`deploy/grafana/README.md`](../deploy/grafana/README.md)。
 
 ## 3. 表设计
 

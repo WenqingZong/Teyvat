@@ -37,7 +37,7 @@ clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 
 ## Grafana 只读账号
 
-Grafana 用 `readonly` 用户。`deploy/grafana/grafana.sh install` 会从 `~/.clickhouse-client/readonly.password` 读取（或环境变量 `CLICKHOUSE_READONLY_PASSWORD`，或提示输入），写进 Grafana 的 datasource provisioning。
+Grafana 用 `readonly` 用户，在 Grafana 的 ClickHouse 数据源里手动填写。密码不写进仓库，也不由脚本读取。
 
 ## 留下的文件
 
@@ -97,7 +97,7 @@ Grafana 用 `readonly` 用户。`deploy/grafana/grafana.sh install` 会从 `~/.c
 
 ### `~/.clickhouse-client/`（600）
 
-`config.xml` 保存默认登录用户和密码，权限 600，不进仓库。`deploy/grafana/grafana.sh install` 需要 `readonly` 的密码：它依次读 `readonly.password`、`CLICKHOUSE_READONLY_PASSWORD`，都没有就提示输入；密码只在脑子里时直接按提示输入。
+`config.xml` 保存默认登录用户和密码，权限 600，不进仓库。`readonly` 的密码由 Grafana 的数据源配置保存，不经过本仓库。
 
 ### 其他
 

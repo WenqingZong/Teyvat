@@ -304,3 +304,14 @@ export all_proxy="socks5://127.0.0.1:1080"
 ```
 
 This applies to the development machine only. Trading hosts reach the venues without a proxy.
+
+### RedmiBook operations
+
+- Grafana runs on `127.0.0.1:3000` and is configured for anonymous read-only access: viewing
+  dashboards needs no login, and the UI cannot modify them.
+- `clickhouse-client` can be run through the `RedmiBook` SSH alias as the read-only user on the
+  `Celestia` database. The credentials and Grafana URL are in
+  `~/.config/teyvat/redmibook.env` (600, outside the repository); load it with
+  `set -a; . ~/.config/teyvat/redmibook.env; set +a`.
+- The RedmiBook SSH wrapper rejects shell metacharacters in the remote command. Quote-free queries
+  such as `--query=SELECT+1` work, but SQL containing quotes, parentheses or `*` does not.
