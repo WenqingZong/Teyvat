@@ -398,6 +398,9 @@ const THREAD_SAMPLES_TABLE: &str = "thread_samples";
 struct ProcessSampleRow {
     pub timestamp: u32,
     pub received_at: u32,
+    /// The column is `server` in ClickHouse: to a reader of the samples the machine is a server,
+    /// though Phanes still knows it as the client that reported them.
+    #[serde(rename = "server")]
     pub client: String,
     pub process: String,
     pub sequence: u64,
@@ -419,6 +422,8 @@ struct ProcessSampleRow {
 struct ThreadSampleRow {
     pub timestamp: u32,
     pub received_at: u32,
+    /// The column is `server` in ClickHouse; see `ProcessSampleRow`.
+    #[serde(rename = "server")]
     pub client: String,
     pub process: String,
     pub sequence: u64,
@@ -786,6 +791,19 @@ mod tests {
         let thread_rows: Vec<ThreadSampleRow> = thread_control.collect().await;
         assert_eq!(thread_rows.len(), sample.threads.len());
         assert!(client.is_healthy());
+    }
+
+    /// The samples call the reporting machine a server, unlike the code around them; the insert
+    /// must target `server` to match `deploy/clickhouse/schema.sql`.
+    #[test]
+    fn rows_store_the_client_as_the_server_column() {
+        for column_names in [
+            ProcessSampleRow::COLUMN_NAMES,
+            ThreadSampleRow::COLUMN_NAMES,
+        ] {
+            assert!(column_names.contains(&"server"));
+            assert!(!column_names.contains(&"client"));
+        }
     }
 
     #[tokio::test]

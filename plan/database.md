@@ -23,7 +23,7 @@
 
 | 数据 | 表结构 | 引擎 / 排序键 |
 |---|---|---|
-| 1 | `process_samples`（每个样本一行）和 `thread_samples`（每个线程一行）；时间戳、`client`、`process`、`sequence`、`sample_index`；内存存 bytes | `ReplacingMergeTree(received_at)`，`ORDER BY (client, process, timestamp, sequence, sample_index[, thread_id])`，补发按 `sequence` 去重 |
+| 1 | `process_samples`（每个样本一行）和 `thread_samples`（每个线程一行）；时间戳、`server`、`process`、`sequence`、`sample_index`；内存存 bytes | `ReplacingMergeTree(received_at)`，`ORDER BY (server, process, timestamp, sequence, sample_index[, thread_id])`，补发按 `sequence` 去重 |
 | 2 | 窄表 `(timestamp, name, value)`；延迟分位数用 `quantileTDigest` | `ReplacingMergeTree`，`ORDER BY (name, timestamp)`，补发的重复点按排序键去重 |
 | 3 | 成交流水 | `ReplacingMergeTree`，按 (交易所, 成交 id) 去重 |
 | 4 | 逐笔成交、orderbook 快照各一张表；每条存交易所时间和本地接收时间 | `MergeTree`，`ORDER BY (symbol, timestamp)` |
