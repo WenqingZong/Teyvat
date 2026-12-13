@@ -169,7 +169,7 @@ deploy/dummy_strategy/dummy_strategy.sh install
 - `[celestia_client]`：安装时从行情服务配置拷来，不用手填；上报的进程名就是 `strategy_name`；
 - `[topics.<交易所>]`：每行一个品种（`BTC-USDT-SPOT`、`BTC-USDT-PERP`），值为行情类型列表（如 `["BBO", "TRADE", "ORDER_BOOK", "MARK_PRICE", "INDEX_PRICE"]`），写法与行情服务 HTTP API 相同。
 
-`--report-interval-seconds 60`（延迟报告间隔）是 dummy_strategy 自己的参数，写在 unit 的 `ExecStart` 里，不在 `strategy.toml`。
+`--report-interval-seconds 60`（延迟窗口长度，结束时打印报告）和 `--data-print-interval-seconds 60`（收到的行情数据：负数不打印、0 每条都打印、正数每个 topic 最多每 N 秒打印一次）是 dummy_strategy 自己的参数，写在 unit 的 `ExecStart` 里，不在 `strategy.toml`。
 
 | 场景 | 命令 |
 |---|---|

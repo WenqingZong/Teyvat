@@ -5,7 +5,7 @@ use std::process::exit;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::Parser;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tracing::{error, info};
@@ -26,29 +26,60 @@ const FAILURE_EXIT_CODE: i32 = 1;
 /// Everything but the hot path runs as tasks on this one thread: none of it is busy.
 const BACKGROUND_WORKER_THREADS: usize = 1;
 const BACKGROUND_THREAD_NAME: &str = "background";
-/// One sample of each topic per minute is enough for a human to check the data.
-const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
+/// The default data print interval: one sample of each topic per minute is enough for a human to
+/// check the data.
+const DEFAULT_DATA_PRINT_INTERVAL_SECONDS: i64 = 60;
 
 /// Dropping the guard flushes buffered log lines; `exit` runs no destructors, so it is dropped by hand.
 static LOG_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 
-/// Logs each topic's newest message at most once per `SNAPSHOT_INTERVAL`, so a human can check the
-/// data without the high-frequency streams flooding the log.
+/// How often the strategy prints the market data it receives, independently of the latency report.
+/// This is for checking that the data itself is correct; a busy stream can make `EveryMessage`
+/// unusable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DataPrintMode {
+    Never,
+    EveryMessage,
+    AtMost(Duration),
+}
+
+impl DataPrintMode {
+    /// Negative means never, zero means every message, positive means at most once every that many
+    /// seconds per topic.
+    fn from_seconds(seconds: i64) -> Self {
+        if seconds < 0 {
+            Self::Never
+        } else if seconds == 0 {
+            Self::EveryMessage
+        } else {
+            Self::AtMost(Duration::from_secs(seconds as u64))
+        }
+    }
+}
+
+/// Logs each topic's newest message according to `DataPrintMode`, so a human can check the data
+/// without the high-frequency streams flooding the log.
 #[derive(Default)]
 struct DataSnapshots {
     last_printed_at: HashMap<Topic, Instant>,
 }
 
 impl DataSnapshots {
-    fn print_if_due(&mut self, data: &MarketData, now: Instant) {
+    fn print_if_due(&mut self, data: &MarketData, now: Instant, print_mode: DataPrintMode) {
         let topic = data.topic();
-        if self
-            .last_printed_at
-            .get(&topic)
-            .is_none_or(|last| now.duration_since(*last) >= SNAPSHOT_INTERVAL)
-        {
-            info!("{topic}: {data:?}");
-            self.last_printed_at.insert(topic, now);
+        match print_mode {
+            DataPrintMode::Never => {}
+            DataPrintMode::EveryMessage => info!("{topic}: {data:?}"),
+            DataPrintMode::AtMost(interval) => {
+                if self
+                    .last_printed_at
+                    .get(&topic)
+                    .is_none_or(|last| now.duration_since(*last) >= interval)
+                {
+                    info!("{topic}: {data:?}");
+                    self.last_printed_at.insert(topic, now);
+                }
+            }
         }
     }
 }
@@ -61,9 +92,17 @@ struct Arguments {
     /// TOML config, chmod 600: strategy name, provider address, demo and topics.
     #[arg(long, default_value = "strategy.toml")]
     config: PathBuf,
-    /// How often to log latency percentiles over the samples since the last report.
+    /// How long one latency window lasts; its report is printed when the window closes.
     #[arg(long, default_value_t = 60)]
     report_interval_seconds: u64,
+    /// Print the received market data: negative never, zero every message, positive at most once
+    /// every that many seconds per topic. This does not affect the latency report.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DATA_PRINT_INTERVAL_SECONDS,
+        allow_hyphen_values = true
+    )]
+    data_print_interval_seconds: i64,
 }
 
 fn main() {
@@ -75,7 +114,8 @@ fn main() {
     let build_profile = build_profile();
     info!("{build_profile} build of commit {GIT_COMMIT_HASH}");
     let report_interval = Duration::from_secs(arguments.report_interval_seconds);
-    if let Err(error) = run(&arguments.config, report_interval) {
+    let data_print_mode = DataPrintMode::from_seconds(arguments.data_print_interval_seconds);
+    if let Err(error) = run(&arguments.config, report_interval, data_print_mode) {
         // `{:?}` keeps the whole context chain.
         exit_with_error(&format!("fatal: {error:?}"));
     }
@@ -101,7 +141,15 @@ fn flush_logs_and_exit(code: i32) -> ! {
     exit(code);
 }
 
-fn run(config_path: &Path, report_interval: Duration) -> Result<()> {
+fn run(
+    config_path: &Path,
+    report_interval: Duration,
+    data_print_mode: DataPrintMode,
+) -> Result<()> {
+    ensure!(
+        !report_interval.is_zero(),
+        "--report-interval-seconds must be greater than zero"
+    );
     let StrategyConfig {
         strategy_name,
         provider_address,
@@ -141,10 +189,16 @@ fn run(config_path: &Path, report_interval: Duration) -> Result<()> {
     background.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
     let mut strategy = LatencyBench::new(report_interval, background.handle());
     let mut snapshots = DataSnapshots::default();
-    MarketDataReader::open(&subscriptions)?.run(|data, received_at_nanoseconds| {
-        snapshots.print_if_due(&data, Instant::now());
-        strategy.on_market_data(&data, received_at_nanoseconds)
-    })
+    let reader = MarketDataReader::open(&subscriptions)?;
+    loop {
+        reader.poll(&mut |data, received_at_nanoseconds| {
+            snapshots.print_if_due(&data, Instant::now(), data_print_mode);
+            strategy.on_market_data(&data, received_at_nanoseconds);
+        })?;
+        if strategy.flush_requested() {
+            strategy.close_window();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +206,24 @@ mod tests {
     use super::*;
     use layline::testing::{test_bbo, test_instrument, test_topic};
     use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
+
+    #[test]
+    fn a_negative_data_print_interval_is_parsed_as_a_value() {
+        let arguments =
+            Arguments::try_parse_from(["dummy_strategy", "--data-print-interval-seconds", "-1"])
+                .expect("a negative print interval is a value, not a flag");
+        assert_eq!(-1, arguments.data_print_interval_seconds);
+    }
+
+    #[test]
+    fn data_print_modes_map_from_seconds() {
+        assert_eq!(DataPrintMode::Never, DataPrintMode::from_seconds(-1));
+        assert_eq!(DataPrintMode::EveryMessage, DataPrintMode::from_seconds(0));
+        assert_eq!(
+            DataPrintMode::AtMost(Duration::from_secs(60)),
+            DataPrintMode::from_seconds(60)
+        );
+    }
 
     #[test]
     fn snapshots_are_limited_per_topic() {
@@ -168,14 +240,15 @@ mod tests {
         let mut snapshots = DataSnapshots::default();
         let start = Instant::now();
 
-        snapshots.print_if_due(&data, start);
+        let print_mode = DataPrintMode::AtMost(Duration::from_secs(60));
+        snapshots.print_if_due(&data, start, print_mode);
         assert_eq!(Some(&start), snapshots.last_printed_at.get(&topic));
 
-        snapshots.print_if_due(&data, start + Duration::from_secs(1));
+        snapshots.print_if_due(&data, start + Duration::from_secs(1), print_mode);
         assert_eq!(Some(&start), snapshots.last_printed_at.get(&topic));
 
-        let due = start + SNAPSHOT_INTERVAL;
-        snapshots.print_if_due(&data, due);
+        let due = start + Duration::from_secs(60);
+        snapshots.print_if_due(&data, due, print_mode);
         assert_eq!(Some(&due), snapshots.last_printed_at.get(&topic));
     }
 }
