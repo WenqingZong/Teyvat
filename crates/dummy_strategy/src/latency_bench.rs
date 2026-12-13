@@ -71,7 +71,7 @@ impl LatencySamples {
             .saturating_record(provider_nanoseconds.saturating_add(transport_nanoseconds));
     }
 
-    fn record_network_latency(&mut self, network_latency_nanoseconds: i64) {
+    fn record_network_latency(&mut self, network_latency_nanoseconds: Option<u64>) {
         self.network_latency_nanoseconds
             .get_or_insert_with(NetworkLatencySamples::default)
             .record(network_latency_nanoseconds);
@@ -103,13 +103,13 @@ enum NetworkLatencyError {
 }
 
 impl NetworkLatencySamples {
-    fn record(&mut self, network_latency_nanoseconds: i64) {
-        if network_latency_nanoseconds < 0 {
+    fn record(&mut self, network_latency_nanoseconds: Option<u64>) {
+        let Some(network_latency_nanoseconds) = network_latency_nanoseconds else {
             self.negative_count += 1;
             return;
-        }
+        };
         self.positive_nanoseconds
-            .saturating_record(network_latency_nanoseconds as u64);
+            .saturating_record(network_latency_nanoseconds);
     }
 
     fn negative_count(&self) -> u64 {
@@ -285,7 +285,7 @@ impl LatencyBench {
     pub fn close_window(&mut self) {
         let window_end_nanoseconds = get_current_timestamp_nanoseconds();
         if window_end_nanoseconds <= self.window_start_nanoseconds {
-            panic!("the wall clock did not advance; the latency window stays open");
+            panic!("the wall clock did not advance: the latency window cannot be closed");
         }
         let window_start_nanoseconds = self.window_start_nanoseconds;
         self.window_start_nanoseconds = window_end_nanoseconds;
@@ -310,51 +310,40 @@ impl LatencyBench {
         }
         let handled_at_nanoseconds = get_current_timestamp_nanoseconds();
         let latency_metric = data.latency_metric();
-        // AI TODO: 这里的核心逻辑有问题吧? 而且不要这么写, 你应该写
-        // let provider_latency = latency_metic.provider_write_time_nanoseconds.get().checked_sub(latency_metric.provider_receive_time_nanoseconds).unwrap();
-        // let transport_latency = received_at_nanoseconds.get().checked_sub(latency_metric.provider.write_time_nanoseconds).unwrap();
-        // 而且, 你的parse latency, 计算方式是不是有点问题? dummy strategy从ring buffer中拿到的是raw binary, 之后才parse成为MarketData的, 你这里都拿到
-        // parse好的MarketData了, 才计算handled_at_nanoseconds, 是不是太晚了?
-        let (Some(provider_nanoseconds), Some(transport_nanoseconds), Some(parse_nanoseconds)) = (
-            latency_metric
-                .provider_write_time_nanoseconds
-                .get()
-                .checked_sub(latency_metric.provider_receive_time_nanoseconds.get()),
-            received_at_nanoseconds
-                .get()
-                .checked_sub(latency_metric.provider_write_time_nanoseconds.get()),
-            handled_at_nanoseconds
-                .get()
-                .checked_sub(received_at_nanoseconds.get()),
-        ) else {
-            // AI TODO: 你总是在考虑clock出问题的情况, 这份思考是好的, 但是不要太过于防御性编程. clock出问题的话, 是环境有大问题的表现, 这时候panic掉就好了, 留下panic信息说clock有问题, 减少debug时间, 就够了, 不用处处if else判断, 过多的防御性编程会导致代码逻辑不直观, 降低代码可读性和可理解性.
-            // A backwards clock would turn into a zero otherwise, which reads as a very good
-            // latency; drop the sample instead.
-            return;
-        };
+        let provider_latency_nanoseconds = latency_metric
+            .provider_write_time_nanoseconds
+            .get()
+            .checked_sub(latency_metric.provider_receive_time_nanoseconds.get())
+            .expect("the provider writes a message after it receives it");
+        let transport_latency_nanoseconds = received_at_nanoseconds
+            .get()
+            .checked_sub(latency_metric.provider_write_time_nanoseconds.get())
+            .expect("the strategy receives a message after the provider writes it");
+        // The reader stamps `received_at_nanoseconds` before it deserializes the ring payload, so
+        // this span covers the parse and the dispatch, not only the time after parsing.
+        let parse_latency_nanoseconds = handled_at_nanoseconds
+            .get()
+            .checked_sub(received_at_nanoseconds.get())
+            .expect("the strategy handles a message after it receives it");
         let samples = self.samples.entry(data.topic().ring_key()).or_default();
         samples.record(
-            provider_nanoseconds,
-            transport_nanoseconds,
-            parse_nanoseconds,
+            provider_latency_nanoseconds,
+            transport_latency_nanoseconds,
+            parse_latency_nanoseconds,
         );
         if let MarketData::Bbo(bbo) = data
             && let Some(exchange_time_nanoseconds) = bbo.exchange_time_nanoseconds
         {
-            // AI TODO: 这里真的有必要上i128? 意义是什么? 又是防御性编程? u64就够用了.
-            let network_latency_nanoseconds =
-                i128::from(latency_metric.provider_receive_time_nanoseconds.get())
-                    - i128::from(exchange_time_nanoseconds.get());
-            if network_latency_nanoseconds < 0 {
-                // AI TODO: 这一份逻辑也不是必须的, network latency record方法已经处理过负数的特殊情况了, 这里计算bounded后直接原样传入record_network_latency就可以了.
-                samples.record_network_latency(-1);
-            } else {
-                let bounded = network_latency_nanoseconds
-                    .min(i128::from(HISTOGRAM_HIGHEST_TRACKABLE_NANOSECONDS));
-                samples.record_network_latency(
-                    i64::try_from(bounded).expect("a non-negative network latency fits in i64"),
-                );
-            }
+            // Unlike the provider/transport spans above, a `None` here does not mean the local
+            // clock went backwards: the venue's clock can simply be ahead of this machine's. That
+            // still makes the window's network measurement untrustworthy, but it is an expected
+            // environment problem rather than a broken local clock, so `record_network_latency`
+            // counts it instead of panicking with `expect`.
+            let network_latency_nanoseconds = latency_metric
+                .provider_receive_time_nanoseconds
+                .get()
+                .checked_sub(exchange_time_nanoseconds.get());
+            samples.record_network_latency(network_latency_nanoseconds);
         }
     }
 
@@ -753,7 +742,7 @@ mod tests {
     #[test]
     fn a_negative_network_latency_is_only_counted() {
         let mut samples = NetworkLatencySamples::default();
-        samples.record(-1);
+        samples.record(None);
         assert_eq!(1, samples.negative_count());
         assert_eq!(0, samples.positive_sample_count());
         assert_eq!(
