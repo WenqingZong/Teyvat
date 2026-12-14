@@ -5,7 +5,7 @@
 //! between two readings is never seen, so its bytes are missed.
 //!
 //! Netlink is the only source of these counters, so the reading half of this module is Linux-only;
-//! [`TcpByteCount`] exists on every platform because [`super::ProcessSample`] carries it.
+//! [`TcpByteCount`] exists on every platform because [`super::ProcessMetrics`] carries it.
 
 /// Cumulative counters of one socket, in bytes and `u64` as the kernel keeps them: a long-lived
 /// connection passes 4 GiB within hours. Only the rates derived from them leave the process.

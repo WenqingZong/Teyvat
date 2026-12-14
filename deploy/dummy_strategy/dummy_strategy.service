@@ -9,7 +9,7 @@ StartLimitBurst=5
 [Service]
 # The same user as the market data provider, so it can map the rings the provider creates in /dev/shm.
 User=<your user>
-ExecStart=/usr/local/bin/dummy_strategy --config /etc/dummy_strategy/strategy.toml --report-interval-seconds 60
+ExecStart=/usr/local/bin/dummy_strategy --config /etc/dummy_strategy/strategy.toml
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true

@@ -31,10 +31,10 @@ use crate::request_details::{LOG_INDENT, RequestDetails, RequestHead};
 use crate::service::Service;
 use irminsul::IrminsulClient;
 use layline::celestia::{
-    Accepted, Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Responder, Session,
+    Accepted, Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Responder, Sample, Session,
 };
 use layline::noise::{MAX_NOISE_MESSAGE_LENGTH, StaticKey};
-use layline::process_metrics::{ProcessSample, THREAD_METRICS_LEGEND};
+use layline::process_metrics::{ProcessMetrics, THREAD_METRICS_LEGEND};
 use layline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -281,19 +281,30 @@ async fn exchange_batches(
                     CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
                 if let Some(irminsul_client) = irminsul_client {
-                    insert_batch(irminsul_client, reporter, &batch).await?;
+                    insert_process_samples(irminsul_client, reporter, &batch).await?;
                 }
                 let Batch { sequence, samples } = batch;
                 // The timestamp tells a resent sample from a fresh one.
                 for sample in &samples {
-                    let timestamp_seconds = sample.timestamp_seconds;
-                    info!(
-                        "{reporter} #{sequence} taken at {timestamp_seconds}: process metrics: {sample}"
-                    );
-                    let threads = sample.format_threads();
-                    info!(
-                        "{reporter} #{sequence}: thread metrics ({THREAD_METRICS_LEGEND}): {threads}"
-                    );
+                    match sample {
+                        Sample::Process(sample) => {
+                            let timestamp_seconds = sample.timestamp_seconds;
+                            info!(
+                                "{reporter} #{sequence} taken at {timestamp_seconds}: process metrics: {sample}"
+                            );
+                            let threads = sample.format_threads();
+                            info!(
+                                "{reporter} #{sequence}: thread metrics ({THREAD_METRICS_LEGEND}): {threads}"
+                            );
+                        }
+                        // One window's report per ring, in the same words the strategy printed
+                        // locally, so the two views can be compared line by line.
+                        Sample::Latency(report) => {
+                            for line in report.format_lines() {
+                                info!("{reporter} #{sequence} latency: {line}");
+                            }
+                        }
+                    }
                 }
                 let ack = session
                     .encrypt(&Ack { sequence })
@@ -437,13 +448,16 @@ struct ThreadSampleRow {
 
 /// Writes the process rows first and the thread rows second. A failure leaves the batch
 /// unacknowledged; the client resends it, and `ReplacingMergeTree` collapses rows written before
-/// the failure.
-async fn insert_batch(
+/// the failure. A batch of latency reports writes nothing: they are logged, not stored yet.
+async fn insert_process_samples(
     irminsul_client: &IrminsulClient,
     reporter: &Reporter,
     batch: &Batch,
 ) -> Result<(), ClickHouseError> {
     let (process_rows, thread_rows) = rows_for_batch(reporter, batch, current_timestamp_seconds());
+    if process_rows.is_empty() {
+        return Ok(());
+    }
     irminsul_client
         .insert(PROCESS_SAMPLES_TABLE, &process_rows)
         .await?;
@@ -453,8 +467,9 @@ async fn insert_batch(
     Ok(())
 }
 
-/// A batch belongs to one reporter, so every row carries the same client and process. Samples keep
-/// their order as `sample_index`; threads keep the sample's index and their own id.
+/// A batch belongs to one reporter, so every row carries the same client and process. Process
+/// samples keep their order as `sample_index`, which is their position in the batch even when
+/// latency reports sit between them; threads keep the sample's index and their own id.
 fn rows_for_batch(
     reporter: &Reporter,
     batch: &Batch,
@@ -463,6 +478,9 @@ fn rows_for_batch(
     let mut process_rows = Vec::with_capacity(batch.samples.len());
     let mut thread_rows = Vec::new();
     for (index, sample) in batch.samples.iter().enumerate() {
+        let Sample::Process(sample) = sample else {
+            continue;
+        };
         let sample_index = u32::try_from(index).expect("a batch has fewer than u32::MAX samples");
         process_rows.push(process_row(
             reporter,
@@ -493,7 +511,7 @@ fn rows_for_batch(
 
 fn process_row(
     reporter: &Reporter,
-    sample: &ProcessSample,
+    sample: &ProcessMetrics,
     sequence: u64,
     sample_index: u32,
     received_at: u32,
@@ -548,7 +566,7 @@ mod tests {
     use layline::celestia::{CELESTIA_PROLOGUE, Initiator};
     use layline::config::LogUrl;
     use layline::noise::{build_initiator, encrypt};
-    use layline::testing::{test_keypair, test_process_sample};
+    use layline::testing::{test_keypair, test_latency_report, test_process_metrics};
 
     /// Long enough for the server task to push after the socket closes.
     const NOTIFICATION_WAIT: Duration = Duration::from_millis(500);
@@ -761,15 +779,15 @@ mod tests {
     async fn writes_process_rows_then_thread_rows() {
         let mock = Mock::new();
         let client = IrminsulClient::new(&test_config(&mock));
-        let sample = test_process_sample();
+        let sample = test_process_metrics();
         let process_control = mock.add(handlers::record::<ProcessSampleRow>());
         let thread_control = mock.add(handlers::record::<ThreadSampleRow>());
-        insert_batch(
+        insert_process_samples(
             &client,
             &reporter(),
             &Batch {
                 sequence: 7,
-                samples: vec![sample.clone()],
+                samples: vec![Sample::Process(sample.clone())],
             },
         )
         .await
@@ -810,14 +828,14 @@ mod tests {
     async fn multiple_samples_get_increasing_indices() {
         let mock = Mock::new();
         let client = IrminsulClient::new(&test_config(&mock));
-        let sample = test_process_sample();
+        let sample = test_process_metrics();
         let process_control = mock.add(handlers::record::<ProcessSampleRow>());
         let thread_control = mock.add(handlers::record::<ThreadSampleRow>());
         let batch = Batch {
             sequence: 7,
-            samples: vec![sample.clone(), sample],
+            samples: vec![Sample::Process(sample.clone()), Sample::Process(sample)],
         };
-        insert_batch(&client, &reporter(), &batch)
+        insert_process_samples(&client, &reporter(), &batch)
             .await
             .expect("the mock stores both tables");
 
@@ -833,6 +851,50 @@ mod tests {
         assert!(thread_rows.iter().any(|row| row.sample_index == 1));
     }
 
+    /// A latency report is not stored, so the index of a process sample is its position in the
+    /// batch, gaps included: the index says what the reporting process sent, not what was stored.
+    #[test]
+    fn rows_skip_latency_reports_but_keep_their_positions() {
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![
+                Sample::Latency(test_latency_report()),
+                Sample::Process(test_process_metrics()),
+            ],
+        };
+        let (process_rows, thread_rows) = rows_for_batch(&reporter(), &batch, 0);
+        assert_eq!(1, process_rows.len());
+        assert_eq!(1, process_rows[0].sample_index);
+        assert!(thread_rows.iter().all(|row| row.sample_index == 1));
+    }
+
+    /// Writing nothing would make ClickHouse answer an error and log a warning on every window;
+    /// the batch of reports is only logged.
+    #[tokio::test]
+    async fn a_latency_only_batch_is_acknowledged_without_an_insert() {
+        let mut harness = harness().await;
+        let (mut socket, mut session) = harness.connect().await;
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![Sample::Latency(test_latency_report())],
+        };
+        let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
+        socket
+            .send(ClientMessage::Binary(ciphertext.into()))
+            .await
+            .expect("batch is sent");
+        let Some(Ok(ClientMessage::Binary(reply))) = socket.next().await else {
+            panic!("server should ack a batch that needs no insert");
+        };
+        let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
+        assert_eq!(ack, Ack { sequence: 7 });
+        socket.close(None).await.expect("client closes");
+        assert_eq!(
+            harness.next_notification().await,
+            Some(closed(CLOSED_BY_CLIENT_REASON))
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_process_insert_leaves_the_client_unhealthy() {
         let mock = Mock::new();
@@ -842,9 +904,13 @@ mod tests {
         ));
         let batch = Batch {
             sequence: 7,
-            samples: vec![test_process_sample()],
+            samples: vec![Sample::Process(test_process_metrics())],
         };
-        assert!(insert_batch(&client, &reporter(), &batch).await.is_err());
+        assert!(
+            insert_process_samples(&client, &reporter(), &batch)
+                .await
+                .is_err()
+        );
         assert!(!client.is_healthy());
     }
 
@@ -858,7 +924,7 @@ mod tests {
         for sequence in [7, 8] {
             let batch = Batch {
                 sequence,
-                samples: vec![test_process_sample()],
+                samples: vec![Sample::Process(test_process_metrics())],
             };
             let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
             socket
@@ -884,7 +950,7 @@ mod tests {
         let (mut socket, mut session) = harness.connect().await;
         let batch = Batch {
             sequence: 7,
-            samples: vec![test_process_sample()],
+            samples: vec![Sample::Process(test_process_metrics())],
         };
         let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
         socket
@@ -912,7 +978,7 @@ mod tests {
         let (mut socket, mut session) = harness.connect().await;
         let batch = Batch {
             sequence: 7,
-            samples: vec![test_process_sample()],
+            samples: vec![Sample::Process(test_process_metrics())],
         };
         let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
         socket

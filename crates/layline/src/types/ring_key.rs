@@ -1,12 +1,14 @@
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{Exchange, MarketDataType, StrategyName, UnderlyingType};
 
 /// Identifies one of a strategy's shared-memory rings: every instrument the strategy reads of the
 /// same exchange, underlying type and market data type shares it, so a strategy polls a few rings
 /// however many instruments it reads.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct RingKey {
     pub exchange: Exchange,
     pub underlying_type: UnderlyingType,

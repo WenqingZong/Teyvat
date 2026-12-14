@@ -1,6 +1,6 @@
 # 部署
 
-本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 只有[说明](grafana/README.md)，Grafana 是手动部署的，不在仓库里保留脚本。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
+本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 只有[说明](grafana/README.md)，Grafana 是手动部署的，不在仓库里保留脚本；[`readonly-log-access.md`](readonly-log-access.md) 记录 Osaka/Tokyo 的只读日志 SSH 访问。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
 
 部署前在目标机器上执行 `uname -r` 确认内核 ≥ 4.2：进程监控从 `tcp_info` 读取 TCP 收发字节数；旧内核服务照常运行，但每个监控间隔打一条 warn，数据缺失。
 
@@ -136,7 +136,7 @@ deploy/market_data_provider/market_data_provider.sh install
 - `[celestia_client]` 的 `url` 和 `phanes_celestia_public_key`（同一处打印的 Celestia 公钥）；进程监控经它上报，进程名是 `market_data_provider`，策略的安装会从这里拷走这张表；
 - `[bark]` 凭据（release 构建缺少它会拒绝启动）；
 - `demo`：`false` 为实盘行情，`true` 为交易所 demo 行情；
-- `process_metrics_interval_seconds`：进程监控间隔，必须大于 0（模板为 10）。
+- `celestia_report_interval_seconds`：上报给 Phanes 的间隔，进程监控用它，必须大于 0（模板为 10）。
 
 在 Phanes 主机上，把安装打印的两个公钥填进这台机器的 `[clients.<名字>]`，确认 `allowed_gnosis_ids` 含 `binance_sbe_real`（实盘）或 `binance_sbe_demo`（demo）且 `[gnoses]` 里有对应表，然后重启 Phanes。再跑一次 `install`：这次会启动并检查 `/health`。
 
@@ -165,11 +165,11 @@ deploy/dummy_strategy/dummy_strategy.sh install
 - `strategy_name`：策略名，也是它在 `/dev/shm/market_data_provider/` 下的 ring 目录名；
 - `provider_address`：行情服务的 HTTP 地址，即 `127.0.0.1:<market_data_provider.toml 的 port>`；
 - `demo`：必须与行情服务配置的 `demo` 一致，否则每个订阅请求都被拒绝（400）；
-- `process_metrics_interval_seconds`：进程监控间隔，必须大于 0（模板为 10）；
+- `celestia_report_interval_seconds`：上报给 Phanes 的间隔，进程监控和延迟窗口都用它，必须大于 0（模板为 10）；
 - `[celestia_client]`：安装时从行情服务配置拷来，不用手填；上报的进程名就是 `strategy_name`；
 - `[topics.<交易所>]`：每行一个品种（`BTC-USDT-SPOT`、`BTC-USDT-PERP`），值为行情类型列表（如 `["BBO", "TRADE", "ORDER_BOOK", "MARK_PRICE", "INDEX_PRICE"]`），写法与行情服务 HTTP API 相同。
 
-`--report-interval-seconds 60`（延迟报告间隔）是 dummy_strategy 自己的参数，写在 unit 的 `ExecStart` 里，不在 `strategy.toml`。
+延迟窗口长度和进程指标的上报间隔是同一个参数：`strategy.toml` 的 `celestia_report_interval_seconds`；进程按这个间隔监控并上报自己，延迟窗口也按这个间隔关闭、打印并上报，所以 unit 的 `ExecStart` 里不再有 `--report-interval-seconds`。`--data-print-interval-seconds`（收到的行情数据：负数不打印、0 每条都打印、正数每个 topic 最多每 N 秒打印一次）只有 **debug** 构建接受，release 构建默认 -1、看到非负值就在启动时报错退出；所以部署到 Osaka/Tokyo 的 unit 里不要再写这个参数，它的默认值已经是不打印。要人工核对行情数据，在开发机上跑 debug 构建（debug 不连 Celestia）。
 
 | 场景 | 命令 |
 |---|---|
@@ -178,3 +178,7 @@ deploy/dummy_strategy/dummy_strategy.sh install
 | 看延迟报告 | `journalctl --namespace=dummy_strategy -u dummy_strategy -f` |
 | 彻底删除 | `deploy/dummy_strategy/dummy_strategy.sh uninstall`（ring 文件属于行情服务，保留） |
 | 从零重装 | `deploy/dummy_strategy/dummy_strategy.sh reinstall`（配置恢复为模板） |
+
+## 6. 只读日志访问（Osaka / Tokyo）
+
+Osaka 和 Tokyo 各有一个受限的 `readonly` SSH 账户，只提供 `/var/log/Teyvat` 下服务日志的读取能力：`list`、`<service>`、`<service> tail -n N`、`<service> tail -f`；没有 shell、写文件、端口转发或文件传输。配置、权限边界和本机过滤示例见 [`readonly-log-access.md`](readonly-log-access.md)。

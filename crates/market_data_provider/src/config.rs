@@ -19,8 +19,9 @@ pub struct MarketDataProviderConfig {
     pub port: u16,
     /// Serve the venues' demo-trading data; every subscription request must ask for the same environment.
     pub demo: bool,
-    /// How often the process logs its own CPU, memory, threads and TCP traffic.
-    pub process_metrics_interval_seconds: NonZeroU64,
+    /// How often the process reports itself to Phanes: it logs and sends its own CPU, memory,
+    /// threads and TCP traffic.
+    pub celestia_report_interval_seconds: NonZeroU64,
     #[serde(rename = "gnosis_client")]
     pub(crate) gnosis_client_config: GnosisClientConfig,
     /// Where the process metrics go: this machine's Celestia key, shared with its strategies.
@@ -82,7 +83,7 @@ mod tests {
 
         fn valid_text(&self) -> String {
             format!(
-                "port = 6666\ndemo = false\nprocess_metrics_interval_seconds = 10\n\n[gnosis_client]\nurl = \"https://phanes.example\"\nclient_gnosis_private_key = \"{DUMMY_KEY}\"\nphanes_gnosis_public_key = \"{DUMMY_KEY}\"\n\n[celestia_client]\nurl = \"https://phanes.example\"\nclient_celestia_private_key = \"{DUMMY_KEY}\"\nphanes_celestia_public_key = \"{DUMMY_KEY}\"\n"
+                "port = 6666\ndemo = false\ncelestia_report_interval_seconds = 10\n\n[gnosis_client]\nurl = \"https://phanes.example\"\nclient_gnosis_private_key = \"{DUMMY_KEY}\"\nphanes_gnosis_public_key = \"{DUMMY_KEY}\"\n\n[celestia_client]\nurl = \"https://phanes.example\"\nclient_celestia_private_key = \"{DUMMY_KEY}\"\nphanes_celestia_public_key = \"{DUMMY_KEY}\"\n"
             )
         }
 
@@ -105,7 +106,7 @@ mod tests {
         let expected = r#"MarketDataProviderConfig {
     port: 6666,
     demo: false,
-    process_metrics_interval_seconds: 10,
+    celestia_report_interval_seconds: 10,
     gnosis_client_config: GnosisClientConfig {
         url: https://phanes.example/,
         client_gnosis_private_key: SecretBox<[u8; 32]>([REDACTED]),
@@ -136,11 +137,11 @@ mod tests {
     }
 
     #[test]
-    fn zero_process_metrics_interval_is_refused() {
+    fn zero_celestia_report_interval_is_refused() {
         let fixture = ConfigFixture::new();
         let text = fixture.valid_text().replace(
-            "process_metrics_interval_seconds = 10",
-            "process_metrics_interval_seconds = 0",
+            "celestia_report_interval_seconds = 10",
+            "celestia_report_interval_seconds = 0",
         );
         assert!(fixture.load(&text).is_err());
     }

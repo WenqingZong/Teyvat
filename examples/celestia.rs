@@ -54,9 +54,8 @@ async fn main() -> Result<()> {
     celestia_client.validate()?;
     let reporter_config = ReporterConfig::new(celestia_client, arguments.process_name);
     let interval = Duration::from_secs(arguments.process_metrics_interval_seconds.get());
-    spawn_reporting(&Handle::current(), reporter_config, interval)
-        .await
-        .expect("the reporter task does not panic");
+    let (_sample_sender, reporter) = spawn_reporting(&Handle::current(), reporter_config, interval);
+    reporter.await.expect("the reporter task does not panic");
     info!("exiting");
     Ok(())
 }
