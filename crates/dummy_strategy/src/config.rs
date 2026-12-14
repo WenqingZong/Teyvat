@@ -24,8 +24,10 @@ pub struct StrategyConfig {
     pub demo: bool,
     /// Exchange, then instrument, then market data types, as in the provider's HTTP API.
     pub topics: SortedTopics,
-    /// How often the process logs its own CPU, memory, threads and TCP traffic.
-    pub process_metrics_interval_seconds: NonZeroU64,
+    /// How often the strategy reports to Phanes Celestia: it logs and sends its own CPU, memory,
+    /// threads and TCP traffic, and the latency bench closes, prints and sends a window on the
+    /// same interval, so a report covers the same period as the process metrics around it.
+    pub celestia_report_interval_seconds: NonZeroU64,
     /// Where the process metrics go: this machine's Celestia key, the same as the provider's.
     #[serde(rename = "celestia_client")]
     pub celestia_client_config: CelestiaClientConfig,
@@ -69,7 +71,7 @@ mod tests {
 strategy_name = "test_strategy"
 provider_address = "127.0.0.1:6666"
 demo = true
-process_metrics_interval_seconds = 10
+celestia_report_interval_seconds = 10
 
 [celestia_client]
 url = "https://phanes.example"
@@ -98,7 +100,7 @@ ETH-USDC-PERP = ["TRADE"]
             config.provider_address
         );
         assert!(config.demo);
-        assert_eq!(10, config.process_metrics_interval_seconds.get());
+        assert_eq!(10, config.celestia_report_interval_seconds.get());
         let okx_ether_perpetual_trade = test_topic(
             test_instrument(
                 Exchange::Okx,
@@ -128,7 +130,7 @@ ETH-USDC-PERP = ["TRADE"]
         OKX/ETH-USDC-SPOT/BBO,
         OKX/ETH-USDC-SPOT/TRADE,
     ],
-    process_metrics_interval_seconds: 10,
+    celestia_report_interval_seconds: 10,
     celestia_client_config: CelestiaClientConfig {
         url: https://phanes.example/,
         client_celestia_private_key: SecretBox<[u8; 32]>([REDACTED]),
@@ -144,10 +146,10 @@ ETH-USDC-PERP = ["TRADE"]
     }
 
     #[test]
-    fn zero_process_metrics_interval_is_refused() {
+    fn zero_celestia_report_interval_is_refused() {
         let zero_interval = MINIMAL_CONFIG.replace(
-            "process_metrics_interval_seconds = 10",
-            "process_metrics_interval_seconds = 0",
+            "celestia_report_interval_seconds = 10",
+            "celestia_report_interval_seconds = 0",
         );
         assert!(load(&zero_interval).is_err());
     }

@@ -34,7 +34,7 @@ use layline::celestia::{
     Accepted, Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Responder, Sample, Session,
 };
 use layline::noise::{MAX_NOISE_MESSAGE_LENGTH, StaticKey};
-use layline::process_metrics::{ProcessSample, THREAD_METRICS_LEGEND};
+use layline::process_metrics::{ProcessMetrics, THREAD_METRICS_LEGEND};
 use layline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -511,7 +511,7 @@ fn rows_for_batch(
 
 fn process_row(
     reporter: &Reporter,
-    sample: &ProcessSample,
+    sample: &ProcessMetrics,
     sequence: u64,
     sample_index: u32,
     received_at: u32,
@@ -566,7 +566,7 @@ mod tests {
     use layline::celestia::{CELESTIA_PROLOGUE, Initiator};
     use layline::config::LogUrl;
     use layline::noise::{build_initiator, encrypt};
-    use layline::testing::{test_keypair, test_latency_report, test_process_sample};
+    use layline::testing::{test_keypair, test_latency_report, test_process_metrics};
 
     /// Long enough for the server task to push after the socket closes.
     const NOTIFICATION_WAIT: Duration = Duration::from_millis(500);
@@ -779,7 +779,7 @@ mod tests {
     async fn writes_process_rows_then_thread_rows() {
         let mock = Mock::new();
         let client = IrminsulClient::new(&test_config(&mock));
-        let sample = test_process_sample();
+        let sample = test_process_metrics();
         let process_control = mock.add(handlers::record::<ProcessSampleRow>());
         let thread_control = mock.add(handlers::record::<ThreadSampleRow>());
         insert_process_samples(
@@ -828,7 +828,7 @@ mod tests {
     async fn multiple_samples_get_increasing_indices() {
         let mock = Mock::new();
         let client = IrminsulClient::new(&test_config(&mock));
-        let sample = test_process_sample();
+        let sample = test_process_metrics();
         let process_control = mock.add(handlers::record::<ProcessSampleRow>());
         let thread_control = mock.add(handlers::record::<ThreadSampleRow>());
         let batch = Batch {
@@ -859,7 +859,7 @@ mod tests {
             sequence: 7,
             samples: vec![
                 Sample::Latency(test_latency_report()),
-                Sample::Process(test_process_sample()),
+                Sample::Process(test_process_metrics()),
             ],
         };
         let (process_rows, thread_rows) = rows_for_batch(&reporter(), &batch, 0);
@@ -904,7 +904,7 @@ mod tests {
         ));
         let batch = Batch {
             sequence: 7,
-            samples: vec![Sample::Process(test_process_sample())],
+            samples: vec![Sample::Process(test_process_metrics())],
         };
         assert!(
             insert_process_samples(&client, &reporter(), &batch)
@@ -924,7 +924,7 @@ mod tests {
         for sequence in [7, 8] {
             let batch = Batch {
                 sequence,
-                samples: vec![Sample::Process(test_process_sample())],
+                samples: vec![Sample::Process(test_process_metrics())],
             };
             let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
             socket
@@ -950,7 +950,7 @@ mod tests {
         let (mut socket, mut session) = harness.connect().await;
         let batch = Batch {
             sequence: 7,
-            samples: vec![Sample::Process(test_process_sample())],
+            samples: vec![Sample::Process(test_process_metrics())],
         };
         let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
         socket
@@ -978,7 +978,7 @@ mod tests {
         let (mut socket, mut session) = harness.connect().await;
         let batch = Batch {
             sequence: 7,
-            samples: vec![Sample::Process(test_process_sample())],
+            samples: vec![Sample::Process(test_process_metrics())],
         };
         let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
         socket

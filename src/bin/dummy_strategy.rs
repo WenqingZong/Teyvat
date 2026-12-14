@@ -21,7 +21,7 @@ use dummy_strategy::strategy::Strategy;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
-use layline::process_metrics::{ProcessSample, run_process_monitor};
+use layline::process_metrics::{ProcessMetrics, run_process_monitor};
 use layline::shared_memory::MarketDataReader;
 use layline::shutdown::shutdown_signal;
 use layline::types::{MarketData, Topic};
@@ -162,9 +162,6 @@ struct Arguments {
     /// TOML config, chmod 600: strategy name, provider address, demo and topics.
     #[arg(long, default_value = "strategy.toml")]
     config: PathBuf,
-    /// How long one latency window lasts; its report is printed when the window closes.
-    #[arg(long, default_value_t = 60)]
-    report_interval_seconds: u64,
     /// Debug builds only: print the received market data. Negative never, zero every message,
     /// positive at most once every that many seconds per topic. A release build reports latency to
     /// Celestia and refuses to start with anything but a negative value.
@@ -184,9 +181,8 @@ fn main() {
     exit_on_panic();
     let build_profile = build_profile();
     info!("{build_profile} build of commit {GIT_COMMIT_HASH}");
-    let report_interval = Duration::from_secs(arguments.report_interval_seconds);
     let data_print_mode = DataPrintMode::from_seconds(arguments.data_print_interval_seconds);
-    if let Err(error) = run(&arguments.config, report_interval, data_print_mode) {
+    if let Err(error) = run(&arguments.config, data_print_mode) {
         // `{:?}` keeps the whole context chain.
         exit_with_error(&format!("fatal: {error:?}"));
     }
@@ -212,15 +208,7 @@ fn flush_logs_and_exit(code: i32) -> ! {
     exit(code);
 }
 
-fn run(
-    config_path: &Path,
-    report_interval: Duration,
-    data_print_mode: DataPrintMode,
-) -> Result<()> {
-    ensure!(
-        !report_interval.is_zero(),
-        "--report-interval-seconds must be greater than zero"
-    );
+fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     // Refuse before loading anything else: a release run exists to measure and report, and
     // printing would both distort the measurement and make the run a different kind of thing.
     ensure!(
@@ -232,7 +220,7 @@ fn run(
         provider_address,
         demo,
         topics,
-        process_metrics_interval_seconds,
+        celestia_report_interval_seconds,
         celestia_client_config,
     } = StrategyConfig::load(config_path)?;
     // Phanes' log names the process after the strategy.
@@ -244,17 +232,13 @@ fn run(
         .thread_name(BACKGROUND_THREAD_NAME)
         .enable_all()
         .build()?;
-    let process_metrics_interval = Duration::from_secs(process_metrics_interval_seconds.get());
+    let reporting_interval = Duration::from_secs(celestia_report_interval_seconds.get());
     // A release build is the measurement probe: it reports to Celestia, and the numbers it produces
     // are the ones compared across machines. A debug build reports nothing, because its numbers
     // must never reach the data being compared; it prints instead.
     let sample_sender_option = if RELEASE_BUILD {
-        let (sample_sender, reporter) = spawn_reporting(
-            background.handle(),
-            reporter_config,
-            process_metrics_interval,
-            Some(report_interval),
-        );
+        let (sample_sender, reporter) =
+            spawn_reporting(background.handle(), reporter_config, reporting_interval);
         // The reporter stops on SIGINT or SIGTERM after telling Phanes why; the strategy stops with
         // it, from here because the main thread never leaves the ring loop.
         background.spawn(async {
@@ -264,10 +248,10 @@ fn run(
         });
         Some(sample_sender)
     } else {
-        let process_sample_sender_option: Option<Sender<ProcessSample>> = None;
+        let process_metrics_sender_option: Option<Sender<ProcessMetrics>> = None;
         background.spawn(run_process_monitor(
-            process_metrics_interval,
-            process_sample_sender_option,
+            reporting_interval,
+            process_metrics_sender_option,
         ));
         // Nothing else would stop a debug run, and a signal ending it must flush the log lines it
         // buffered until now.
@@ -285,8 +269,11 @@ fn run(
     let initial_instrument_count = instrument_rules.borrow().len();
     info!("received instrument rules for {initial_instrument_count} instruments");
     background.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
-    let mut strategy =
-        LatencyBench::new(report_interval, background.handle(), sample_sender_option);
+    let mut strategy = LatencyBench::new(
+        reporting_interval,
+        background.handle(),
+        sample_sender_option,
+    );
     let mut snapshots = DataSnapshots::new(background.handle(), data_print_mode);
     let reader = MarketDataReader::open(&subscriptions)?;
     loop {

@@ -33,6 +33,9 @@ use crate::time::since_unix_epoch;
 /// samples wait in the outbox instead. Latency reports share the channel, so the monitor's samples
 /// must not find it full whenever a report is in flight.
 const SAMPLE_CHANNEL_CAPACITY: usize = 4;
+/// The process monitor and the caller's other samples (the strategy's latency report) each produce
+/// at most one batch per reporting interval; the outbox keeps an hour of both.
+const SAMPLES_PER_INTERVAL: usize = 2;
 /// How much reporting the outbox holds while Phanes does not acknowledge it; beyond that the oldest
 /// batch is dropped.
 const BUFFERED_DURATION: Duration = Duration::from_secs(3600);
@@ -127,22 +130,19 @@ impl ReporterConfig {
 }
 
 /// Starts the process monitor and the Celestia reporter on `runtime`, wired through the sample
-/// channel. `latency_interval_option` is how often the caller sends latency reports, if it sends
-/// any: it only sizes the outbox, so an hour of both kinds of sample stays buffered. Returns a
-/// sender for those reports, and the reporter's handle so a caller can wait for its final flush.
+/// channel. `reporting_interval` is how often the process reports itself, and how often the caller
+/// produces any other sample on the returned sender (the strategy sends one latency report per
+/// interval); one interval drives both. Returns that sender, and the reporter's handle so a caller
+/// can wait for its final flush.
 pub fn spawn_reporting(
     runtime: &Handle,
     config: ReporterConfig,
-    sample_interval: Duration,
-    // AI TODO: 如我在聊天里和你说的, 这里存在过度复杂化, 从设计需求那里开始就过度复杂了. Celestia client应该只需要一个参数来调节汇报间隔, 进程计算资源监控和latency监控都用这一个同样的参数, 这样子的话,
-    // 代码的逻辑和实现应该能简化非常多.
-    latency_interval_option: Option<Duration>,
+    reporting_interval: Duration,
 ) -> (Sender<Sample>, JoinHandle<()>) {
     let (sample_sender, sample_receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
-    let buffered_batches =
-        buffered_batches(sample_interval) + latency_interval_option.map_or(0, buffered_batches);
+    let buffered_batches = buffered_batches(reporting_interval) * SAMPLES_PER_INTERVAL;
     runtime.spawn(run_process_monitor(
-        sample_interval,
+        reporting_interval,
         Some(sample_sender.clone()),
     ));
     let reporter = runtime.spawn(run_celestia_reporter(
@@ -492,7 +492,7 @@ mod tests {
 
     use super::*;
     use crate::celestia::{Accepted, Responder};
-    use crate::testing::{test_keypair, test_latency_report, test_process_sample};
+    use crate::testing::{test_keypair, test_latency_report, test_process_metrics};
 
     const PROCESS_NAME: &str = "celestia_test";
     const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
@@ -674,10 +674,10 @@ mod tests {
         let (url, client_private_key, celestia_public_key, mut close_reason_receiver) =
             celestia_server().await;
         let mut outbox = Outbox::new(10, 100);
-        outbox.push(vec![test_process_sample().into()]);
+        outbox.push(vec![test_process_metrics().into()]);
         let (sender, mut receiver) = channel(8);
         sender
-            .send(test_process_sample().into())
+            .send(test_process_metrics().into())
             .await
             .expect("sample is queued");
         sender
@@ -749,7 +749,7 @@ mod tests {
         let monitor = spawn(async move {
             for _ in 0..3 {
                 monitor_sender
-                    .send(test_process_sample().into())
+                    .send(test_process_metrics().into())
                     .await
                     .expect("the reporter takes samples");
             }
@@ -784,7 +784,7 @@ mod tests {
         ));
         for _ in 0..3 {
             sender
-                .send(test_process_sample().into())
+                .send(test_process_metrics().into())
                 .await
                 .expect("the reporter takes samples");
         }
@@ -807,7 +807,7 @@ mod tests {
         for _ in 0..3 {
             timeout(
                 REPORTER_STOP_WAIT,
-                sender.send(test_process_sample().into()),
+                sender.send(test_process_metrics().into()),
             )
             .await
             .expect("the reporter takes a sample at once")
@@ -849,7 +849,7 @@ mod tests {
         let mut outbox = Outbox::new(100, 10);
         assert!(outbox.is_empty());
         for _ in 0..3 {
-            outbox.push(vec![test_process_sample().into()]);
+            outbox.push(vec![test_process_metrics().into()]);
         }
         assert_eq!(sequences(&outbox), [100, 101, 102]);
         outbox.acknowledge(101);
@@ -862,7 +862,7 @@ mod tests {
     fn full_outbox_drops_oldest() {
         let mut outbox = Outbox::new(0, 2);
         for _ in 0..3 {
-            outbox.push(vec![test_process_sample().into()]);
+            outbox.push(vec![test_process_metrics().into()]);
         }
         assert_eq!(sequences(&outbox), [1, 2]);
     }

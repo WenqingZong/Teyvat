@@ -9,9 +9,9 @@ use std::path::Path;
 use rust_decimal::{Decimal, dec};
 use secrecy::SecretBox;
 
-use crate::latency::{LatencyPercentiles, LatencyPercentilesReport, LatencyReport};
+use crate::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
 use crate::noise::{StaticKey, generate_keypair};
-use crate::process_metrics::{MemoryUsage, ProcessSample, ThreadSample};
+use crate::process_metrics::{MemoryUsage, ProcessMetrics, ThreadSample};
 use crate::time::get_current_timestamp_nanoseconds;
 use crate::types::{
     Bbo, Currency, Exchange, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
@@ -52,8 +52,8 @@ pub fn test_subscription(
 }
 
 /// A two-thread sample with every field set, as Celestia sends it.
-pub fn test_process_sample() -> ProcessSample {
-    ProcessSample {
+pub fn test_process_metrics() -> ProcessMetrics {
+    ProcessMetrics {
         timestamp_seconds: NonZeroU32::new(1_800_000_000).expect("not zero"),
         cpu_percent: 12.5,
         memory: MemoryUsage {
@@ -88,7 +88,7 @@ pub fn test_process_sample() -> ProcessSample {
 
 /// One window's latency of one ring, with every field set, as a strategy reports it.
 pub fn test_latency_report() -> LatencyReport {
-    let percentiles = LatencyPercentiles {
+    let percentiles = Percentiles {
         p50: 1_000,
         p90: 2_000,
         p99: 3_000,
@@ -108,9 +108,10 @@ pub fn test_latency_report() -> LatencyReport {
     LatencyReport::new(
         NonZeroU64::new(1_800_000_000_000_000_000).expect("not zero"),
         NonZeroU64::new(1_800_000_060_000_000_000).expect("not zero"),
+        25.0,
         HashMap::from([(
             ring_key,
-            LatencyPercentilesReport {
+            LatencyPercentiles {
                 sample_count: 10,
                 provider: percentiles,
                 transport: percentiles,

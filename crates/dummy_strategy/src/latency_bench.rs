@@ -12,11 +12,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
+use crate::steal::StealTime;
 use crate::strategy::Strategy;
 use layline::celestia::Sample;
-// AI TODO: 我现在感觉, 这三个struc的明明太迷惑了, 如果读者只读这三个struct名称的话, 会很容易觉得是多余的过度复杂化. 我就得, 一个更好的命名方式应该是
-// LatecyPercentiles改为Percentiles, LatencyPercentilesReport改为LatencyPercentiles, LatencyReport命名保持不变.
-use layline::latency::{LatencyPercentiles, LatencyPercentilesReport, LatencyReport};
+use layline::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{MarketData, RingKey};
 
@@ -124,11 +123,11 @@ impl NetworkLatencySamples {
 
     /// The caller must have at least one positive sample and no negative one; the report builder
     /// checks both before calling this.
-    fn percentiles(&self) -> Result<LatencyPercentiles, NetworkLatencyError> {
+    fn percentiles(&self) -> Result<Percentiles, NetworkLatencyError> {
         if self.negative_count > 0 {
             return Err(NetworkLatencyError::NegativeLatencyRecorded);
         }
-        Ok(LatencyPercentiles {
+        Ok(Percentiles {
             p50: self.positive_nanoseconds.value_at_quantile(0.5),
             p90: self.positive_nanoseconds.value_at_quantile(0.9),
             p99: self.positive_nanoseconds.value_at_quantile(0.99),
@@ -152,6 +151,7 @@ fn histogram() -> Histogram<u64> {
 struct Record {
     window_start_nanoseconds: NonZeroU64,
     window_end_nanoseconds: NonZeroU64,
+    steal_percent: f32,
     samples: HashMap<RingKey, LatencySamples>,
 }
 
@@ -162,6 +162,7 @@ struct Record {
 pub struct LatencyBench {
     window_start_nanoseconds: NonZeroU64,
     samples: HashMap<RingKey, LatencySamples>,
+    steal: StealTime,
     records: UnboundedSender<Record>,
     flush_requested: Arc<AtomicBool>,
     window_timer: Option<JoinHandle<()>>,
@@ -187,6 +188,7 @@ impl LatencyBench {
         Self {
             window_start_nanoseconds: get_current_timestamp_nanoseconds(),
             samples: HashMap::new(),
+            steal: StealTime::new(),
             records,
             flush_requested,
             window_timer: Some(window_timer),
@@ -210,6 +212,7 @@ impl LatencyBench {
         let record = Record {
             window_start_nanoseconds,
             window_end_nanoseconds,
+            steal_percent: self.steal.take(),
             samples: take(&mut self.samples),
         };
         if self.records.send(record).is_err() {
@@ -270,6 +273,7 @@ impl LatencyBench {
         Self {
             window_start_nanoseconds: get_current_timestamp_nanoseconds(),
             samples: HashMap::new(),
+            steal: StealTime::new(),
             records,
             flush_requested: Arc::new(AtomicBool::new(false)),
             window_timer: None,
@@ -323,6 +327,7 @@ fn build_report(record: Record) -> LatencyReport {
     let Record {
         window_start_nanoseconds,
         window_end_nanoseconds,
+        steal_percent,
         samples,
     } = record;
     let latencies = samples
@@ -341,7 +346,7 @@ fn build_report(record: Record) -> LatencyReport {
                 .and_then(network_latency_percentiles);
             (
                 ring_key,
-                LatencyPercentilesReport {
+                LatencyPercentiles {
                     sample_count,
                     provider: latency_percentiles(&samples.provider_nanoseconds),
                     transport: latency_percentiles(&samples.transport_nanoseconds),
@@ -353,11 +358,16 @@ fn build_report(record: Record) -> LatencyReport {
             )
         })
         .collect();
-    LatencyReport::new(window_start_nanoseconds, window_end_nanoseconds, latencies)
+    LatencyReport::new(
+        window_start_nanoseconds,
+        window_end_nanoseconds,
+        steal_percent,
+        latencies,
+    )
 }
 
-fn latency_percentiles(samples_nanoseconds: &Histogram<u64>) -> LatencyPercentiles {
-    LatencyPercentiles {
+fn latency_percentiles(samples_nanoseconds: &Histogram<u64>) -> Percentiles {
+    Percentiles {
         p50: samples_nanoseconds.value_at_quantile(0.5),
         p90: samples_nanoseconds.value_at_quantile(0.9),
         p99: samples_nanoseconds.value_at_quantile(0.99),
@@ -366,9 +376,7 @@ fn latency_percentiles(samples_nanoseconds: &Histogram<u64>) -> LatencyPercentil
     }
 }
 
-fn network_latency_percentiles(
-    samples_nanoseconds: &NetworkLatencySamples,
-) -> Option<LatencyPercentiles> {
+fn network_latency_percentiles(samples_nanoseconds: &NetworkLatencySamples) -> Option<Percentiles> {
     if samples_nanoseconds.positive_sample_count() == 0 {
         return None;
     }

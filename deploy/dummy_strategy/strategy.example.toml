@@ -5,7 +5,7 @@
 strategy_name = "dummy_strategy"
 provider_address = "127.0.0.1:6666"                  # 127.0.0.1:<port> of market_data_provider.toml
 demo = true                                          # trade on the venues' demo accounts; must equal the provider's demo
-process_metrics_interval_seconds = 10                # how often to log the process's CPU, memory, threads and TCP traffic
+celestia_report_interval_seconds = 10                # how often to report to Phanes: process CPU, memory, threads and TCP traffic, plus the latency window
 
 # Where the process metrics go. The install copies this whole table from the market data provider's
 # config, which holds this machine's Celestia key, on every install; leave the placeholders.

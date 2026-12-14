@@ -5,4 +5,5 @@
 pub mod client;
 pub mod config;
 pub mod latency_bench;
+pub mod steal;
 pub mod strategy;

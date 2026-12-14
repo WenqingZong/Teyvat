@@ -186,9 +186,10 @@ readable by the agent, and without the flag every `ssh` fails with "Bad owner or
 | `RedmiBook` | Phanes (control centre) | `journalctl --namespace=phanes -u phanes`, reached as the read-only account: `ssh -F ~/.ssh/config RedmiBook journalctl ...` (the name is `journalctl` exactly, so no quote, `|`, `>` or `2>&1` in that command line; filter locally) |
 
 Assumptions about the run, which must not be changed by the watcher: the strategy reports latency
-every 30 minutes (`--report-interval-seconds=1800`, so windows compare across nights), and Osaka
-runs the demo environment while Tokyo runs live; read each host's `strategy.toml` for the
-exact topic set (Tokyo includes `AGGREGATE_TRADE` and AAPL/MSFT, demo does not).
+every 30 minutes (the window length is its `celestia_report_interval_seconds = 1800` in
+`strategy.toml`, so windows compare across nights), and Osaka runs the demo environment while
+Tokyo runs live; read each host's `strategy.toml` for the exact topic set (Tokyo includes
+`AGGREGATE_TRADE` and AAPL/MSFT, demo does not).
 
 When a full read-only shell is available, patrol **every hour**, scheduled with DSH's scheduler
 (`this_session`, `FREQ=HOURLY;INTERVAL=1`), not with cron, so the reports arrive in the
@@ -262,8 +263,8 @@ checked on every patrol as well as liveness:
 - Provider latency (`provider_write_time_nanoseconds - provider_receive_time_nanoseconds`) is
   never negative, and a snapshot's exchange time is not in the future.
 - Phanes' Celestia samples are the only view of the hosts' own process tables from that side, and
-  they arrive every `process_metrics_interval_seconds` (30 min), not every minute, so "no new
-  journal line" between two patrols usually means "no sample was due": report each reporter's last
+  they arrive every configured reporting interval (30 min on the hosts), not every minute, so
+  "no new journal line" between two patrols usually means "no sample was due": report each reporter's last
   sample age and the next one instead. On every sample check that `taken at` is at most a few
   seconds before the receipt time (a large lag means the Outbox resent after a reconnect), that
   `memory anon + file + shmem` matches the host's `VmRSS` for the same pid (a mismatch means the

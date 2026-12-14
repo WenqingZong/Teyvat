@@ -46,14 +46,9 @@ async fn main() -> ExitCode {
         config.celestia_client_config.clone(),
         PROCESS_NAME.to_owned(),
     );
-    let process_metrics_interval =
-        Duration::from_secs(config.process_metrics_interval_seconds.get());
-    let (_sample_sender, reporter) = spawn_reporting(
-        &Handle::current(),
-        reporter_config,
-        process_metrics_interval,
-        None,
-    );
+    let reporting_interval = Duration::from_secs(config.celestia_report_interval_seconds.get());
+    let (_sample_sender, reporter) =
+        spawn_reporting(&Handle::current(), reporter_config, reporting_interval);
     // The reporter stops on SIGINT or SIGTERM once it has told Phanes why; the provider stops with it.
     select! {
         run_result = run(config) => run_result.unwrap_or_else(|error| fatal(error)),

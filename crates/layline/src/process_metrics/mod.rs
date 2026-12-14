@@ -30,15 +30,15 @@ use process_reader::{ProcessReading, read as read_process};
 const CPU_TICKS_PER_SECOND: f32 = 100.0;
 const PERCENT: f32 = 100.0;
 const KIBIBYTES_PER_MEBIBYTE: f32 = 1024.0;
-/// Explains the numbers of each thread in a [`ProcessSample::format_threads`] line.
+/// Explains the numbers of each thread in a [`ProcessMetrics::format_threads`] line.
 pub const THREAD_METRICS_LEGEND: &str = "cpu, voluntary/involuntary context switches per second";
 
-/// Logs a [`ProcessSample`] every `interval`, the first one `interval` after the start, and hands
+/// Logs a [`ProcessMetrics`] every `interval`, the first one `interval` after the start, and hands
 /// each to `sample_sender_option` when there is one, converted with `From` so a reporter can carry
 /// other samples on the same channel. Never returns. It never stops the process: a sample it cannot
 /// read is skipped with a warning, and it never waits for the receiver, dropping a sample the
 /// receiver has no room for.
-pub async fn run_process_monitor<Reported: From<ProcessSample> + Send + 'static>(
+pub async fn run_process_monitor<Reported: From<ProcessMetrics> + Send + 'static>(
     interval: Duration,
     sample_sender_option: Option<Sender<Reported>>,
 ) {
@@ -57,17 +57,17 @@ pub async fn run_process_monitor<Reported: From<ProcessSample> + Send + 'static>
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        let sample = match sampler.sample() {
-            Ok(Some(sample)) => sample,
+        let metrics = match sampler.sample() {
+            Ok(Some(metrics)) => metrics,
             Ok(None) => continue,
             Err(error) => {
                 warn!("cannot sample process metrics: {error:#}");
                 continue;
             }
         };
-        log_sample(&sample);
+        log_metrics(&metrics);
         if let Some(sample_sender) = &sample_sender_option {
-            match sample_sender.try_send(sample.into()) {
+            match sample_sender.try_send(metrics.into()) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
                     warn!(
@@ -82,10 +82,9 @@ pub async fn run_process_monitor<Reported: From<ProcessSample> + Send + 'static>
     }
 }
 
-// AI TODO: 同理, 这个方法改名, 叫log metrics
-fn log_sample(sample: &ProcessSample) {
-    info!("process metrics: {sample}");
-    let threads = sample.format_threads();
+fn log_metrics(metrics: &ProcessMetrics) {
+    info!("process metrics: {metrics}");
+    let threads = metrics.format_threads();
     info!("thread metrics ({THREAD_METRICS_LEGEND}): {threads}");
 }
 
@@ -93,7 +92,7 @@ fn log_sample(sample: &ProcessSample) {
 /// Rates are `f32`: seven significant digits are plenty for monitoring, at half the size on the wire.
 /// Times are whole numbers in the units ClickHouse stores them in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProcessSample {
+pub struct ProcessMetrics {
     /// When the reading finished, in seconds since the Unix epoch (UTC): a ClickHouse `DateTime`.
     pub timestamp_seconds: NonZeroU32,
     /// 100.0 means one full core.
@@ -120,7 +119,7 @@ pub struct ThreadSample {
     pub involuntary_context_switches_per_second: f32,
 }
 
-impl ProcessSample {
+impl ProcessMetrics {
     /// Every thread on one line, separated by `; `; [`THREAD_METRICS_LEGEND`] explains the numbers.
     pub fn format_threads(&self) -> String {
         self.threads
@@ -131,7 +130,7 @@ impl ProcessSample {
     }
 }
 
-impl Display for ProcessSample {
+impl Display for ProcessMetrics {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
         let cpu_percent = self.cpu_percent;
         let anonymous_mebibytes = self.memory.anonymous_kibibytes as f32 / KIBIBYTES_PER_MEBIBYTE;
@@ -174,7 +173,7 @@ struct ProcessSampler {
 }
 
 impl ProcessSampler {
-    fn sample(&mut self) -> Result<Option<ProcessSample>> {
+    fn sample(&mut self) -> Result<Option<ProcessMetrics>> {
         let reading = read_process()?;
         let sampling_duration = reading.taken_at.elapsed();
         let timestamp_seconds = get_current_timestamp_seconds();
@@ -200,7 +199,7 @@ fn compute_sample(
     current: &ProcessReading,
     timestamp_seconds: NonZeroU32,
     sampling_duration: Duration,
-) -> ProcessSample {
+) -> ProcessMetrics {
     let elapsed_seconds = current
         .taken_at
         .duration_since(previous.taken_at)
@@ -255,7 +254,7 @@ fn compute_sample(
         );
     }
 
-    ProcessSample {
+    ProcessMetrics {
         timestamp_seconds,
         cpu_percent: cpu_percent(current.cpu_ticks.saturating_sub(previous.cpu_ticks)),
         memory: current.memory,
@@ -370,7 +369,7 @@ mod tests {
             Duration::from_micros(80),
         );
         assert_eq!(
-            ProcessSample {
+            ProcessMetrics {
                 timestamp_seconds: TIMESTAMP_SECONDS,
                 cpu_percent: 150.0,
                 memory: current.memory,
@@ -432,7 +431,7 @@ mod tests {
 
     #[test]
     fn samples_display_on_one_line_each() {
-        let sample = ProcessSample {
+        let sample = ProcessMetrics {
             timestamp_seconds: TIMESTAMP_SECONDS,
             cpu_percent: 99.84,
             memory: MemoryUsage {
@@ -515,7 +514,7 @@ mod tests {
         /// Samples the receiver has no room for are dropped, and a gone receiver stops nothing.
         #[tokio::test]
         async fn monitor_hands_on_samples_without_waiting() {
-            let (sample_sender, mut sample_receiver) = channel::<ProcessSample>(1);
+            let (sample_sender, mut sample_receiver) = channel::<ProcessMetrics>(1);
             let monitor = spawn(run_process_monitor(MONITOR_INTERVAL, Some(sample_sender)));
             // Several samples arrive meanwhile; the channel holds one and the rest are dropped.
             sleep(MONITOR_INTERVAL * 5).await;
@@ -534,7 +533,10 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_without_a_receiver_keeps_running() {
-        let monitor = spawn(run_process_monitor::<ProcessSample>(MONITOR_INTERVAL, None));
+        let monitor = spawn(run_process_monitor::<ProcessMetrics>(
+            MONITOR_INTERVAL,
+            None,
+        ));
         sleep(MONITOR_INTERVAL * 3).await;
         assert!(!monitor.is_finished());
     }

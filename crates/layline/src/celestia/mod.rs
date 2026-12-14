@@ -8,6 +8,7 @@
 //! process runs.
 
 pub mod client;
+pub mod latency;
 
 use postcard::{Error as PostcardError, from_bytes, to_stdvec};
 use secrecy::{ExposeSecret, SecretBox};
@@ -15,11 +16,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snow::{Error as NoiseError, HandshakeState, TransportState};
 
-use crate::latency::LatencyReport;
+use self::latency::LatencyReport;
 use crate::noise::{
     SecretBuffer, StaticKey, build_initiator, build_responder, decrypt, encrypt, read_first_message,
 };
-use crate::process_metrics::ProcessSample;
+use crate::process_metrics::ProcessMetrics;
 
 /// Mixed into the handshake hash, so Gnosis messages can't open a Celestia session.
 pub const CELESTIA_PROLOGUE: &[u8] = b"celestia";
@@ -37,13 +38,12 @@ pub struct Hello {
 /// latency report. Both belong to the process named by [`Hello`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Sample {
-    // AI TODO: 这里同样存在命名问题, ProcessSample这个名字不行, 有歧义, 改成ProcessMetrics吧.
-    Process(ProcessSample),
+    Process(ProcessMetrics),
     Latency(LatencyReport),
 }
 
-impl From<ProcessSample> for Sample {
-    fn from(sample: ProcessSample) -> Self {
+impl From<ProcessMetrics> for Sample {
+    fn from(sample: ProcessMetrics) -> Self {
         Self::Process(sample)
     }
 }
@@ -167,7 +167,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::gnosis::{GnosisId, Initiator as GnosisInitiator, Request};
-    use crate::testing::{test_keypair, test_latency_report, test_process_sample};
+    use crate::testing::{test_keypair, test_latency_report, test_process_metrics};
     use crate::time::get_current_timestamp_nanoseconds;
 
     const PROCESS_NAME: &str = "market_data_provider";
@@ -208,7 +208,7 @@ mod tests {
         let batch = Batch {
             sequence: 7,
             samples: vec![
-                test_process_sample().into(),
+                test_process_metrics().into(),
                 Sample::Latency(test_latency_report()),
             ],
         };
