@@ -152,42 +152,47 @@ the module cycle, import grouping and format string checks, tests and coverage w
 
 ## Nightly test (read-only)
 
-The nightly test belongs to the user: they start `market_data_provider` and `dummy_strategy`
-themselves, normally inside a tmux session on each trading host, and they own the processes'
-lifecycle. Our job is to watch the logs and report; nothing else.
+The nightly test belongs to the user, who owns the services' lifecycle. Our job is to watch the
+logs and report; nothing else.
 
 **Read-only, without exception.** While a nightly test runs, never stop, start, restart or kill a
 service, never edit a config, never build or copy a binary on a host, and never touch the rings
-under `/dev/shm`. Only read-only SSH commands are allowed on the hosts: `ps`, `pgrep`, `curl`,
-`grep`, `tail`, `free`, `df`, `sed` and, on RedmiBook, `journalctl -u phanes` without `--vacuum*`,
-`--rotate` or `--flush`. `pkill`, `systemctl`, `setsid`, `scp`, `cargo`, `journalctl --vacuum*`
-and anything like `install_teyvat` are off limits there. A missing or stopped process is
-**reported, never restarted**: only the user restarts it, from their own tmux session. The
-read-only rule covers the whole session the patrol runs in, not only the hosts: do not edit
-repository files either (this section, `plan/` entries and scheduled-task prompts included) while
-a test runs; propose the change in the report and apply it once the user ends the test. The one
-exception is `.nightly_test/`, the AI tooling directory described below: it is gitignored, never
-reaches a host and is meant to be improved mid-test.
+under `/dev/shm`. On a host reached with a full read-only shell, only these SSH commands are
+allowed: `ps`, `pgrep`, `curl`, `grep`, `tail`, `free`, `df`, `sed` and, on RedmiBook,
+`journalctl -u phanes` without `--vacuum*`, `--rotate` or `--flush`. `pkill`, `systemctl`,
+`setsid`, `scp`, `cargo`, `journalctl --vacuum*` and anything like `install_teyvat` are off
+limits there. A missing or stopped process is **reported, never restarted**: only the user
+restarts it. The read-only rule covers the whole session the patrol runs in, not only the hosts:
+do not edit repository files either (this section, `plan/` entries and scheduled-task prompts
+included) while a test runs; propose the change in the report and apply it once the user ends the
+test. The one exception is `.nightly_test/`, the AI tooling directory described below: it is
+gitignored, never reaches a host and is meant to be improved mid-test.
 
-Hosts and paths (SSH aliases `Osaka`, `Tokyo`, `RedmiBook` exist locally). `ssh` needs
+The `Osaka` and `Tokyo` aliases are the restricted `readonly` log accounts described in
+[`deploy/readonly-log-access.md`](deploy/readonly-log-access.md). They expose only `list`,
+`<service>`, `<service> tail -n <N>` and `<service> tail -f`, so the process, HTTP and resource
+commands in the nightly test cannot run through them. Do not attempt to bypass the account;
+report those checks as unavailable. The patrol tool needs those reads, so it cannot run against
+these log-only aliases either.
+
+Hosts (SSH aliases `Osaka`, `Tokyo`, `RedmiBook` exist locally). `ssh` needs
 `-F ~/.ssh/config` locally: the system `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` is not
 readable by the agent, and without the flag every `ssh` fails with "Bad owner or permissions".
 
-| Host | Role | Services and logs |
+| Host | Role | Access |
 |---|---|---|
-| `Osaka` | demo environment | `/home/ubuntu/Services/MarketDataProvider/market_data_provider.log`, `/home/ubuntu/Services/DummyStrategy/strategy.log` |
-| `Tokyo` | live environment | `/home/ubuntu/Services/MarketDataProvider/market_data_provider.log`, `/home/ubuntu/Services/DummyStrategy/dummy_strategy.log` |
+| `Osaka` | demo environment | `readonly` log account |
+| `Tokyo` | live environment | `readonly` log account |
 | `RedmiBook` | Phanes (control centre) | `journalctl --namespace=phanes -u phanes`, reached as the read-only account: `ssh -F ~/.ssh/config RedmiBook journalctl ...` (the name is `journalctl` exactly, so no quote, `|`, `>` or `2>&1` in that command line; filter locally) |
-
-The old `dummy_strategy.log` in Osaka's `DummyStrategy/` is a 11-23 leftover: read `strategy.log`.
 
 Assumptions about the run, which must not be changed by the watcher: the strategy reports latency
 every 30 minutes (`--report-interval-seconds=1800`, so windows compare across nights), and Osaka
 runs the demo environment while Tokyo runs live; read each host's `strategy.toml` for the
 exact topic set (Tokyo includes `AGGREGATE_TRADE` and AAPL/MSFT, demo does not).
 
-Patrol **every hour**, scheduled with DSH's scheduler (`this_session`, `FREQ=HOURLY;INTERVAL=1`),
-not with cron, so the reports arrive in the conversation. A patrol is one command:
+When a full read-only shell is available, patrol **every hour**, scheduled with DSH's scheduler
+(`this_session`, `FREQ=HOURLY;INTERVAL=1`), not with cron, so the reports arrive in the
+conversation. A patrol is one command:
 
 ```bash
 python3 .nightly_test/patrol.py --name nightly --save
@@ -204,16 +209,17 @@ deployed or imported by the crates, and its `README.md` documents the tools. Kee
 change it freely during a test (it is the one exception to "do not edit repository files while a
 test runs", because nothing there reaches a host), run `python3 .nightly_test/selftest.py` after
 changing a rule, and add a fixture for every new judgement. When the tool cannot read something,
-do the same read by hand with:
+the read by hand is:
 
 ```bash
-ssh -F ~/.ssh/config <host> 'pgrep -af "^\./market_data_provider --config"; pgrep -af "^\./dummy_strategy --config";
-  curl -s --max-time 3 http://127.0.0.1:6666/health; echo;
-  grep -acE "(WARN|ERROR)" ~/Services/*/*.log;
-  tail -c 4000 ~/Services/MarketDataProvider/market_data_provider.log;
-  tail -c 4000 ~/Services/DummyStrategy/<strategy.log|dummy_strategy.log>'
+ssh -F ~/.ssh/config <host> list
+ssh -F ~/.ssh/config <host> 'market_data_provider tail -n 5000'
+ssh -F ~/.ssh/config <host> 'dummy_strategy tail -n 5000'
 ssh -F ~/.ssh/config RedmiBook journalctl --namespace=phanes -u phanes --no-hostname -n 400
 ```
+
+The process, `/health`, `/subscribed`, `free` and `df` reads need a full read-only shell and cannot
+be done through the log-only aliases.
 
 The logs carry ANSI colour, every data snapshot line starts with a two-space ` INFO` field, and
 the `DEBUG` in testnet symbols (`BTCUSDT_DEBUG`) contains `ERROR` as a substring: strip colour with
@@ -221,7 +227,11 @@ the `DEBUG` in testnet symbols (`BTCUSDT_DEBUG`) contains `ERROR` as a substring
 with `grep -c " ERROR"`.
 
 The strategy logs one snapshot of each topic per minute (`src/bin/dummy_strategy.rs`, `INFO
-{topic}: {data:?}`), so data correctness is checked on every patrol as well as liveness:
+{topic}: {data:?}`) **only in a debug build**; a release build reports to Celestia and refuses to
+print market data, and the hosts run release. So during a latency run the checks below have no
+strategy log to work from: they apply only while a debug build runs somewhere, and a release run
+having no snapshot lines is the design, not a fault. When they do apply, data correctness is
+checked on every patrol as well as liveness:
 
 - Every topic in `/subscribed` appears in the strategy log with all four message types
   (`Bbo`, `Trade`, `AggregateTrade`, `OrderBook`); a topic that only has some of them is either

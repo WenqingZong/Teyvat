@@ -23,7 +23,7 @@ use layline::bark::Notifier;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::logging::init_tracing;
 use layline::noise::{encode_key, generate_keypair};
-use layline::process_metrics::run_process_monitor;
+use layline::process_metrics::{ProcessSample, run_process_monitor};
 use layline::shutdown::shutdown_signal;
 use phanes::celestia::server::CelestiaState;
 use phanes::client_filter::{CLIENT_IP_HEADER, ClientFilter};
@@ -143,7 +143,10 @@ async fn supervise(config_path: &Path) -> ExitCode {
     // After the hook, so a panicking monitor is reported like any other panic.
     let process_metrics_interval =
         Duration::from_secs(config.process_metrics_interval_seconds.get());
-    spawn(run_process_monitor(process_metrics_interval, None));
+    spawn(run_process_monitor::<ProcessSample>(
+        process_metrics_interval,
+        None,
+    ));
 
     let mut service = spawn(run_service(config, Arc::clone(&notifier)));
     let crash_reason = tokio::select! {

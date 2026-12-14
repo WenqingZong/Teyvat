@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::select;
-use tokio::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -21,17 +21,18 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{info, warn};
 use url::{ParseError, Url};
 
-use super::{Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Initiator, Session};
+use super::{Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Initiator, Sample, Session};
 use crate::backoff::exponential_backoff;
 use crate::config::LogUrl;
 use crate::noise::{StaticKey, deserialize_key};
-use crate::process_metrics::{ProcessSample, run_process_monitor};
+use crate::process_metrics::run_process_monitor;
 use crate::shutdown::{ShutdownSignal, shutdown_signal};
 use crate::time::since_unix_epoch;
 
-/// The reporter takes each sample as it arrives, so the channel from the monitor needs no room for
-/// more; samples wait in the outbox instead.
-const SAMPLE_CHANNEL_CAPACITY: usize = 1;
+/// The reporter takes each sample as it arrives, so the channel from the monitor needs little room;
+/// samples wait in the outbox instead. Latency reports share the channel, so the monitor's samples
+/// must not find it full whenever a report is in flight.
+const SAMPLE_CHANNEL_CAPACITY: usize = 4;
 /// How much reporting the outbox holds while Phanes does not acknowledge it; beyond that the oldest
 /// batch is dropped.
 const BUFFERED_DURATION: Duration = Duration::from_secs(3600);
@@ -126,20 +127,36 @@ impl ReporterConfig {
 }
 
 /// Starts the process monitor and the Celestia reporter on `runtime`, wired through the sample
-/// channel. Returns the reporter's handle so a caller can wait for its final flush.
+/// channel. `latency_interval_option` is how often the caller sends latency reports, if it sends
+/// any: it only sizes the outbox, so an hour of both kinds of sample stays buffered. Returns a
+/// sender for those reports, and the reporter's handle so a caller can wait for its final flush.
 pub fn spawn_reporting(
     runtime: &Handle,
     config: ReporterConfig,
     sample_interval: Duration,
-) -> JoinHandle<()> {
+    // AI TODO: 如我在聊天里和你说的, 这里存在过度复杂化, 从设计需求那里开始就过度复杂了. Celestia client应该只需要一个参数来调节汇报间隔, 进程计算资源监控和latency监控都用这一个同样的参数, 这样子的话,
+    // 代码的逻辑和实现应该能简化非常多.
+    latency_interval_option: Option<Duration>,
+) -> (Sender<Sample>, JoinHandle<()>) {
     let (sample_sender, sample_receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
-    runtime.spawn(run_process_monitor(sample_interval, Some(sample_sender)));
-    runtime.spawn(run_celestia_reporter(
-        config,
+    let buffered_batches =
+        buffered_batches(sample_interval) + latency_interval_option.map_or(0, buffered_batches);
+    runtime.spawn(run_process_monitor(
         sample_interval,
+        Some(sample_sender.clone()),
+    ));
+    let reporter = runtime.spawn(run_celestia_reporter(
+        config,
+        buffered_batches,
         sample_receiver,
         shutdown_signal(),
-    ))
+    ));
+    (sample_sender, reporter)
+}
+
+/// How many batches a source sending one sample every `interval` fills in `BUFFERED_DURATION`.
+fn buffered_batches(interval: Duration) -> usize {
+    (BUFFERED_DURATION.as_secs_f64() / interval.as_secs_f64()).ceil() as usize
 }
 
 /// An established connection: the socket and its Noise session.
@@ -148,19 +165,18 @@ struct Connection {
     session: Session,
 }
 
-/// Reports every sample from `sample_receiver`, which arrive one every `sample_interval`. Returns
-/// once `shutdown_future` resolves, after closing the connection with the signal as the reason so Phanes
-/// knows the stop was intended, or once every sample sender is gone. It never stops the process
-/// on its own: a failed connection is logged and retried with exponential backoff, and samples
-/// keep going into the outbox meanwhile.
+/// Reports every sample from `sample_receiver`, which arrive whenever their sources produce them;
+/// `buffered_batches` is how many batches the outbox holds, i.e. an hour of samples from every
+/// source. Returns once `shutdown_future` resolves, after closing the connection with the signal as
+/// the reason so Phanes knows the stop was intended, or once every sample sender is gone. It never
+/// stops the process on its own: a failed connection is logged and retried with exponential
+/// backoff, and samples keep going into the outbox meanwhile.
 pub async fn run_celestia_reporter(
     config: ReporterConfig,
-    sample_interval: Duration,
-    mut sample_receiver: Receiver<ProcessSample>,
+    buffered_batches: usize,
+    mut sample_receiver: Receiver<Sample>,
     shutdown_future: impl Future<Output = ShutdownSignal>,
 ) {
-    let buffered_batches =
-        (BUFFERED_DURATION.as_secs_f64() / sample_interval.as_secs_f64()).ceil() as usize;
     // Seeding from the clock in milliseconds keeps sequences increasing across restarts.
     let first_sequence =
         u64::try_from(since_unix_epoch().as_millis()).expect("milliseconds since 1970 fit in u64");
@@ -234,7 +250,7 @@ pub async fn run_celestia_reporter(
 /// `shutdown_watcher` resolves.
 async fn take_samples_while<Output>(
     future: impl Future<Output = Output>,
-    sample_receiver: &mut Receiver<ProcessSample>,
+    sample_receiver: &mut Receiver<Sample>,
     outbox: &mut Outbox,
     mut shutdown_watcher: Pin<&mut impl Future<Output = ShutdownSignal>>,
 ) -> Option<Output> {
@@ -267,7 +283,7 @@ impl Outbox {
         }
     }
 
-    pub fn push(&mut self, samples: Vec<ProcessSample>) -> &Batch {
+    pub fn push(&mut self, samples: Vec<Sample>) -> &Batch {
         if self.pending.len() >= self.capacity
             && let Some(dropped) = self.pending.pop_front()
         {
@@ -342,7 +358,7 @@ async fn connect(
 async fn exchange_batches(
     connection: Connection,
     outbox: &mut Outbox,
-    sample_receiver: &mut Receiver<ProcessSample>,
+    sample_receiver: &mut Receiver<Sample>,
     mut shutdown_watcher: Pin<&mut impl Future<Output = ShutdownSignal>>,
 ) -> Result<(), ClientError> {
     let Connection {
@@ -476,10 +492,12 @@ mod tests {
 
     use super::*;
     use crate::celestia::{Accepted, Responder};
-    use crate::testing::{test_keypair, test_process_sample};
+    use crate::testing::{test_keypair, test_latency_report, test_process_sample};
 
     const PROCESS_NAME: &str = "celestia_test";
     const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+    /// More than the test ever buffers, so the outbox never drops a batch.
+    const BUFFERED_BATCHES: usize = 10;
     /// Below `DRAIN_TIMEOUT`, so stopping in time means every sample was acknowledged.
     const REPORTER_STOP_WAIT: Duration = Duration::from_secs(3);
     /// Any 32 bytes, base64-encoded, make a valid X25519 key for parsing.
@@ -656,14 +674,16 @@ mod tests {
         let (url, client_private_key, celestia_public_key, mut close_reason_receiver) =
             celestia_server().await;
         let mut outbox = Outbox::new(10, 100);
-        outbox.push(vec![test_process_sample()]);
+        outbox.push(vec![test_process_sample().into()]);
         let (sender, mut receiver) = channel(8);
-        for _ in 0..2 {
-            sender
-                .send(test_process_sample())
-                .await
-                .expect("sample is queued");
-        }
+        sender
+            .send(test_process_sample().into())
+            .await
+            .expect("sample is queued");
+        sender
+            .send(Sample::Latency(test_latency_report()))
+            .await
+            .expect("report is queued");
         drop(sender);
 
         let connection = connect_to(&client_config(url, client_private_key, celestia_public_key))
@@ -729,7 +749,7 @@ mod tests {
         let monitor = spawn(async move {
             for _ in 0..3 {
                 monitor_sender
-                    .send(test_process_sample())
+                    .send(test_process_sample().into())
                     .await
                     .expect("the reporter takes samples");
             }
@@ -758,13 +778,13 @@ mod tests {
         let (sender, receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
         let reporter = spawn(run_celestia_reporter(
             reporter_config(client_config(url, client_private_key, celestia_public_key)),
-            SAMPLE_INTERVAL,
+            BUFFERED_BATCHES,
             receiver,
             pending(),
         ));
         for _ in 0..3 {
             sender
-                .send(test_process_sample())
+                .send(test_process_sample().into())
                 .await
                 .expect("the reporter takes samples");
         }
@@ -780,15 +800,18 @@ mod tests {
         let (sender, receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
         let reporter = spawn(run_celestia_reporter(
             reporter_config(unreachable_client_config()),
-            SAMPLE_INTERVAL,
+            BUFFERED_BATCHES,
             receiver,
             pending(),
         ));
         for _ in 0..3 {
-            timeout(REPORTER_STOP_WAIT, sender.send(test_process_sample()))
-                .await
-                .expect("the reporter takes a sample at once")
-                .expect("the reporter is running");
+            timeout(
+                REPORTER_STOP_WAIT,
+                sender.send(test_process_sample().into()),
+            )
+            .await
+            .expect("the reporter takes a sample at once")
+            .expect("the reporter is running");
         }
         assert!(!reporter.is_finished());
         drop(sender);
@@ -804,7 +827,7 @@ mod tests {
         let (_sender, receiver) = channel(SAMPLE_CHANNEL_CAPACITY);
         let reporter = run_celestia_reporter(
             reporter_config(unreachable_client_config()),
-            SAMPLE_INTERVAL,
+            BUFFERED_BATCHES,
             receiver,
             ready(ShutdownSignal::Interrupt),
         );
@@ -826,7 +849,7 @@ mod tests {
         let mut outbox = Outbox::new(100, 10);
         assert!(outbox.is_empty());
         for _ in 0..3 {
-            outbox.push(vec![test_process_sample()]);
+            outbox.push(vec![test_process_sample().into()]);
         }
         assert_eq!(sequences(&outbox), [100, 101, 102]);
         outbox.acknowledge(101);
@@ -839,7 +862,7 @@ mod tests {
     fn full_outbox_drops_oldest() {
         let mut outbox = Outbox::new(0, 2);
         for _ in 0..3 {
-            outbox.push(vec![test_process_sample()]);
+            outbox.push(vec![test_process_sample().into()]);
         }
         assert_eq!(sequences(&outbox), [1, 2]);
     }

@@ -8,6 +8,7 @@ pub mod celestia;
 pub mod config;
 pub mod gnosis;
 pub mod http;
+pub mod latency;
 pub mod logging;
 pub mod noise;
 pub mod process_metrics;

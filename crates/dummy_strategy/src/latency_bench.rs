@@ -7,17 +7,19 @@ use std::time::Duration;
 
 use hdrhistogram::Histogram;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
 use crate::strategy::Strategy;
-use layline::build::GIT_COMMIT_HASH;
-use layline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
+use layline::celestia::Sample;
+// AI TODO: 我现在感觉, 这三个struc的明明太迷惑了, 如果读者只读这三个struct名称的话, 会很容易觉得是多余的过度复杂化. 我就得, 一个更好的命名方式应该是
+// LatecyPercentiles改为Percentiles, LatencyPercentilesReport改为LatencyPercentiles, LatencyReport命名保持不变.
+use layline::latency::{LatencyPercentiles, LatencyPercentilesReport, LatencyReport};
+use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{MarketData, RingKey};
 
-const NANOSECONDS_PER_MICROSECOND: f64 = 1_000.0;
 /// Three figures keep the relative error under 0.1 %, far below what a report needs. The count array
 /// grows with `2 * 10^figures`, so each extra figure multiplies the memory by ten: five figures cost
 /// 2 MiB per histogram before recording anything, three cost 200 KiB.
@@ -145,31 +147,6 @@ fn histogram() -> Histogram<u64> {
     .expect("the bounds and the figure count are valid")
 }
 
-/// What one window reports for one ring: `provider`, `transport` and `parse` are measured once per
-/// message; `internal` is their sum.
-#[derive(Debug, Eq, PartialEq)]
-pub struct LatencyPercentilesReport {
-    pub sample_count: u64,
-    pub provider: LatencyPercentiles,
-    pub transport: LatencyPercentiles,
-    pub internal: LatencyPercentiles,
-    pub parse: LatencyPercentiles,
-    /// How long after the venue's event time the provider read the message, for BBO only. The
-    /// difference includes the clock offset between the venue and this machine, so it is an
-    /// observed value, not a pure network round trip. `None` when there were no usable BBO exchange
-    /// times, or when any of them was negative.
-    pub network: Option<LatencyPercentiles>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct LatencyPercentiles {
-    pub p50: u64,
-    pub p90: u64,
-    pub p99: u64,
-    pub p999: u64,
-    pub max: u64,
-}
-
 /// One window's raw histograms, delivered to the reporter; the histograms are converted to plain
 /// numbers there, off the polling thread. This is not the Celestia payload: `LatencyReport` is.
 struct Record {
@@ -178,73 +155,10 @@ struct Record {
     samples: HashMap<RingKey, LatencySamples>,
 }
 
-/// The structured latency data of one window. This is the shape that is later handed to Celestia;
-/// printing it and sending it share it, so the two views cannot drift apart.
-#[derive(Debug, Eq, PartialEq)]
-pub struct LatencyReport {
-    pub commit_hash: String,
-    pub window_start_nanoseconds: NonZeroU64,
-    pub window_end_nanoseconds: NonZeroU64,
-    /// One entry per ring that received at least one measured message. A ring with no samples in
-    /// this window is absent rather than reported with empty percentiles.
-    pub latencies: HashMap<RingKey, LatencyPercentilesReport>,
-}
-
-impl LatencyReport {
-    /// One header and one line per ring, in microseconds, sorted by ring name.
-    pub fn format_lines(&self) -> Vec<String> {
-        let duration_nanoseconds = self
-            .window_end_nanoseconds
-            .get()
-            .saturating_sub(self.window_start_nanoseconds.get());
-        let duration_seconds = duration_nanoseconds as f64 / NANOSECONDS_PER_SECOND as f64;
-        let commit_hash = &self.commit_hash;
-        let mut lines = vec![format!(
-            "latency over {duration_seconds:.0} s in µs, p50/p90/p99/p99.9/max; internal = provider + transport; network (BBO only) is venue event -> provider receive, commit {commit_hash}"
-        )];
-        let mut rows: Vec<(&RingKey, &LatencyPercentilesReport)> = self.latencies.iter().collect();
-        rows.sort_by_key(|(ring_key, _)| ring_key.to_string());
-        for (ring_key, report) in rows {
-            let ring_key = ring_key.to_string();
-            let sample_count = report.sample_count;
-            let provider = format_latency_percentiles(&report.provider);
-            let transport = format_latency_percentiles(&report.transport);
-            let internal = format_latency_percentiles(&report.internal);
-            let parse = format_latency_percentiles(&report.parse);
-            let network = report
-                .network
-                .as_ref()
-                .map(format_latency_percentiles)
-                .unwrap_or_else(|| "-".to_owned());
-            lines.push(format!(
-                "{ring_key} n={sample_count} | provider {provider} | transport {transport} | internal {internal} | parse {parse} | network {network}"
-            ));
-        }
-        if self.latencies.is_empty() {
-            lines.push("no samples".to_owned());
-        }
-        lines
-    }
-}
-
-fn format_latency_percentiles(percentiles: &LatencyPercentiles) -> String {
-    let p50 = microseconds(percentiles.p50);
-    let p90 = microseconds(percentiles.p90);
-    let p99 = microseconds(percentiles.p99);
-    let p999 = microseconds(percentiles.p999);
-    let max = microseconds(percentiles.max);
-    //
-    format!("{p50}/{p90}/{p99}/{p999}/{max}")
-}
-
-fn microseconds(nanoseconds: u64) -> String {
-    format!("{:.2}", nanoseconds as f64 / NANOSECONDS_PER_MICROSECOND)
-}
-
 /// Records latencies per message and hands each window to the reporter, a task off the hot path
-/// that formats and prints it; the reading thread only records, so measuring does not delay the
-/// messages measured. A timer closes the window even when no message arrives, so a quiet ring still
-/// produces a window rather than stretching the previous one.
+/// that builds the report, prints it and sends it to Phanes; the reading thread only records, so
+/// measuring does not delay the messages measured. A timer closes the window even when no message
+/// arrives, so a quiet ring still produces a window rather than stretching the previous one.
 pub struct LatencyBench {
     window_start_nanoseconds: NonZeroU64,
     samples: HashMap<RingKey, LatencySamples>,
@@ -254,13 +168,17 @@ pub struct LatencyBench {
 }
 
 impl LatencyBench {
-    pub fn new(report_interval: Duration, runtime: &Handle) -> Self {
+    pub fn new(
+        report_interval: Duration,
+        runtime: &Handle,
+        sample_sender_option: Option<Sender<Sample>>,
+    ) -> Self {
         assert!(
             !report_interval.is_zero(),
             "the latency report interval must be greater than zero"
         );
         let (records, receiver) = unbounded_channel();
-        runtime.spawn(run_reporter(receiver));
+        runtime.spawn(run_reporter(receiver, sample_sender_option));
         let flush_requested = Arc::new(AtomicBool::new(false));
         let window_timer = runtime.spawn(run_window_timer(
             report_interval,
@@ -384,11 +302,19 @@ async fn run_window_timer(report_interval: Duration, flush_requested: Arc<Atomic
     }
 }
 
-async fn run_reporter(mut records: UnboundedReceiver<Record>) {
+async fn run_reporter(
+    mut records: UnboundedReceiver<Record>,
+    sample_sender_option: Option<Sender<Sample>>,
+) {
     while let Some(record) = records.recv().await {
         let report = build_report(record);
         for line in report.format_lines() {
             info!("{line}");
+        }
+        if let Some(sample_sender) = &sample_sender_option
+            && sample_sender.send(Sample::Latency(report)).await.is_err()
+        {
+            warn!("the Celestia reporter stopped; the latency report was not sent");
         }
     }
 }
@@ -403,6 +329,12 @@ fn build_report(record: Record) -> LatencyReport {
         .into_iter()
         .map(|(ring_key, samples)| {
             let sample_count = samples.provider_nanoseconds.len();
+            // A negative count explains a missing network column, so Phanes and the database can
+            // tell clock disagreement from a ring that never had a BBO exchange time.
+            let negative_network_sample_count = samples
+                .network_latency_nanoseconds
+                .as_ref()
+                .map_or(0, NetworkLatencySamples::negative_count);
             let network = samples
                 .network_latency_nanoseconds
                 .as_ref()
@@ -416,16 +348,12 @@ fn build_report(record: Record) -> LatencyReport {
                     internal: latency_percentiles(&samples.internal_nanoseconds),
                     parse: latency_percentiles(&samples.parse_nanoseconds),
                     network,
+                    negative_network_sample_count,
                 },
             )
         })
         .collect();
-    LatencyReport {
-        commit_hash: GIT_COMMIT_HASH.to_owned(),
-        window_start_nanoseconds,
-        window_end_nanoseconds,
-        latencies,
-    }
+    LatencyReport::new(window_start_nanoseconds, window_end_nanoseconds, latencies)
 }
 
 fn latency_percentiles(samples_nanoseconds: &Histogram<u64>) -> LatencyPercentiles {
@@ -463,6 +391,7 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::*;
+    use layline::build::GIT_COMMIT_HASH;
     use layline::testing::{test_kline, test_order_book};
     use layline::types::{
         Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, OrderBook,
@@ -588,7 +517,6 @@ mod tests {
         let single = latency_percentiles(&histogram_from([1_500]));
         assert_eq!(1_500, single.p50);
         assert_eq!(1_500, single.max);
-        assert_eq!("1.50", microseconds(1_500));
     }
 
     #[test]
@@ -737,6 +665,7 @@ mod tests {
             .get(&ring_key(MarketDataType::Bbo))
             .expect("the BBO ring is present");
         assert!(bbo_report.network.is_none());
+        assert_eq!(1, bbo_report.negative_network_sample_count);
     }
 
     #[test]
@@ -751,9 +680,12 @@ mod tests {
         );
     }
 
+    /// A provider that writes before it receives means the wall clock went backwards, which is a
+    /// broken machine, not a sample to skip.
     #[test]
-    fn a_backwards_clock_sample_is_not_recorded() {
-        let (reports, mut receiver) = unbounded_channel();
+    #[should_panic(expected = "the provider writes a message after it receives it")]
+    fn a_backwards_provider_clock_panics() {
+        let (reports, _receiver) = unbounded_channel();
         let mut bench = LatencyBench::with_manual_window(reports);
         let now = now_nanoseconds();
         let backwards_metric = LatencyMetric {
@@ -761,8 +693,6 @@ mod tests {
             provider_write_time_nanoseconds: NonZeroU64::new(1_000).expect("not zero"),
         };
         bench.on_market_data(&bbo(backwards_metric, None), now);
-        let report = close_and_receive(&mut bench, &mut receiver);
-        assert!(report.latencies.is_empty());
     }
 
     #[test]
@@ -777,13 +707,13 @@ mod tests {
 
     #[tokio::test]
     async fn reporter_runs_until_the_bench_is_dropped() {
-        let bench = LatencyBench::new(Duration::from_secs(60), &Handle::current());
+        let bench = LatencyBench::new(Duration::from_secs(60), &Handle::current(), None);
         drop(bench);
     }
 
     #[tokio::test]
     async fn window_timer_requests_a_flush() {
-        let bench = LatencyBench::new(Duration::from_millis(10), &Handle::current());
+        let bench = LatencyBench::new(Duration::from_millis(10), &Handle::current(), None);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(bench.flush_requested());
     }

@@ -48,10 +48,11 @@ async fn main() -> ExitCode {
     );
     let process_metrics_interval =
         Duration::from_secs(config.process_metrics_interval_seconds.get());
-    let reporter = spawn_reporting(
+    let (_sample_sender, reporter) = spawn_reporting(
         &Handle::current(),
         reporter_config,
         process_metrics_interval,
+        None,
     );
     // The reporter stops on SIGINT or SIGTERM once it has told Phanes why; the provider stops with it.
     select! {

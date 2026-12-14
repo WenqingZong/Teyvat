@@ -1,5 +1,6 @@
 //! Fixtures for the tests of every crate, so each test does not spell out the same instrument.
 //! Production code never calls these.
+use std::collections::HashMap;
 use std::fs::{Permissions, set_permissions, write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::PermissionsExt;
@@ -8,6 +9,7 @@ use std::path::Path;
 use rust_decimal::{Decimal, dec};
 use secrecy::SecretBox;
 
+use crate::latency::{LatencyPercentiles, LatencyPercentilesReport, LatencyReport};
 use crate::noise::{StaticKey, generate_keypair};
 use crate::process_metrics::{MemoryUsage, ProcessSample, ThreadSample};
 use crate::time::get_current_timestamp_nanoseconds;
@@ -82,6 +84,43 @@ pub fn test_process_sample() -> ProcessSample {
         ],
         sampling_duration_microseconds: 2000,
     }
+}
+
+/// One window's latency of one ring, with every field set, as a strategy reports it.
+pub fn test_latency_report() -> LatencyReport {
+    let percentiles = LatencyPercentiles {
+        p50: 1_000,
+        p90: 2_000,
+        p99: 3_000,
+        p999: 4_000,
+        max: 5_000,
+    };
+    let ring_key = test_topic(
+        test_instrument(
+            Exchange::Binance,
+            Currency::Btc,
+            Currency::Usdt,
+            UnderlyingType::Perpetual,
+        ),
+        MarketDataType::Bbo,
+    )
+    .ring_key();
+    LatencyReport::new(
+        NonZeroU64::new(1_800_000_000_000_000_000).expect("not zero"),
+        NonZeroU64::new(1_800_000_060_000_000_000).expect("not zero"),
+        HashMap::from([(
+            ring_key,
+            LatencyPercentilesReport {
+                sample_count: 10,
+                provider: percentiles,
+                transport: percentiles,
+                internal: percentiles,
+                parse: percentiles,
+                network: Some(percentiles),
+                negative_network_sample_count: 0,
+            },
+        )]),
+    )
 }
 
 pub fn test_bbo(instrument: Instrument, sequence: u64) -> Bbo {

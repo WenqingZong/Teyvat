@@ -34,12 +34,13 @@ const KIBIBYTES_PER_MEBIBYTE: f32 = 1024.0;
 pub const THREAD_METRICS_LEGEND: &str = "cpu, voluntary/involuntary context switches per second";
 
 /// Logs a [`ProcessSample`] every `interval`, the first one `interval` after the start, and hands
-/// each to `sample_sender_option` when there is one. Never returns. It never stops the process: a
-/// sample it cannot read is skipped with a warning, and it never waits for the receiver, dropping a
-/// sample the receiver has no room for.
-pub async fn run_process_monitor(
+/// each to `sample_sender_option` when there is one, converted with `From` so a reporter can carry
+/// other samples on the same channel. Never returns. It never stops the process: a sample it cannot
+/// read is skipped with a warning, and it never waits for the receiver, dropping a sample the
+/// receiver has no room for.
+pub async fn run_process_monitor<Reported: From<ProcessSample> + Send + 'static>(
     interval: Duration,
-    sample_sender_option: Option<Sender<ProcessSample>>,
+    sample_sender_option: Option<Sender<Reported>>,
 ) {
     // `/proc` and netlink exist only on Linux, and no other platform exposes these counters, so
     // elsewhere the monitor says so once and then stays idle: callers need no platform check, and
@@ -66,7 +67,7 @@ pub async fn run_process_monitor(
         };
         log_sample(&sample);
         if let Some(sample_sender) = &sample_sender_option {
-            match sample_sender.try_send(sample) {
+            match sample_sender.try_send(sample.into()) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
                     warn!(
@@ -81,6 +82,7 @@ pub async fn run_process_monitor(
     }
 }
 
+// AI TODO: 同理, 这个方法改名, 叫log metrics
 fn log_sample(sample: &ProcessSample) {
     info!("process metrics: {sample}");
     let threads = sample.format_threads();
@@ -513,7 +515,7 @@ mod tests {
         /// Samples the receiver has no room for are dropped, and a gone receiver stops nothing.
         #[tokio::test]
         async fn monitor_hands_on_samples_without_waiting() {
-            let (sample_sender, mut sample_receiver) = channel(1);
+            let (sample_sender, mut sample_receiver) = channel::<ProcessSample>(1);
             let monitor = spawn(run_process_monitor(MONITOR_INTERVAL, Some(sample_sender)));
             // Several samples arrive meanwhile; the channel holds one and the rest are dropped.
             sleep(MONITOR_INTERVAL * 5).await;
@@ -532,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_without_a_receiver_keeps_running() {
-        let monitor = spawn(run_process_monitor(MONITOR_INTERVAL, None));
+        let monitor = spawn(run_process_monitor::<ProcessSample>(MONITOR_INTERVAL, None));
         sleep(MONITOR_INTERVAL * 3).await;
         assert!(!monitor.is_finished());
     }

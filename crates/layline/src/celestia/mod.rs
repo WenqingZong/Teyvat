@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snow::{Error as NoiseError, HandshakeState, TransportState};
 
+use crate::latency::LatencyReport;
 use crate::noise::{
     SecretBuffer, StaticKey, build_initiator, build_responder, decrypt, encrypt, read_first_message,
 };
@@ -32,13 +33,28 @@ pub struct Hello {
     pub process_name: String,
 }
 
+/// One observation a reporting process sends: a sample of the process itself, or one window's
+/// latency report. Both belong to the process named by [`Hello`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Sample {
+    // AI TODO: 这里同样存在命名问题, ProcessSample这个名字不行, 有歧义, 改成ProcessMetrics吧.
+    Process(ProcessSample),
+    Latency(LatencyReport),
+}
+
+impl From<ProcessSample> for Sample {
+    fn from(sample: ProcessSample) -> Self {
+        Self::Process(sample)
+    }
+}
+
 /// One reporting process's samples in one batch. Every sample is an observation of the same
-/// process
-/// `sequence` increases across reconnects and restarts, so the server can deduplicate resends.
+/// process; `sequence` increases across reconnects and restarts, so the server can deduplicate
+/// resends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Batch {
     pub sequence: u64,
-    pub samples: Vec<ProcessSample>,
+    pub samples: Vec<Sample>,
 }
 
 /// Every batch up to and including `sequence` has been received.
@@ -151,7 +167,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::gnosis::{GnosisId, Initiator as GnosisInitiator, Request};
-    use crate::testing::{test_keypair, test_process_sample};
+    use crate::testing::{test_keypair, test_latency_report, test_process_sample};
     use crate::time::get_current_timestamp_nanoseconds;
 
     const PROCESS_NAME: &str = "market_data_provider";
@@ -191,7 +207,10 @@ mod tests {
         let (mut client, mut server) = connected_sessions();
         let batch = Batch {
             sequence: 7,
-            samples: vec![test_process_sample()],
+            samples: vec![
+                test_process_sample().into(),
+                Sample::Latency(test_latency_report()),
+            ],
         };
         let ciphertext = client.encrypt(&batch).expect("client encrypts batch");
         assert_eq!(
