@@ -13,14 +13,18 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-dummy_strategy.workspace = true
+clickhouse.workspace = true
 irminsul.workspace = true
 layline.workspace = true
 market_data_provider.workspace = true
 phanes.workspace = true
+strategy.workspace = true
 
 anyhow.workspace = true
 clap.workspace = true
+hdrhistogram.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -32,8 +36,12 @@ layline-testing.workspace = true
 url.workspace = true
 
 [[bin]]
-name = "dummy_strategy"
-path = "src/bin/dummy_strategy.rs"
+name = "latency_analyzer"
+path = "src/bin/latency_analyzer.rs"
+
+[[bin]]
+name = "market_data_recorder"
+path = "src/bin/market_data_recorder.rs"
 
 [[bin]]
 name = "market_data_provider"
@@ -62,12 +70,12 @@ edition = "2024"
 authors = ["Wenqing Zong"]
 
 [workspace.dependencies]
-dummy_strategy = { path = "crates/dummy_strategy" }
 irminsul = { path = "crates/irminsul" }
 layline = { path = "crates/layline" }
 layline-testing = { path = "crates/layline-testing" }
 market_data_provider = { path = "crates/market_data_provider" }
 phanes = { path = "crates/phanes" }
+strategy = { path = "crates/strategy" }
 
 aes = "0.9.3"
 anyhow = "1.0.104"

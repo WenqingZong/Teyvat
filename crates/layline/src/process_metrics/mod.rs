@@ -446,7 +446,7 @@ mod tests {
             tcp_sent_bytes_per_second: 300.0,
             threads: vec![ThreadSample {
                 thread_id: 1234,
-                name: "dummy_strategy".to_owned(),
+                name: "latency_analyzer".to_owned(),
                 cpu_percent: 99.7,
                 voluntary_context_switches_per_second: 0.0,
                 involuntary_context_switches_per_second: 0.3,
@@ -457,7 +457,10 @@ mod tests {
             "cpu 99.8%, memory anon 6.0 MiB / file 9.0 MiB / shmem 16.0 MiB, 1 threads, 12 fds, context switches 2.1/s voluntary / 0.4/s involuntary, tcp received 912 B/s / sent 300 B/s, sampled in 85 µs",
             sample.to_string()
         );
-        assert_eq!("dummy_strategy#1234 99.7% 0.0/0.3", sample.format_threads());
+        assert_eq!(
+            "latency_analyzer#1234 99.7% 0.0/0.3",
+            sample.format_threads()
+        );
     }
 
     /// The counters of this process itself, which only `/proc` and netlink provide.

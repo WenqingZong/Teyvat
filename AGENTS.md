@@ -15,7 +15,7 @@ them all. All other code lives in library crates under `crates/`:
 |---|---|
 | `phanes` | Control centre: Gnosis releases API keys, Celestia receives process metrics and latency reports. |
 | `market_data_provider` | Connects to exchanges and publishes market data to strategies over shared memory. |
-| `dummy_strategy` | Development stand-in strategy and latency bench. |
+| `strategy` | Code every strategy shares: `strategy.toml` config, provider session and the market data callback. |
 | `layline` | LayLine (地脉): the code every other crate shares. |
 | `irminsul` | Irminsul (世界树): ClickHouse client and config shared by services. |
 | `layline-testing` | Dev-only source checks shared by the tests; never a production dependency. |
@@ -142,9 +142,10 @@ the module cycle, import grouping and format string checks, tests and coverage w
   `deny_unknown_fields` key type, defined in that exchange's file
   (`layline/src/gnosis/binance.rs`): Phanes reads them from the `[gnoses]` table of
   `phanes.toml`, so serde checks them at startup. Config parse errors never quote the file.
-- **Config:** each service reads all its config from one chmod 600 TOML file through
+- **Config:** each service reads its config from chmod 600 TOML files through
   `layline::secrets::read_secret_toml`, never from environment variables. Strategies share one
-  format, `strategy.toml`; a strategy's own tuning knobs stay command-line arguments.
+  format, `strategy.toml`; market_data_recorder's ClickHouse connection is a separate file passed
+  with `--irminsul-config`. A strategy's own tuning knobs stay command-line arguments.
 - **Clock source:** wall-clock timestamps come from
   `layline::time::get_current_timestamp_nanoseconds()` (`SystemTime`, `CLOCK_REALTIME`, a
   `NonZeroU64`); hot paths use it as a plain integer and never format dates.

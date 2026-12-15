@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Deploy / redeploy / remove the dummy strategy on the trading host, beside the market data provider.
+# Deploy / redeploy / remove the latency analyzer on the trading host, beside the market data provider.
 #
-#   deploy/dummy_strategy/dummy_strategy.sh install      build and (re)deploy; keeps the existing config,
+#   deploy/latency_analyzer/latency_analyzer.sh install      build and (re)deploy; keeps the existing config,
 #                                                        but copies [celestia_client] from the provider's again
-#   deploy/dummy_strategy/dummy_strategy.sh uninstall    remove everything the strategy put on this machine
-#   deploy/dummy_strategy/dummy_strategy.sh reinstall    uninstall, then install (config back to the example)
+#   deploy/latency_analyzer/latency_analyzer.sh uninstall    remove everything the strategy put on this machine
+#   deploy/latency_analyzer/latency_analyzer.sh reinstall    uninstall, then install (config back to the example)
 #
 # Add --yes to skip the confirmation prompt of uninstall / reinstall.
 # Run as the market data provider's user, from anywhere; sudo is used where needed.
 
-readonly SERVICE=dummy_strategy
-readonly BINARY=/usr/local/bin/dummy_strategy
-readonly CONFIG_DIRECTORY=/etc/dummy_strategy
+readonly SERVICE=latency_analyzer
+readonly BINARY=/usr/local/bin/latency_analyzer
+readonly CONFIG_DIRECTORY=/etc/latency_analyzer
 readonly CONFIG_FILE=$CONFIG_DIRECTORY/strategy.toml
 # How long the strategy must stay up after a restart to count as started.
 readonly STARTUP_CHECK_SECONDS=5

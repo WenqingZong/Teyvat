@@ -1,6 +1,6 @@
 # 部署
 
-本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 只有[说明](grafana/README.md)，Grafana 是手动部署的，不在仓库里保留脚本。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
+本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`latency_analyzer/`、`market_data_recorder/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 只有[说明](grafana/README.md)，Grafana 是手动部署的，不在仓库里保留脚本。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
 
 部署前在目标机器上执行 `uname -r` 确认内核 ≥ 4.2：进程监控从 `tcp_info` 读取 TCP 收发字节数；旧内核服务照常运行，但每个监控间隔打一条 warn，数据缺失。
 
@@ -150,17 +150,17 @@ deploy/market_data_provider/market_data_provider.sh install
 | 彻底删除 | `deploy/market_data_provider/market_data_provider.sh uninstall`（先停掉策略：它会删除 ring 文件） |
 | 从零重装 | `deploy/market_data_provider/market_data_provider.sh reinstall`（**会生成新的 Gnosis 和 Celestia 客户端密钥**；Phanes 要换两个公钥，每个策略都要再 `install` 一次以拷走新的 Celestia 密钥） |
 
-## 5. 占位策略 dummy_strategy（Osaka）
+## 5. 占位策略 latency_analyzer（Osaka）
 
 和行情服务同机、以**同一个用户**部署（它要读行情服务在 `/dev/shm` 里创建的 ring）：
 
 ```bash
-deploy/dummy_strategy/dummy_strategy.sh install
+deploy/latency_analyzer/latency_analyzer.sh install
 ```
 
-脚本会编译 release 二进制、安装 unit，把 `strategy.example.toml` 复制为 `/etc/dummy_strategy/strategy.toml`（600，已有则保留），**每次**都从行情服务的配置拷来 `[celestia_client]`（所以必须先装好、填好行情服务），然后重启并在几秒后确认仍在运行；配置无效时进程退出，日志里有原因。
+脚本会编译 release 二进制、安装 unit，把 `strategy.example.toml` 复制为 `/etc/latency_analyzer/strategy.toml`（600，已有则保留），**每次**都从行情服务的配置拷来 `[celestia_client]`（所以必须先装好、填好行情服务），然后重启并在几秒后确认仍在运行；配置无效时进程退出，日志里有原因。
 
-`strategy.toml` 是所有策略共用的格式，字段见[模板](dummy_strategy/strategy.example.toml)和 [`architecture/dummy_strategy.md`](../architecture/dummy_strategy.md)：
+`strategy.toml` 是所有策略共用的格式，字段见[模板](latency_analyzer/strategy.example.toml)和 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)：
 
 - `strategy_name`：策略名，也是它在 `/dev/shm/market_data_provider/` 下的 ring 目录名；
 - `provider_address`：行情服务的 HTTP 地址，即 `127.0.0.1:<market_data_provider.toml 的 port>`；
@@ -173,8 +173,41 @@ deploy/dummy_strategy/dummy_strategy.sh install
 
 | 场景 | 命令 |
 |---|---|
-| 代码更新后重新部署 | `git pull && deploy/dummy_strategy/dummy_strategy.sh install`（保留配置） |
-| 修改订阅 | 编辑 `/etc/dummy_strategy/strategy.toml`，`sudo systemctl restart dummy_strategy` |
-| 看延迟报告 | `journalctl --namespace=dummy_strategy -u dummy_strategy -f` |
-| 彻底删除 | `deploy/dummy_strategy/dummy_strategy.sh uninstall`（ring 文件属于行情服务，保留） |
-| 从零重装 | `deploy/dummy_strategy/dummy_strategy.sh reinstall`（配置恢复为模板） |
+| 代码更新后重新部署 | `git pull && deploy/latency_analyzer/latency_analyzer.sh install`（保留配置） |
+| 修改订阅 | 编辑 `/etc/latency_analyzer/strategy.toml`，`sudo systemctl restart latency_analyzer` |
+| 看延迟报告 | `journalctl --namespace=latency_analyzer -u latency_analyzer -f` |
+| 彻底删除 | `deploy/latency_analyzer/latency_analyzer.sh uninstall`（ring 文件属于行情服务，保留） |
+| 从零重装 | `deploy/latency_analyzer/latency_analyzer.sh reinstall`（配置恢复为模板） |
+
+## 6. 行情数据采集器 market_data_recorder（Tokyo）
+
+部署在生产机 Tokyo，和行情服务同机、以同一个用户运行；ClickHouse 也在这台机器上。采集器通过行情服务订阅 `K_LINE` 和 `ORDER_BOOK`，把每条已收盘 K 线和 K 线收盘后 10 秒的 orderbook 写入 ClickHouse；具体语义见 [`architecture/market_data_recorder.md`](../architecture/market_data_recorder.md)。它不做延迟统计，只上报进程监控。
+
+先在 Tokyo 的 ClickHouse 里由管理员建库建表（表结构在 `deploy/clickhouse/market_data_schema.sql`）：
+
+```bash
+clickhouse-client -q "CREATE DATABASE IF NOT EXISTS market_data"
+clickhouse-client --multiquery --database market_data < deploy/clickhouse/market_data_schema.sql
+```
+
+再以行情服务用户执行：
+
+```bash
+deploy/market_data_recorder/market_data_recorder.sh install
+```
+
+脚本会编译 release 二进制、安装 unit、从模板生成 `/etc/market_data_recorder/strategy.toml` 和 `/etc/market_data_recorder/irminsul.toml`（都为 600，已有则保留），并和 latency_analyzer 一样**每次**从行情服务的配置拷来 `[celestia_client]` 表；然后重启并检查进程仍在运行。需要手填：
+
+- `/etc/market_data_recorder/strategy.toml`：`demo` 与行情服务一致；`[topics.<交易所>]` 只允许 `K_LINE`、`ORDER_BOOK`，每个需要采集的 instrument 两种都要写；
+- `/etc/market_data_recorder/irminsul.toml`：ClickHouse 的 `url`、`database`、`user`、`password`（本机明文 http 可用，建议用只有该库读写权限的账号）。
+
+`ExecStart` 同时传入两个配置文件：`--config /etc/market_data_recorder/strategy.toml --irminsul-config /etc/market_data_recorder/irminsul.toml`。数据同步和生产机上的删除都是手工操作：按天把 `klines` 和 `order_books` 的完整分区同步走，然后在生产机上用 `ALTER TABLE ... DROP PARTITION` 删除对应分区；仓库里没有同步脚本。
+
+| 场景 | 命令 |
+|---|---|
+| 代码更新后重新部署 | `git pull && deploy/market_data_recorder/market_data_recorder.sh install`（保留配置） |
+| 修改订阅 | 编辑 `/etc/market_data_recorder/strategy.toml`，`sudo systemctl restart market_data_recorder` |
+| 修改数据库连接 | 编辑 `/etc/market_data_recorder/irminsul.toml`，`sudo systemctl restart market_data_recorder` |
+| 看日志 | `journalctl --namespace=market_data_recorder -u market_data_recorder -f` |
+| 彻底删除 | `deploy/market_data_recorder/market_data_recorder.sh uninstall`（ring 文件属于行情服务，保留） |
+| 从零重装 | `deploy/market_data_recorder/market_data_recorder.sh reinstall`（配置恢复为模板） |

@@ -1,4 +1,5 @@
-//! The strategy's TOML config, read once at startup; see `deploy/dummy_strategy/strategy.example.toml`.
+//! The strategy's TOML config, read once at startup; see
+//! `deploy/latency_analyzer/strategy.example.toml` and `deploy/market_data_recorder/strategy.example.toml`.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
@@ -25,8 +26,8 @@ pub struct StrategyConfig {
     /// Exchange, then instrument, then market data types, as in the provider's HTTP API.
     pub topics: SortedTopics,
     /// How often the strategy reports to Phanes Celestia: it logs and sends its own CPU, memory,
-    /// threads and TCP traffic, and the latency bench closes, prints and sends a window on the
-    /// same interval, so a report covers the same period as the process metrics around it.
+    /// threads and TCP traffic. A strategy may use the same interval for its own periodic work,
+    /// as the latency analyzer does for its window.
     pub celestia_report_interval_seconds: NonZeroU64,
     /// Where the process metrics go: this machine's Celestia key, the same as the provider's.
     #[serde(rename = "celestia_client")]

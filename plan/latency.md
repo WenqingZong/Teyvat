@@ -1,6 +1,6 @@
 # 延迟计划
 
-状态：本文的提速方向均未实现，各项动手前需要先讨论，标 **【待定】** 的需要先确认。依据是 2026-11-10 在本地开发机、Osaka、Tokyo 三处同时运行的实测。测量方式见 [`architecture/dummy_strategy.md`](../architecture/dummy_strategy.md)；口径：**provider** = 行情服务读到交易所消息到序列化之前，**transport** = 序列化、写进 ring 到策略读到，**parse** = 策略读到到开始记录延迟，internal = provider + transport + parse（详见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「时间戳」）。下面的 2026-11-10 实测表里 `internal` 是当时的旧口径 `provider + transport`（不含 `parse`），跨新旧数据比较时注意。
+状态：本文的提速方向均未实现，各项动手前需要先讨论，标 **【待定】** 的需要先确认。依据是 2026-11-10 在本地开发机、Osaka、Tokyo 三处同时运行的实测。测量方式见 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)；口径：**provider** = 行情服务读到交易所消息到序列化之前，**transport** = 序列化、写进 ring 到策略读到，**parse** = 策略读到到开始记录延迟，internal = provider + transport + parse（详见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「时间戳」）。下面的 2026-11-10 实测表里 `internal` 是当时的旧口径 `provider + transport`（不含 `parse`），跨新旧数据比较时注意。
 
 ## 1. 实测对比（2026-11-10）
 

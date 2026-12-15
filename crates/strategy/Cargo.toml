@@ -1,14 +1,13 @@
 [package]
-name = "dummy_strategy"
-description = "Development stand-in strategy that benchmarks market data latency; its binary is defined at the workspace root"
+name = "strategy"
+description = "Code shared by every strategy: config, provider session and the market data callback"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
 [dependencies]
-hdrhistogram.workspace = true
-layline.workspace = true
 anyhow.workspace = true
+layline.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 thiserror.workspace = true

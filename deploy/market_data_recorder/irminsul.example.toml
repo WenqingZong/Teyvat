@@ -1,0 +1,8 @@
+# ClickHouse connection of the market data recorder, copied to /etc/market_data_recorder/irminsul.toml
+# (chmod 600) by `deploy/market_data_recorder/market_data_recorder.sh install`. The recorder is on
+# the same machine as ClickHouse, so plain http on loopback is enough. The database's tables are
+# created from deploy/clickhouse/market_data_schema.sql.
+url = "http://127.0.0.1:8123"
+database = "market_data"
+user = "market_data_recorder"
+password = "<password>"

@@ -7,6 +7,7 @@
 | [`overview.md`](overview.md) | 入口：机器、代码结构、layline 的模块、公共约定、进程监控、线程模型 |
 | [`phanes.md`](phanes.md) | 总控：Gnosis（API Key 发放）、Celestia（进程监控）、IP 白名单、推送 |
 | [`market_data_provider.md`](market_data_provider.md) | 行情服务：交易所连接、订阅协调、共享内存传输、基准测试 |
-| [`dummy_strategy.md`](dummy_strategy.md) | 占位策略和延迟测试 |
+| [`latency_analyzer.md`](latency_analyzer.md) | 占位策略和延迟测试 |
+| [`market_data_recorder.md`](market_data_recorder.md) | 行情采集器：K 线和收盘后 10 秒的 orderbook 写 ClickHouse |
 
 `overview.md` 里的「公共约定」适用于所有组件；组件文档只写自己的设计，不重复总览和部署步骤。

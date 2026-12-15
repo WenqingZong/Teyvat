@@ -1,6 +1,6 @@
-# /etc/systemd/system/dummy_strategy.service
+# /etc/systemd/system/latency_analyzer.service
 [Unit]
-Description=Dummy Strategy (development stand-in strategy, logs market data latency)
+Description=Latency Analyzer (logs market data latency)
 After=network-online.target market_data_provider.service
 Wants=network-online.target
 StartLimitIntervalSec=600
@@ -9,7 +9,7 @@ StartLimitBurst=5
 [Service]
 # The same user as the market data provider, so it can map the rings the provider creates in /dev/shm.
 User=<your user>
-ExecStart=/usr/local/bin/dummy_strategy --config /etc/dummy_strategy/strategy.toml
+ExecStart=/usr/local/bin/latency_analyzer --config /etc/latency_analyzer/strategy.toml
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true
@@ -17,8 +17,8 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 # No PrivateDevices or PrivateIPC: it reads the provider's rings in /dev/shm/market_data_provider.
-# Own journal namespace so uninstall can delete its logs only: journalctl --namespace=dummy_strategy
-LogNamespace=dummy_strategy
+# Own journal namespace so uninstall can delete its logs only: journalctl --namespace=latency_analyzer
+LogNamespace=latency_analyzer
 
 [Install]
 WantedBy=multi-user.target

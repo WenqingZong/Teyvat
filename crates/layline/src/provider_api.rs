@@ -5,7 +5,7 @@
 //! ```text
 //! POST /subscribe
 //! {
-//!   "strategy_name": "dummy_strategy",
+//!   "strategy_name": "latency_analyzer",
 //!   "demo": false,
 //!   "topics": {
 //!     "Binance": {
@@ -30,7 +30,7 @@
 //!           "minimum_notional_size": "5"
 //!         },
 //!         "BBO": {
-//!           "Ok": "/dev/shm/market_data_provider/dummy_strategy/Binance/SPOT/BBO.dat"
+//!           "Ok": "/dev/shm/market_data_provider/latency_analyzer/Binance/SPOT/BBO.dat"
 //!         },
 //!         "TRADE": {
 //!           "Err": "reason"
@@ -40,7 +40,7 @@
 //!     "OKX": {
 //!       "BTC-USDT-PERP": {
 //!         "BBO": {
-//!           "Ok": "/dev/shm/market_data_provider/dummy_strategy/OKX/PERP/BBO.dat"
+//!           "Ok": "/dev/shm/market_data_provider/latency_analyzer/OKX/PERP/BBO.dat"
 //!         }
 //!       }
 //!     }
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn request_nests_topics_by_exchange_and_instrument() {
         let request = SubscriptionRequest {
-            strategy_name: "dummy_strategy".to_owned(),
+            strategy_name: "latency_analyzer".to_owned(),
             demo: true,
             topics: HashSet::from([
                 topic(
@@ -370,7 +370,7 @@ mod tests {
             ]),
         };
         let expected = json!({
-            "strategy_name": "dummy_strategy",
+            "strategy_name": "latency_analyzer",
             "demo": true,
             "topics": {
                 "Binance": {"BTC-USDT-SPOT": ["BBO", "TRADE"]},
@@ -500,14 +500,14 @@ mod tests {
             json!({"Binance": {"BTC-USDT-SPOT": ["bbo"]}}),
         ] {
             let request =
-                json!({"strategy_name": "dummy_strategy", "demo": false, "topics": topics});
+                json!({"strategy_name": "latency_analyzer", "demo": false, "topics": topics});
             assert!(serde_json::from_value::<SubscriptionRequest>(request).is_err());
         }
     }
 
     #[test]
     fn request_without_demo_is_rejected() {
-        let request = json!({"strategy_name": "dummy_strategy", "topics": {}});
+        let request = json!({"strategy_name": "latency_analyzer", "topics": {}});
         assert!(serde_json::from_value::<SubscriptionRequest>(request).is_err());
     }
 }
