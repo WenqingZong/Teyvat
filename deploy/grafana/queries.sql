@@ -68,3 +68,112 @@ WHERE $__timeFilter(timestamp)
   AND $__conditionalAll(process IN (${process:singlequote}), $process)
 GROUP BY time, server, process, thread
 ORDER BY time
+
+-- Latency reports (`Celestia.latency_reports`). One point per window and ring; the value is the
+-- window's percentile, stored in nanoseconds and shown here in microseconds. The panels' time
+-- ranges and Time shifts select the windows.
+--
+-- Dashboard variables (Query type, single-select; no Include All):
+--   server, process: the same variables as the process panels, or
+--     SELECT DISTINCT server  FROM Celestia.latency_reports FINAL ORDER BY server
+--     SELECT DISTINCT process FROM Celestia.latency_reports FINAL ORDER BY process
+--   ring:
+--     SELECT DISTINCT concat(exchange, '/', underlying_type, '/', market_data_type) AS ring
+--     FROM Celestia.latency_reports FINAL ORDER BY ring
+--   percentile: Custom, single-select, options p90 / p99 / p99.9 / max
+
+-- Latency p50 lines: provider, transport, parse and internal in microseconds.
+SELECT
+    window_start AS time,
+    server,
+    process,
+    concat(exchange, '/', underlying_type, '/', market_data_type) AS ring,
+    metric,
+    value / 1000.0 AS microseconds
+FROM Celestia.latency_reports FINAL
+ARRAY JOIN
+    ['provider', 'transport', 'parse', 'internal'] AS metric,
+    [provider_p50_nanoseconds, transport_p50_nanoseconds, parse_p50_nanoseconds, internal_p50_nanoseconds] AS value
+WHERE $__timeFilter(window_start)
+  AND $__conditionalAll(server IN (${server:singlequote}), $server)
+  AND $__conditionalAll(process IN (${process:singlequote}), $process)
+  AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
+ORDER BY time, server, process, ring, metric
+
+-- Latency selected percentile shares: the same three component shares for the percentile chosen
+-- in the dashboard variable.
+WITH
+    ['p90', 'p99', 'p99.9', 'max'] AS percentile_names,
+    indexOf(percentile_names, '${percentile}') AS percentile_index,
+    tupleElement((provider_p90_nanoseconds, provider_p99_nanoseconds, provider_p999_nanoseconds, provider_max_nanoseconds), percentile_index) AS provider_value,
+    tupleElement((transport_p90_nanoseconds, transport_p99_nanoseconds, transport_p999_nanoseconds, transport_max_nanoseconds), percentile_index) AS transport_value,
+    tupleElement((parse_p90_nanoseconds, parse_p99_nanoseconds, parse_p999_nanoseconds, parse_max_nanoseconds), percentile_index) AS parse_value
+SELECT
+    window_start AS time,
+    server,
+    process,
+    concat(exchange, '/', underlying_type, '/', market_data_type) AS ring,
+    concat(metric, ' share') AS metric,
+    value * 100.0 / nullIf(provider_value + transport_value + parse_value, 0) AS percent
+FROM Celestia.latency_reports FINAL
+ARRAY JOIN
+    ['provider', 'transport', 'parse'] AS metric,
+    [provider_value, transport_value, parse_value] AS value
+WHERE $__timeFilter(window_start)
+  AND $__conditionalAll(server IN (${server:singlequote}), $server)
+  AND $__conditionalAll(process IN (${process:singlequote}), $process)
+  AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
+ORDER BY time, server, process, ring, metric
+
+-- Latency network percentiles (BBO only).
+SELECT
+    window_start AS time,
+    server,
+    process,
+    concat(exchange, '/', underlying_type, '/', market_data_type) AS ring,
+    percentile,
+    value / 1000.0 AS microseconds
+FROM
+(
+    SELECT *
+    FROM Celestia.latency_reports FINAL
+    WHERE $__timeFilter(window_start)
+      AND $__conditionalAll(server IN (${server:singlequote}), $server)
+      AND $__conditionalAll(process IN (${process:singlequote}), $process)
+      AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
+      AND network_max_nanoseconds IS NOT NULL
+)
+ARRAY JOIN
+    ['p50', 'p90', 'p99', 'p99.9', 'max'] AS percentile,
+    [network_p50_nanoseconds, network_p90_nanoseconds, network_p99_nanoseconds, network_p999_nanoseconds, network_max_nanoseconds] AS value
+ORDER BY time, server, process, ring, percentile
+
+-- Messages per window for the selected ring.
+SELECT
+    window_start AS time,
+    server,
+    process,
+    concat(exchange, '/', underlying_type, '/', market_data_type) AS ring,
+    sample_count
+FROM Celestia.latency_reports FINAL
+WHERE $__timeFilter(window_start)
+  AND $__conditionalAll(server IN (${server:singlequote}), $server)
+  AND $__conditionalAll(process IN (${process:singlequote}), $process)
+  AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
+ORDER BY time, server, process, ring
+
+-- CPU steal percent of the host during each window (the number `top` shows as `%st`), so a high
+-- latency can be read against the hypervisor rather than the code. It is window-wide, not per
+-- ring.
+SELECT
+    window_start AS time,
+    server,
+    process,
+    any(steal_percent) AS steal_percent
+FROM Celestia.latency_reports FINAL
+WHERE $__timeFilter(window_start)
+  AND $__conditionalAll(server IN (${server:singlequote}), $server)
+  AND $__conditionalAll(process IN (${process:singlequote}), $process)
+  AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
+GROUP BY time, server, process
+ORDER BY time, server, process

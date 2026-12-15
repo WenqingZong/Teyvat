@@ -58,7 +58,7 @@ impl LatencyReport {
         let steal = self.steal_percent;
         let commit_hash = &self.commit_hash;
         let mut lines = vec![format!(
-            "latency over {duration_seconds:.0} s in µs, p50/p90/p99/p99.9/max; internal = provider + transport; network (BBO only) is venue event -> provider receive; steal {steal:.1}%; commit {commit_hash}"
+            "latency over {duration_seconds:.0} s in µs, p50/p90/p99/p99.9/max; internal = provider + transport + parse; network (BBO only) is venue event -> provider receive; steal {steal:.1}%; commit {commit_hash}"
         )];
         let mut rows: Vec<(&RingKey, &LatencyPercentiles)> = self.latencies.iter().collect();
         rows.sort_by_key(|(ring_key, _)| ring_key.to_string());
