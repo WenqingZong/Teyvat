@@ -68,8 +68,11 @@ impl LatencySamples {
         self.transport_nanoseconds
             .saturating_record(transport_nanoseconds);
         self.parse_nanoseconds.saturating_record(parse_nanoseconds);
-        self.internal_nanoseconds
-            .saturating_record(provider_nanoseconds.saturating_add(transport_nanoseconds));
+        self.internal_nanoseconds.saturating_record(
+            provider_nanoseconds
+                .saturating_add(transport_nanoseconds)
+                .saturating_add(parse_nanoseconds),
+        );
     }
 
     fn record_network_latency(&mut self, network_latency_nanoseconds: Option<u64>) {
@@ -528,6 +531,16 @@ mod tests {
     }
 
     #[test]
+    fn internal_is_provider_plus_transport_plus_parse() {
+        let mut samples = LatencySamples::default();
+        samples.record(1_000, 2_000, 3_000);
+        assert_relative(
+            latency_percentiles(&samples.internal_nanoseconds).p50,
+            6_000.0,
+        );
+    }
+
+    #[test]
     fn a_histogram_never_grows() {
         assert_eq!(HISTOGRAM_COUNTERS, histogram().distinct_values());
         // A sample far beyond the bound is clamped instead of resizing the histogram, so a stalled
@@ -568,11 +581,7 @@ mod tests {
             "{}",
             lines[1]
         );
-        assert!(
-            lines[1].contains("| transport 5.00/") && lines[1].contains("| internal 7.00/"),
-            "{}",
-            lines[1]
-        );
+        assert!(lines[1].contains("| transport 5.00/"), "{}", lines[1]);
         assert!(
             lines[2].starts_with("Binance/SPOT/ORDER_BOOK n=1 | provider 1.00/"),
             "{}",

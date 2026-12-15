@@ -17,7 +17,7 @@
                          ▼
   RedmiBook：Phanes（总控）
     Gnosis   发放 API Key
-    Celestia 接收进程指标 → ClickHouse → Grafana
+    Celestia 接收进程指标和延迟报告 → ClickHouse → Grafana
 ```
 
 - **行情**：`market_data_provider` 连交易所，把 BBO、逐笔成交和现货/永续的前 10 档盘口写进每个策略自己的共享内存 ring；策略忙轮询读取，不经过网络栈。
@@ -41,7 +41,7 @@
 
 | 目标 | 作用 |
 |---|---|
-| `phanes` | 总控：Gnosis 发 key，Celestia 收指标 |
+| `phanes` | 总控：Gnosis 发 key，Celestia 收进程指标和延迟报告 |
 | `market_data_provider` | 交易所行情 → 共享内存 |
 | `dummy_strategy` | 占位策略兼延迟测试 |
 | `examples/` | 冒烟测试工具：`bark_push`、`celestia`（模拟上报） |
@@ -63,7 +63,7 @@
 | [`architecture/`](architecture/README.md) | AI | 已实现组件的细节设计、不变量、代码结构 |
 | [`plan/`](plan/README.md) | AI | 未实现部分的设计、决策、待定问题 |
 | [`deploy/`](deploy/README.md) | 人 | 部署脚本、systemd unit、配置模板与步骤 |
-| [`AGENTS.md`](AGENTS.md) | AI | 工作规则、命令、编码规范、夜间测试流程 |
+| [`AGENTS.md`](AGENTS.md) | AI | 工作规则、命令、编码规范 |
 
 ## 开发
 

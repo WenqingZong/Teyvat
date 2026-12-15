@@ -1,6 +1,6 @@
 # 数据库计划
 
-状态：部分实现。ClickHouse 已在 RedmiBook 上手动安装（见 [`deploy/clickhouse/clickhouse.md`](../deploy/clickhouse/clickhouse.md)），Phanes 的 Celestia 进程指标入库代码已实现、表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，Grafana 已手动部署（见 [`deploy/grafana/README.md`](../deploy/grafana/README.md)）。其余数据仍是规划。标 **【待定】** 的条目需要确认后再动手。
+状态：部分实现。ClickHouse 已在 RedmiBook 上手动安装（见 [`deploy/clickhouse/clickhouse.md`](../deploy/clickhouse/clickhouse.md)），Phanes 的 Celestia 进程指标和策略延迟报告入库代码已实现、表结构在 [`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)，Grafana 已手动部署（见 [`deploy/grafana/README.md`](../deploy/grafana/README.md)）。其余数据仍是规划。标 **【待定】** 的条目需要确认后再动手。
 
 ## 1. 数据范围（全部存在 RedmiBook）
 
@@ -10,12 +10,13 @@
 | 2 | Osaka 业务延迟数据：名字 + 数值，名字统一规划 | Osaka Celestia | 每秒十几个点 | 50 GB |
 | 3 | Osaka 交易记录 | Osaka 业务程序 | 很小（小时–天级别持仓） | 不设 |
 | 4 | 研究行情：单交易所约 50 个币种的逐笔成交；每 15 分钟一次、连续 10 秒的前 10 档 orderbook 快照 | RedmiBook 直连交易所 | 估算每天 0.3–0.6 GB，待实测校准 | 300 GB |
+| 5 | 各机器策略的延迟报告：每个窗口按 ring 的分位数（provider/transport/internal/parse/network）和窗口级 steal | Celestia | 每策略每窗口每 ring 一行 | 每年几十 MB |
 
 容量由人工监控，超限前扩容硬盘或上 NAS；程序不自动删除数据。
 
 ## 2. 选型
 
-**ClickHouse 单实例**存全部四类数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端经 `irminsul` 使用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift，只监听 `127.0.0.1`，手动部署，见 [`deploy/grafana/README.md`](../deploy/grafana/README.md)。
+**ClickHouse 单实例**存全部数据，只监听 `127.0.0.1`，systemd 管理，由 `deploy/` 安装和卸载；Rust 端经 `irminsul` 使用官方 `clickhouse` crate。**Grafana** 用官方 ClickHouse 插件，跨周期对比用面板的 Time shift，只监听 `127.0.0.1`，手动部署，见 [`deploy/grafana/README.md`](../deploy/grafana/README.md)。
 
 ## 3. 表设计
 
@@ -28,6 +29,7 @@
 | 3 | 成交流水 | `ReplacingMergeTree`，按 (交易所, 成交 id) 去重 |
 | 4 | 逐笔成交、orderbook 快照各一张表；每条存交易所时间和本地接收时间 | `MergeTree`，`ORDER BY (symbol, timestamp)` |
 | 4 | 缺口表：记录采集断线区间 | `MergeTree`，`ORDER BY (symbol, start)` |
+| 5 | `latency_reports`：每个窗口每个有样本的 ring 一行；窗口起止、`received_at`、`server`、`process`、`commit_hash`、`exchange`/`underlying_type`/`market_data_type`、`sample_count`、provider/transport/internal/parse/network 各自的 p50/p90/p99/p99.9/max（纳秒；network 是 `Nullable`）、`negative_network_sample_count`、`steal_percent`；不存原始消息 | `ReplacingMergeTree(received_at)`，`ORDER BY (server, process, window_start, exchange, underlying_type, market_data_type)`，补发按窗口和 ring 去重 |
 
 不设 TTL；容量人工监控，和开头的约定一致。
 

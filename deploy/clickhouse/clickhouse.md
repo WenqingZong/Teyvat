@@ -8,7 +8,7 @@
 - systemd：`clickhouse-server.service`（包自带），已 enable。
 - 只监听 `127.0.0.1:8123`（HTTP）和 `127.0.0.1:9000`（原生协议）。
 - 库：`Celestia`。账号：`kali`（管理员）、`Phanes`（只能 `SELECT`/`INSERT` `Celestia.*`，Phanes 用）、`readonly`（只读，`readonly=2`；日常查询和 Grafana 用）。
-- 表：`process_samples`、`thread_samples`，由 `schema.sql` 创建，按月分区，不设 TTL，`fsync_after_insert = 1`。
+- 表：`process_samples`、`thread_samples`、`latency_reports`，由 `schema.sql` 创建，按月分区，不设 TTL，`fsync_after_insert = 1`。
 
 ## 安装步骤
 

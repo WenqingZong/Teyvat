@@ -1,6 +1,6 @@
 # 部署
 
-本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 只有[说明](grafana/README.md)，Grafana 是手动部署的，不在仓库里保留脚本；[`readonly-log-access.md`](readonly-log-access.md) 记录 Osaka/Tokyo 的只读日志 SSH 访问。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
+本目录是给人看的部署文档和脚本。`phanes/`、`market_data_provider/`、`dummy_strategy/` 每个服务一个子目录（部署脚本、systemd unit、配置模板），`common.sh` 是各脚本共用的函数，`clickhouse/` 是 RedmiBook 上 ClickHouse 的[手动安装记录](clickhouse/clickhouse.md)和[表结构](clickhouse/schema.sql)；`grafana/` 只有[说明](grafana/README.md)，Grafana 是手动部署的，不在仓库里保留脚本。脚本都在 **Teyvat 仓库根目录**、以**普通用户**执行（内部按需 sudo）。
 
 部署前在目标机器上执行 `uname -r` 确认内核 ≥ 4.2：进程监控从 `tcp_info` 读取 TCP 收发字节数；旧内核服务照常运行，但每个监控间隔打一条 warn，数据缺失。
 
@@ -116,7 +116,7 @@ ClickHouse 已按 [`clickhouse/clickhouse.md`](clickhouse/clickhouse.md) 安装�
 clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 ```
 
-表是 `Celestia.process_samples` 和 `Celestia.thread_samples`，按月分区，不设 TTL。修改表结构时先 `DROP TABLE` 再执行；当前版本不保留旧数据。`fsync_after_insert = 1` 是表级 `SETTINGS`；`schema.sql` 末尾用 `ALTER TABLE` 给已有表补上。
+表是 `Celestia.process_samples`、`Celestia.thread_samples` 和 `Celestia.latency_reports`，按月分区，不设 TTL。修改表结构时先 `DROP TABLE` 再执行；当前版本不保留旧数据。`fsync_after_insert = 1` 是表级 `SETTINGS`；`schema.sql` 末尾用 `ALTER TABLE` 给已有表补上。
 
 ## 3. Grafana（RedmiBook）
 
@@ -178,7 +178,3 @@ deploy/dummy_strategy/dummy_strategy.sh install
 | 看延迟报告 | `journalctl --namespace=dummy_strategy -u dummy_strategy -f` |
 | 彻底删除 | `deploy/dummy_strategy/dummy_strategy.sh uninstall`（ring 文件属于行情服务，保留） |
 | 从零重装 | `deploy/dummy_strategy/dummy_strategy.sh reinstall`（配置恢复为模板） |
-
-## 6. 只读日志访问（Osaka / Tokyo）
-
-Osaka 和 Tokyo 各有一个受限的 `readonly` SSH 账户，只提供 `/var/log/Teyvat` 下服务日志的读取能力：`list`、`<service>`、`<service> tail -n N`、`<service> tail -f`；没有 shell、写文件、端口转发或文件传输。配置、权限边界和本机过滤示例见 [`readonly-log-access.md`](readonly-log-access.md)。

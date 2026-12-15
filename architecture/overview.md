@@ -48,7 +48,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 
 | Crate | 说明 | 文档 |
 |---|---|---|
-| `phanes` | 总控：Gnosis 发放 API Key，Celestia 接收进程监控数据 | [`phanes.md`](phanes.md) |
+| `phanes` | 总控：Gnosis 发放 API Key，Celestia 接收进程监控数据和策略延迟报告 | [`phanes.md`](phanes.md) |
 | `market_data_provider` | 连接交易所，标准化行情，经共享内存发布给策略 | [`market_data_provider.md`](market_data_provider.md) |
 | `dummy_strategy` | 开发用的占位策略，兼行情延迟测试 | [`dummy_strategy.md`](dummy_strategy.md) |
 | `layline-testing` | 只给测试用的源码检查：模块循环、import 分组、格式串；不是生产依赖 | — |
