@@ -62,6 +62,7 @@
 - **排除 ring 预热期。** 以策略的 shmem 指标达到所有 ring 的总大小为准（8 个 topic 时是 32 MiB）；3.1 实现之后就不需要这一步了。
 - **窗口长度一致，其他条件也要一致。** `celestia_report_interval_seconds` 要相同，各窗口的分位数不能合并，只能比较各窗口分位数的中位数和范围；同一个 commit、同样的 topic、同一时段（消息速率会影响尾部）。只比 p50 到 p99.9，max 只用来发现异常，不用来做对比。
 - **只跑 release 构建。** release 构建是实测探针：连 Celestia 上报，且拒绝打印行情数据；debug 构建只打印、不上报，它的数字不进对比。所以 host 的 unit 里不再传 `--data-print-interval-seconds`，默认就是不打印。
+- **数据在哪。** 延迟报告由 Phanes 写入 `Celestia.latency_reports`：每个窗口每个有样本的 ring 一行，只存各窗口的分位数和窗口的 steal，不存原始消息（[`deploy/clickhouse/schema.sql`](../deploy/clickhouse/schema.sql)）；Grafana 的看板设置和查询在 [`deploy/grafana/README.md`](../deploy/grafana/README.md) 和 [`queries.sql`](../deploy/grafana/queries.sql) 的 Latency 一节。
 - **延迟窗口和进程指标用同一个间隔。** 两者都来自 `strategy.toml` 的 `celestia_report_interval_seconds`，`--report-interval-seconds` 已删除；延迟报告窗口头部的 `steal` 是同一个窗口的 `/proc/stat` steal 百分比（和 `top` 的 `%st` 同源），延迟变大时先看它。
 
 ## 附：同期发现的 Celestia 断线

@@ -2,6 +2,7 @@
 //! its handshake and the process by the handshake's `Hello`, logs every sample and acks each batch.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -281,7 +282,7 @@ async fn exchange_batches(
                     CelestiaError::Payload(error) => ConnectionError::Payload(error),
                 })?;
                 if let Some(irminsul_client) = irminsul_client {
-                    insert_process_samples(irminsul_client, reporter, &batch).await?;
+                    insert_batch(irminsul_client, reporter, &batch).await?;
                 }
                 let Batch { sequence, samples } = batch;
                 // The timestamp tells a resent sample from a fresh one.
@@ -384,12 +385,17 @@ async fn handshake(
     ))
 }
 
-fn current_timestamp_seconds() -> u32 {
-    let seconds = get_current_timestamp_nanoseconds().get() / NANOSECONDS_PER_SECOND;
+fn timestamp_seconds(nanoseconds: NonZeroU64) -> u32 {
+    let seconds = nanoseconds.get() / NANOSECONDS_PER_SECOND;
     u32::try_from(seconds)
         .expect("the clock reads a time after 1970-01-01 00:00:01 and before 2106")
 }
 
+fn current_timestamp_seconds() -> u32 {
+    timestamp_seconds(get_current_timestamp_nanoseconds())
+}
+
+// AI TODO: 这行注释放在这里意义不明. 这完全不应该是receive方法的文档注释, 充其量只能是Ok(None) arm的注释.
 /// `Closed` once the client has gone away.
 async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Message, ConnectionError> {
     match timeout(limit, socket.recv()).await {
@@ -404,6 +410,8 @@ async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Message, Con
 const PROCESS_SAMPLES_TABLE: &str = "process_samples";
 /// Thread-level rows; one per thread of each sample.
 const THREAD_SAMPLES_TABLE: &str = "thread_samples";
+/// Latency-report rows; one per ring of each reported window.
+const LATENCY_REPORTS_TABLE: &str = "latency_reports";
 
 #[derive(Debug, Serialize, Deserialize, Row)]
 struct ProcessSampleRow {
@@ -446,24 +454,78 @@ struct ThreadSampleRow {
     pub involuntary_context_switches_per_second: f32,
 }
 
-/// Writes the process rows first and the thread rows second. A failure leaves the batch
-/// unacknowledged; the client resends it, and `ReplacingMergeTree` collapses rows written before
-/// the failure. A batch of latency reports writes nothing: they are logged, not stored yet.
-async fn insert_process_samples(
+/// One window's latency percentiles for one ring, as stored in `latency_reports`; see
+/// `deploy/clickhouse/schema.sql`. `network_*` is `None` for every ring except BBO and for a BBO
+/// window that had negative network samples.
+#[derive(Debug, Serialize, Deserialize, Row)]
+struct LatencyReportRow {
+    pub window_start: u32,
+    pub window_end: u32,
+    pub received_at: u32,
+    /// The column is `server` in ClickHouse; see `ProcessSampleRow`.
+    #[serde(rename = "server")]
+    pub client: String,
+    pub process: String,
+    pub commit_hash: String,
+    pub exchange: String,
+    pub underlying_type: String,
+    pub market_data_type: String,
+    pub sample_count: u32,
+    pub provider_p50_nanoseconds: u64,
+    pub provider_p90_nanoseconds: u64,
+    pub provider_p99_nanoseconds: u64,
+    pub provider_p999_nanoseconds: u64,
+    pub provider_max_nanoseconds: u64,
+    pub transport_p50_nanoseconds: u64,
+    pub transport_p90_nanoseconds: u64,
+    pub transport_p99_nanoseconds: u64,
+    pub transport_p999_nanoseconds: u64,
+    pub transport_max_nanoseconds: u64,
+    pub internal_p50_nanoseconds: u64,
+    pub internal_p90_nanoseconds: u64,
+    pub internal_p99_nanoseconds: u64,
+    pub internal_p999_nanoseconds: u64,
+    pub internal_max_nanoseconds: u64,
+    pub parse_p50_nanoseconds: u64,
+    pub parse_p90_nanoseconds: u64,
+    pub parse_p99_nanoseconds: u64,
+    pub parse_p999_nanoseconds: u64,
+    pub parse_max_nanoseconds: u64,
+    pub network_p50_nanoseconds: Option<u64>,
+    pub network_p90_nanoseconds: Option<u64>,
+    pub network_p99_nanoseconds: Option<u64>,
+    pub network_p999_nanoseconds: Option<u64>,
+    pub network_max_nanoseconds: Option<u64>,
+    pub negative_network_sample_count: u32,
+    pub steal_percent: f32,
+}
+
+/// Write the process rows, the thread rows and the latency rows, each table only when this batch
+/// has rows for it. A failure leaves the batch unacknowledged; the client resends it, and
+/// `ReplacingMergeTree` collapses rows written before the failure.
+async fn insert_batch(
     irminsul_client: &IrminsulClient,
     reporter: &Reporter,
     batch: &Batch,
 ) -> Result<(), ClickHouseError> {
-    let (process_rows, thread_rows) = rows_for_batch(reporter, batch, current_timestamp_seconds());
-    if process_rows.is_empty() {
-        return Ok(());
+    let received_at = current_timestamp_seconds();
+    // AI TODO: 这里的两个helper function, 一个叫rows for batch, 一个叫latency rows for batch, 不好, rows for batch从名字上完全猜不出来
+    // 是干什么的. 改成 process and threads rows from batch吧, 另一个也改成latency rows from batch吧
+    let (process_rows, thread_rows) = rows_for_batch(reporter, batch, received_at);
+    if !process_rows.is_empty() {
+        irminsul_client
+            .insert(PROCESS_SAMPLES_TABLE, &process_rows)
+            .await?;
+        irminsul_client
+            .insert(THREAD_SAMPLES_TABLE, &thread_rows)
+            .await?;
     }
-    irminsul_client
-        .insert(PROCESS_SAMPLES_TABLE, &process_rows)
-        .await?;
-    irminsul_client
-        .insert(THREAD_SAMPLES_TABLE, &thread_rows)
-        .await?;
+    let latency_rows = latency_rows_for_batch(reporter, batch, received_at);
+    if !latency_rows.is_empty() {
+        irminsul_client
+            .insert(LATENCY_REPORTS_TABLE, &latency_rows)
+            .await?;
+    }
     Ok(())
 }
 
@@ -537,6 +599,71 @@ fn process_row(
             .expect("a process has fewer than u32::MAX threads"),
         sampling_duration_microseconds: sample.sampling_duration_microseconds,
     }
+}
+
+/// A latency report belongs to one reporting window of the reporter; it becomes one row per ring
+/// that had samples. Rings without samples are absent from the report, and a report with no rings
+/// writes nothing.
+fn latency_rows_for_batch(
+    reporter: &Reporter,
+    batch: &Batch,
+    received_at: u32,
+) -> Vec<LatencyReportRow> {
+    let mut rows = Vec::new();
+    for sample in &batch.samples {
+        let Sample::Latency(report) = sample else {
+            continue;
+        };
+        let window_start = timestamp_seconds(report.window_start_nanoseconds);
+        let window_end = timestamp_seconds(report.window_end_nanoseconds);
+        for (ring_key, percentiles) in &report.latencies {
+            let network_option = percentiles.network;
+            rows.push(LatencyReportRow {
+                window_start,
+                window_end,
+                received_at,
+                client: reporter.client.as_str().to_owned(),
+                process: reporter.process_name.clone(),
+                commit_hash: report.commit_hash.clone(),
+                exchange: ring_key.exchange.to_string(),
+                underlying_type: ring_key.underlying_type.to_string(),
+                market_data_type: ring_key.market_data_type.to_string(),
+                sample_count: u32::try_from(percentiles.sample_count)
+                    .expect("a window has fewer than u32::MAX samples"),
+                provider_p50_nanoseconds: percentiles.provider.p50,
+                provider_p90_nanoseconds: percentiles.provider.p90,
+                provider_p99_nanoseconds: percentiles.provider.p99,
+                provider_p999_nanoseconds: percentiles.provider.p999,
+                provider_max_nanoseconds: percentiles.provider.max,
+                transport_p50_nanoseconds: percentiles.transport.p50,
+                transport_p90_nanoseconds: percentiles.transport.p90,
+                transport_p99_nanoseconds: percentiles.transport.p99,
+                transport_p999_nanoseconds: percentiles.transport.p999,
+                transport_max_nanoseconds: percentiles.transport.max,
+                internal_p50_nanoseconds: percentiles.internal.p50,
+                internal_p90_nanoseconds: percentiles.internal.p90,
+                internal_p99_nanoseconds: percentiles.internal.p99,
+                internal_p999_nanoseconds: percentiles.internal.p999,
+                internal_max_nanoseconds: percentiles.internal.max,
+                parse_p50_nanoseconds: percentiles.parse.p50,
+                parse_p90_nanoseconds: percentiles.parse.p90,
+                parse_p99_nanoseconds: percentiles.parse.p99,
+                parse_p999_nanoseconds: percentiles.parse.p999,
+                parse_max_nanoseconds: percentiles.parse.max,
+                network_p50_nanoseconds: network_option.map(|network| network.p50),
+                network_p90_nanoseconds: network_option.map(|network| network.p90),
+                network_p99_nanoseconds: network_option.map(|network| network.p99),
+                network_p999_nanoseconds: network_option.map(|network| network.p999),
+                network_max_nanoseconds: network_option.map(|network| network.max),
+                negative_network_sample_count: u32::try_from(
+                    percentiles.negative_network_sample_count,
+                )
+                .expect("a window has fewer than u32::MAX negative network samples"),
+                steal_percent: report.steal_percent,
+            });
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -782,7 +909,7 @@ mod tests {
         let sample = test_process_metrics();
         let process_control = mock.add(handlers::record::<ProcessSampleRow>());
         let thread_control = mock.add(handlers::record::<ThreadSampleRow>());
-        insert_process_samples(
+        insert_batch(
             &client,
             &reporter(),
             &Batch {
@@ -818,6 +945,7 @@ mod tests {
         for column_names in [
             ProcessSampleRow::COLUMN_NAMES,
             ThreadSampleRow::COLUMN_NAMES,
+            LatencyReportRow::COLUMN_NAMES,
         ] {
             assert!(column_names.contains(&"server"));
             assert!(!column_names.contains(&"client"));
@@ -835,7 +963,7 @@ mod tests {
             sequence: 7,
             samples: vec![Sample::Process(sample.clone()), Sample::Process(sample)],
         };
-        insert_process_samples(&client, &reporter(), &batch)
+        insert_batch(&client, &reporter(), &batch)
             .await
             .expect("the mock stores both tables");
 
@@ -851,8 +979,9 @@ mod tests {
         assert!(thread_rows.iter().any(|row| row.sample_index == 1));
     }
 
-    /// A latency report is not stored, so the index of a process sample is its position in the
-    /// batch, gaps included: the index says what the reporting process sent, not what was stored.
+    /// A process sample's `sample_index` is its position in the batch, gaps included: latency
+    /// reports occupy positions too but produce no process rows, and the index says what the
+    /// reporting process sent, not what was stored.
     #[test]
     fn rows_skip_latency_reports_but_keep_their_positions() {
         let batch = Batch {
@@ -868,11 +997,132 @@ mod tests {
         assert!(thread_rows.iter().all(|row| row.sample_index == 1));
     }
 
-    /// Writing nothing would make ClickHouse answer an error and log a warning on every window;
-    /// the batch of reports is only logged.
+    /// A latency report must be stored before its batch is acknowledged: a client that gets an ack
+    /// never sends it again.
     #[tokio::test]
-    async fn a_latency_only_batch_is_acknowledged_without_an_insert() {
+    async fn stores_a_latency_report_before_acknowledging_it() {
         let mut harness = harness().await;
+        let latency_control = harness.mock.add(handlers::record::<LatencyReportRow>());
+        let (mut socket, mut session) = harness.connect().await;
+        let report = test_latency_report();
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![Sample::Latency(report.clone())],
+        };
+        let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
+        socket
+            .send(ClientMessage::Binary(ciphertext.into()))
+            .await
+            .expect("batch is sent");
+        let Some(Ok(ClientMessage::Binary(reply))) = socket.next().await else {
+            panic!("server should ack a stored latency report");
+        };
+        let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
+        assert_eq!(ack, Ack { sequence: 7 });
+
+        let rows: Vec<LatencyReportRow> = latency_control.collect().await;
+        assert_eq!(1, rows.len());
+        let row = &rows[0];
+        assert_eq!(row.window_start, 1_800_000_000);
+        assert_eq!(row.window_end, 1_800_000_060);
+        assert_eq!(row.client, CLIENT_NAME);
+        assert_eq!(row.process, PROCESS_NAME);
+        assert_eq!(row.commit_hash, report.commit_hash);
+        assert_eq!(row.exchange, "Binance");
+        assert_eq!(row.underlying_type, "PERP");
+        assert_eq!(row.market_data_type, "BBO");
+        assert_eq!(row.sample_count, 10);
+        assert_eq!(row.provider_p50_nanoseconds, 1_000);
+        assert_eq!(row.provider_p90_nanoseconds, 2_000);
+        assert_eq!(row.provider_p99_nanoseconds, 3_000);
+        assert_eq!(row.provider_p999_nanoseconds, 4_000);
+        assert_eq!(row.provider_max_nanoseconds, 5_000);
+        assert_eq!(row.transport_p50_nanoseconds, 1_000);
+        assert_eq!(row.internal_max_nanoseconds, 5_000);
+        assert_eq!(row.parse_p999_nanoseconds, 4_000);
+        assert_eq!(row.network_p50_nanoseconds, Some(1_000));
+        assert_eq!(row.network_max_nanoseconds, Some(5_000));
+        assert_eq!(row.negative_network_sample_count, 0);
+        assert_eq!(row.steal_percent, 25.0);
+        assert!(row.received_at > 0);
+
+        socket.close(None).await.expect("client closes");
+        assert_eq!(
+            harness.next_notification().await,
+            Some(closed(CLOSED_BY_CLIENT_REASON))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_without_network_stores_null_network_columns() {
+        let mock = Mock::new();
+        let client = IrminsulClient::new(&test_config(&mock));
+        let latency_control = mock.add(handlers::record::<LatencyReportRow>());
+        let mut report = test_latency_report();
+        for percentiles in report.latencies.values_mut() {
+            percentiles.network = None;
+        }
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![Sample::Latency(report)],
+        };
+        insert_batch(&client, &reporter(), &batch)
+            .await
+            .expect("the mock stores the latency row");
+
+        let rows: Vec<LatencyReportRow> = latency_control.collect().await;
+        assert_eq!(1, rows.len());
+        assert_eq!(None, rows[0].network_p50_nanoseconds);
+        assert_eq!(None, rows[0].network_max_nanoseconds);
+    }
+
+    #[tokio::test]
+    async fn a_mixed_batch_stores_process_and_latency_rows() {
+        let mut harness = harness().await;
+        let process_control = harness.mock.add(handlers::record::<ProcessSampleRow>());
+        let thread_control = harness.mock.add(handlers::record::<ThreadSampleRow>());
+        let latency_control = harness.mock.add(handlers::record::<LatencyReportRow>());
+        let (mut socket, mut session) = harness.connect().await;
+        let batch = Batch {
+            sequence: 7,
+            samples: vec![
+                Sample::Process(test_process_metrics()),
+                Sample::Latency(test_latency_report()),
+            ],
+        };
+        let ciphertext = session.encrypt(&batch).expect("client encrypts batch");
+        socket
+            .send(ClientMessage::Binary(ciphertext.into()))
+            .await
+            .expect("batch is sent");
+        let Some(Ok(ClientMessage::Binary(reply))) = socket.next().await else {
+            panic!("server should ack a mixed batch");
+        };
+        let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
+        assert_eq!(ack, Ack { sequence: 7 });
+
+        let process_rows: Vec<ProcessSampleRow> = process_control.collect().await;
+        assert_eq!(1, process_rows.len());
+        let thread_rows: Vec<ThreadSampleRow> = thread_control.collect().await;
+        assert_eq!(test_process_metrics().threads.len(), thread_rows.len());
+        let latency_rows: Vec<LatencyReportRow> = latency_control.collect().await;
+        assert_eq!(1, latency_rows.len());
+
+        socket.close(None).await.expect("client closes");
+        assert_eq!(
+            harness.next_notification().await,
+            Some(closed(CLOSED_BY_CLIENT_REASON))
+        );
+    }
+
+    /// The insert must finish before the ack: a failed latency insert is a runtime error like any
+    /// other, not a lost link, so the client resends the batch.
+    #[tokio::test]
+    async fn a_failed_latency_insert_does_not_ack() {
+        let mut harness = harness().await;
+        let _control = harness.mock.add(handlers::failure(
+            clickhouse::test::status::INTERNAL_SERVER_ERROR,
+        ));
         let (mut socket, mut session) = harness.connect().await;
         let batch = Batch {
             sequence: 7,
@@ -883,15 +1133,11 @@ mod tests {
             .send(ClientMessage::Binary(ciphertext.into()))
             .await
             .expect("batch is sent");
-        let Some(Ok(ClientMessage::Binary(reply))) = socket.next().await else {
-            panic!("server should ack a batch that needs no insert");
-        };
-        let ack: Ack = session.decrypt(&reply).expect("client decrypts ack");
-        assert_eq!(ack, Ack { sequence: 7 });
-        socket.close(None).await.expect("client closes");
+        assert_disconnected(&mut socket).await;
         assert_eq!(
             harness.next_notification().await,
-            Some(closed(CLOSED_BY_CLIENT_REASON))
+            None,
+            "a database failure is not a lost link"
         );
     }
 
@@ -906,11 +1152,7 @@ mod tests {
             sequence: 7,
             samples: vec![Sample::Process(test_process_metrics())],
         };
-        assert!(
-            insert_process_samples(&client, &reporter(), &batch)
-                .await
-                .is_err()
-        );
+        assert!(insert_batch(&client, &reporter(), &batch).await.is_err());
         assert!(!client.is_healthy());
     }
 
