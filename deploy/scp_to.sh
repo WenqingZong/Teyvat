@@ -23,7 +23,7 @@ declare -A LOGIN_USERS=(
 )
 # The directory every binary goes to, under the remote home directory.
 readonly DESTINATION_DIRECTORY=Services/Teyvat
-readonly BINARIES=(market_data_provider dummy_strategy)
+readonly BINARIES=(market_data_provider latency_analyzer market_data_recorder)
 
 succeeded_hosts=()
 failed_hosts=()

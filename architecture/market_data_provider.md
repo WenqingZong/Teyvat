@@ -48,7 +48,7 @@ Binance 的永续 `@markPrice@1s` 一条事件同时带 `p`（mark price）和 `
 
 一个 `@markPrice@1s` 流可以同时喂多个 topic：同一 underlying 的现货 index、永续 index、永续 mark 都映射到同一个 `FuturesMarket` 流。`venue_stream::route` 对现货 index 使用永续拼写（`AAPL-USDT-SPOT` 用 `AAPLUSDT@markPrice@1s`，不是 bStock 的 `AAPLBUSDT`）；`json_topics` 把事件分给该流上所有被订阅的 topic，每个 topic 按自己的类型取 `p` 或 `i`。
 
-现货没有 mark price，因此 `Spot + MarkPrice` 是策略配置错误：`dummy_strategy` 的配置加载时拒绝，provider 的 `route` 对这个组合用 `unreachable!` 表示配置已保证不会出现，不再校验一遍。`OkxConnector` 的 `SyntheticFeed` 为三种新组合生成固定价格的合成数据。
+现货没有 mark price，因此 `Spot + MarkPrice` 是策略配置错误：`StrategyConfig::load` 加载时拒绝，provider 的 `route` 对这个组合用 `unreachable!` 表示配置已保证不会出现，不再校验一遍。`OkxConnector` 的 `SyntheticFeed` 为三种新组合生成固定价格的合成数据。
 
 ## K 线
 

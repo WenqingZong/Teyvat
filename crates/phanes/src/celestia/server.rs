@@ -395,12 +395,11 @@ fn current_timestamp_seconds() -> u32 {
     timestamp_seconds(get_current_timestamp_nanoseconds())
 }
 
-// AI TODO: 这行注释放在这里意义不明. 这完全不应该是receive方法的文档注释, 充其量只能是Ok(None) arm的注释.
-/// `Closed` once the client has gone away.
 async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Message, ConnectionError> {
     match timeout(limit, socket.recv()).await {
         Ok(Some(Ok(message))) => Ok(message),
         Ok(Some(Err(error))) => Err(ConnectionError::WebSocket(error)),
+        // The client has gone away.
         Ok(None) => Err(ConnectionError::Closed),
         Err(_) => Err(ConnectionError::Timeout(limit)),
     }
@@ -509,9 +508,8 @@ async fn insert_batch(
     batch: &Batch,
 ) -> Result<(), ClickHouseError> {
     let received_at = current_timestamp_seconds();
-    // AI TODO: 这里的两个helper function, 一个叫rows for batch, 一个叫latency rows for batch, 不好, rows for batch从名字上完全猜不出来
-    // 是干什么的. 改成 process and threads rows from batch吧, 另一个也改成latency rows from batch吧
-    let (process_rows, thread_rows) = rows_for_batch(reporter, batch, received_at);
+    let (process_rows, thread_rows) =
+        process_and_thread_rows_from_batch(reporter, batch, received_at);
     if !process_rows.is_empty() {
         irminsul_client
             .insert(PROCESS_SAMPLES_TABLE, &process_rows)
@@ -520,7 +518,7 @@ async fn insert_batch(
             .insert(THREAD_SAMPLES_TABLE, &thread_rows)
             .await?;
     }
-    let latency_rows = latency_rows_for_batch(reporter, batch, received_at);
+    let latency_rows = latency_rows_from_batch(reporter, batch, received_at);
     if !latency_rows.is_empty() {
         irminsul_client
             .insert(LATENCY_REPORTS_TABLE, &latency_rows)
@@ -532,7 +530,7 @@ async fn insert_batch(
 /// A batch belongs to one reporter, so every row carries the same client and process. Process
 /// samples keep their order as `sample_index`, which is their position in the batch even when
 /// latency reports sit between them; threads keep the sample's index and their own id.
-fn rows_for_batch(
+fn process_and_thread_rows_from_batch(
     reporter: &Reporter,
     batch: &Batch,
     received_at: u32,
@@ -604,7 +602,7 @@ fn process_row(
 /// A latency report belongs to one reporting window of the reporter; it becomes one row per ring
 /// that had samples. Rings without samples are absent from the report, and a report with no rings
 /// writes nothing.
-fn latency_rows_for_batch(
+fn latency_rows_from_batch(
     reporter: &Reporter,
     batch: &Batch,
     received_at: u32,
@@ -991,7 +989,8 @@ mod tests {
                 Sample::Process(test_process_metrics()),
             ],
         };
-        let (process_rows, thread_rows) = rows_for_batch(&reporter(), &batch, 0);
+        let (process_rows, thread_rows) =
+            process_and_thread_rows_from_batch(&reporter(), &batch, 0);
         assert_eq!(1, process_rows.len());
         assert_eq!(1, process_rows[0].sample_index);
         assert!(thread_rows.iter().all(|row| row.sample_index == 1));

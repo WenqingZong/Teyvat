@@ -46,8 +46,11 @@ mod tests {
             market_data_type: MarketDataType::Trade,
         };
         assert_eq!(
-            PathBuf::from("/dev/shm/dummy_strategy/OKX/PERP/TRADE.dat"),
-            ring_key.file_path(Path::new("/dev/shm"), &StrategyName::from("dummy_strategy"))
+            PathBuf::from("/dev/shm/latency_analyzer/OKX/PERP/TRADE.dat"),
+            ring_key.file_path(
+                Path::new("/dev/shm"),
+                &StrategyName::from("latency_analyzer")
+            )
         );
     }
 }

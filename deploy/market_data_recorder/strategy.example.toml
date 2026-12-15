@@ -1,0 +1,24 @@
+# The config every strategy reads: who it is, where the provider is, which environment, which topics.
+# Copied to /etc/market_data_recorder/strategy.toml (chmod 600, like every service config) by
+# `deploy/market_data_recorder/market_data_recorder.sh install`. For a local run, copy it anywhere,
+# chmod 600 it and start `market_data_recorder --config <file> --irminsul-config <file>`.
+strategy_name = "market_data_recorder"
+provider_address = "127.0.0.1:6666"                  # 127.0.0.1:<port> of market_data_provider.toml
+demo = true                                          # use the venues' demo accounts; must equal the provider's demo
+celestia_report_interval_seconds = 10                # how often to report process CPU, memory, threads and TCP traffic to Phanes
+
+# Where the process metrics go. The install copies this whole table from the market data provider's
+# config, which holds this machine's Celestia key, on every install; leave the placeholders.
+[celestia_client]
+url = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+client_celestia_private_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+phanes_celestia_public_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+
+# Only K_LINE and ORDER_BOOK may appear here: the recorder stores every completed k line and every
+# order book of the ten seconds after each live k line close; other market data types are refused
+# at startup.
+[topics.Binance]
+BTC-USDT-PERP = ["K_LINE", "ORDER_BOOK"]
+BTC-USDT-SPOT = ["K_LINE", "ORDER_BOOK"]
+ETH-USDT-PERP = ["K_LINE", "ORDER_BOOK"]
+ETH-USDT-SPOT = ["K_LINE", "ORDER_BOOK"]

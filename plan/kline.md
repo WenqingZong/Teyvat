@@ -2,7 +2,7 @@
 
 状态：provider 侧的订阅、REST 回填、实时 K 线和 ring 语义已实现，见
 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「K 线」。本文件只剩**真实策略**还没写的
-buffer；`dummy_strategy` 只逐条打印 K 线，不做交易决策，所以不在这个仓库实现它。
+buffer；`latency_analyzer` 只逐条打印 K 线，不做交易决策，所以不在这个仓库实现它。
 
 ## buffer
 
