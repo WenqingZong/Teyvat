@@ -1,6 +1,6 @@
 # Osaka 监控（Celestia）计划
 
-状态：简化版已实现——market_data_provider 和策略经 `layline::process_metrics` 采样、`layline::celestia::client` 上报（内存 Outbox、重连补发），Phanes 把 batch 写入 ClickHouse 后才回 ack，Grafana 看板已在 RedmiBook 上手动部署；`examples/celestia.rs` 是同一套上报的冒烟测试。已实现部分见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 简化版的现状」和 [`architecture/overview.md`](../architecture/overview.md)「进程监控」，本文只写未实现的部分：**磁盘 spool 与限速补发（§4.3）、心跳、阈值告警**。标 **【待定】** 的条目需要确认后再动手。
+状态：简化版已实现——market_data_provider 和策略经 `layline::process_metrics` 采样、`layline::celestia::client` 上报（内存 Outbox、重连补发），Phanes 把 batch 写入 ClickHouse 后才回 ack，Grafana 看板已在 RedmiBook 上手动部署；`examples/celestia.rs` 是同一套上报的冒烟测试。已实现部分见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 简化版的现状」和 [`architecture/overview.md`](../architecture/overview.md)「进程监控」，本文只写未实现的部分：**磁盘 spool 与限速补发（§4.3）、阈值告警**。标 **【待定】** 的条目需要确认后再动手。
 
 ## 1. 目标与约束
 
@@ -61,9 +61,8 @@ Celestia 出任何错（断线、磁盘满、编码失败）都只能**降级**�
 
 ### 5.1 Phanes 的 Celestia 模块
 
-接收、解密、写 ClickHouse、回 ack、去重、安全事件推送、客户端和进程识别、ClickHouse 健康探测均已实现（见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 入库」）。剩余：
+接收、解密、写 ClickHouse、回 ack、去重、安全事件推送、客户端和进程识别、ClickHouse 健康探测、心跳均已实现（见 [`architecture/phanes.md`](../architecture/phanes.md)「Celestia 入库」；心跳是客户端每 30 秒发一次 WebSocket Ping，见同文「Celestia 协议」）。剩余：
 
-- **心跳**：双方每 30 秒发一次 ping，防止 Cloudflare 回收空闲连接（现在靠 90 秒无消息断开加客户端重连）。
 - **阈值告警**：CPU、内存超过阈值时推送。【待定 Q4】
 - **故障隔离**：入库失败已经按运行时错误处理（不推"丢失"）；panic 仍让整个 Phanes 退出并推送、由 systemd 拉起，Celestia 代码禁止 `unwrap()`。
 

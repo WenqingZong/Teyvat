@@ -7,7 +7,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 | 名称 | 硬件与网络 | 用途 |
 |---|---|---|
 | **Osaka** | Oracle Cloud 永久免费 AMD 实例，位于大阪：1/8 OCPU（AMD EPYC 7551，2 vCPU @ 2.0 GHz）、1 GB 内存、无 swap、44 GiB 硬盘，网络 0.48 Gbps，静态公网 IPv4, 静态公网IPv6，Ubuntu 26.04（x86_64） | **测试环境**，验证实现的正确性：现在运行行情服务和策略。**磁盘上不存 API Key**，启动时向 Phanes 取。 |
-| **Tokyo** | Oracle Cloud 永久免费 ARM 实例，位于东京：4 核 Neoverse-N1、24 GB 内存、无 swap、192 GiB 硬盘，网络每核 0.48 Gbps，静态公网IPv4, 静态公网IPv6, Ubuntu 26.04（**aarch64**，部署时要按 aarch64 编译） | **生产环境**，尚未接管真实资金；也是延迟实测的基准。目前运行行情服务、策略和 market_data_recorder，以及采集用的 ClickHouse。 |
+| **Tokyo** | Contabo 提供的 AMD VPS，位于东京：6 核、12 GB 内存、200 GB 硬盘，网络 300 Mbit/s、不限流量，静态公网 IPv4、静态公网 IPv6，Ubuntu 26.04（x86_64） | **生产环境**，尚未接管真实资金；也是延迟实测的基准。目前运行行情服务、策略和 market_data_recorder，以及采集用的 ClickHouse。 |
 | **Xian** | 江苏安全云的廉价 NAT 云服务器，位于陕西西安：2 vCPU（Intel Xeon Platinum 8173M @ 2.0 GHz）、2 GB 内存，网速未知，每月流量上限 1000 GB，静态公网IPv4, 无IPv6, Ubuntu 24.04（x86_64） | **基准测试机**，只用于测量系统内部延迟，暂未启用。 |
 | **RedmiBook** | 个人笔记本（i7-8565U、8 GB、Kali Linux），家用 WiFi，无公网 IP，经 Cloudflare Tunnel 对外提供服务 | Phanes（总控），以及以后的 ClickHouse 数据库。 |
 

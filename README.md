@@ -29,7 +29,7 @@
 | 机器 | 角色 |
 |---|---|
 | **Osaka** | Oracle 免费 AMD 实例（1/8 OCPU、1 GB），测试环境：验证正确性，不测延迟 |
-| **Tokyo** | Oracle 免费 ARM 实例（4 核、24 GB），生产环境，也是延迟实测的基准；运行行情服务、策略和 market_data_recorder，以及采集用的 ClickHouse |
+| **Tokyo** | Contabo AMD VPS（6 核、12 GB、200 GB），生产环境，也是延迟实测的基准；运行行情服务、策略和 market_data_recorder，以及采集用的 ClickHouse |
 | **Xian** | 廉价 NAT 云服务器，基准测试机（只测系统内部延迟），暂未启用 |
 | **RedmiBook** | 家用笔记本，无公网 IP，经 Cloudflare Tunnel 运行 Phanes、ClickHouse 和 Grafana |
 
