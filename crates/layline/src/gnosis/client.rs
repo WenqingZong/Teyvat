@@ -8,6 +8,8 @@ use secrecy::SecretBox;
 use serde::Deserialize;
 use url::Url;
 
+use crate::build::RELEASE_BUILD;
+use crate::config::transport_is_acceptable;
 use crate::noise::{StaticKey, deserialize_key};
 
 /// The `[gnosis_client]` table of the config. Like Phanes itself, each service has its own key
@@ -23,6 +25,28 @@ pub struct GnosisClientConfig {
     /// Base64 X25519 public key of Phanes Gnosis.
     #[serde(deserialize_with = "deserialize_key")]
     pub phanes_gnosis_public_key: SecretBox<StaticKey>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GnosisUrlError {
+    #[error("{0} is not an http(s) url")]
+    UnsupportedScheme(Url),
+    #[error("plaintext Gnosis url is not allowed off loopback in release builds: {0}")]
+    UnencryptedPublicUrl(Url),
+}
+
+impl GnosisClientConfig {
+    /// Debug builds accept plaintext URLs for local verification; release builds accept plaintext
+    /// only to loopback.
+    pub fn validate(&self) -> Result<(), GnosisUrlError> {
+        if !matches!(self.url.scheme(), "http" | "https") {
+            return Err(GnosisUrlError::UnsupportedScheme(self.url.clone()));
+        }
+        if !transport_is_acceptable(&self.url, RELEASE_BUILD) {
+            return Err(GnosisUrlError::UnencryptedPublicUrl(self.url.clone()));
+        }
+        Ok(())
+    }
 }
 
 /// Written by hand so `url` prints as one URL rather than `Url`'s fields; the keys print as
@@ -79,5 +103,21 @@ mod tests {
         let valid_text = table_text(DUMMY_KEY);
         let unknown_field = format!("{valid_text}unknown = 1\n");
         assert!(toml::from_str::<GnosisClientConfig>(&unknown_field).is_err());
+    }
+
+    #[test]
+    fn validate_refuses_unsupported_schemes_and_accepts_debug_plaintext() {
+        let url = |text: &str| {
+            toml::from_str::<GnosisClientConfig>(
+                &table_text(DUMMY_KEY).replace("https://phanes.example", text),
+            )
+            .expect("the table is valid")
+        };
+        assert!(url("https://phanes.example").validate().is_ok());
+        assert!(url("http://phanes.example").validate().is_ok());
+        assert!(matches!(
+            url("ftp://phanes.example").validate(),
+            Err(GnosisUrlError::UnsupportedScheme(_))
+        ));
     }
 }

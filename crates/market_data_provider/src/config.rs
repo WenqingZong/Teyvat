@@ -37,6 +37,7 @@ impl MarketDataProviderConfig {
     /// Gnosis private key and the Bark credentials.
     pub fn load(path: &Path) -> Result<Self> {
         let config: Self = read_secret_toml(path)?;
+        config.gnosis_client_config.validate()?;
         config.celestia_client_config.validate()?;
         // The keys and the Bark credentials are `secrecy` types, which `Debug` redacts.
         let path = path.display();

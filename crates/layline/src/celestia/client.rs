@@ -23,7 +23,8 @@ use url::{ParseError, Url};
 
 use super::{Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Initiator, Sample, Session};
 use crate::backoff::exponential_backoff;
-use crate::config::LogUrl;
+use crate::build::RELEASE_BUILD;
+use crate::config::{LogUrl, transport_is_acceptable};
 use crate::noise::{StaticKey, deserialize_key};
 use crate::process_metrics::run_process_monitor;
 use crate::shutdown::{ShutdownSignal, shutdown_signal};
@@ -72,6 +73,8 @@ pub enum CelestiaUrlError {
     Parse(#[from] ParseError),
     #[error("{0} is not an http(s) or ws(s) url")]
     UnsupportedScheme(Url),
+    #[error("plaintext Celestia url is not allowed in release builds: {0}")]
+    UnencryptedPublicUrl(Url),
 }
 
 /// The `[celestia_client]` table of every reporting process's config. The Noise key authenticates the
@@ -107,9 +110,14 @@ fn copy_key(key: &SecretBox<StaticKey>) -> SecretBox<StaticKey> {
 }
 
 impl CelestiaClientConfig {
-    /// Fails on a URL that is not http(s) or ws(s), so loading a config refuses to start.
+    /// Fails on a URL that is not http(s) or ws(s), and in release builds on plaintext off
+    /// loopback, so loading a config refuses to start.
     pub fn validate(&self) -> Result<(), CelestiaUrlError> {
-        build_celestia_url(&self.url).map(|_| ())
+        build_celestia_url(&self.url)?;
+        if !transport_is_acceptable(&self.url, RELEASE_BUILD) {
+            return Err(CelestiaUrlError::UnencryptedPublicUrl(self.url.0.clone()));
+        }
+        Ok(())
     }
 }
 

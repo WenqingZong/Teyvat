@@ -18,10 +18,11 @@ use futures::SinkExt;
 use secrecy::SecretBox;
 use serde::{Deserialize, Serialize};
 use tokio::select;
+use tokio::spawn;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::oneshot::{Receiver as OneshotReceiver, Sender as OneshotSender, channel};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
 use super::ConnectionError;
@@ -46,6 +47,12 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// below it.
 const RECONNECT_PUSH_MIN_SILENCE: Duration = Duration::from_secs(60);
 const _: () = assert!(RECONNECT_PUSH_MIN_SILENCE.as_secs() < IDLE_TIMEOUT.as_secs());
+/// How long a lost connection waits for its reporter to reconnect before the phone is told.
+#[cfg(not(test))]
+const DISCONNECT_NOTIFY_DELAY: Duration = Duration::from_secs(15);
+/// Short enough for the connection tests, which only wait for the push.
+#[cfg(test)]
+const DISCONNECT_NOTIFY_DELAY: Duration = Duration::from_millis(100);
 /// The reason the close push gives when the client closed the connection without naming one.
 const CLOSED_BY_CLIENT_REASON: &str = "原因未汇报";
 
@@ -61,6 +68,9 @@ pub struct CelestiaState {
     /// holds its old connection, one whose link died unnoticed, replaces it: dropping the old
     /// connection's sender ends it.
     connections: Mutex<HashMap<Reporter, OneshotSender<()>>>,
+    /// Lost connections waiting out `DISCONNECT_NOTIFY_DELAY`. A reconnection drops the sender and
+    /// cancels the push.
+    pending_disconnections: Mutex<HashMap<Reporter, OneshotSender<()>>>,
 }
 impl CelestiaState {
     pub fn new(
@@ -78,6 +88,7 @@ impl CelestiaState {
             ),
             notification_sender,
             connections: Mutex::default(),
+            pending_disconnections: Mutex::default(),
         }
     }
 
@@ -110,6 +121,34 @@ impl CelestiaState {
         self.connections
             .lock()
             .expect("nothing panics while holding the connections")
+    }
+
+    /// Returns whether a lost connection of `reporter` was still waiting to be pushed and cancels
+    /// that push.
+    fn cancel_pending_disconnection(&self, reporter: &Reporter) -> bool {
+        self.lock_pending_disconnections()
+            .remove(reporter)
+            .is_some()
+    }
+
+    /// Removes the pending disconnect whose sender `receiver` pairs with; `false` if a
+    /// reconnection already canceled it.
+    fn take_pending_disconnection(
+        &self,
+        reporter: &Reporter,
+        receiver: &mut OneshotReceiver<()>,
+    ) -> bool {
+        let mut pending = self.lock_pending_disconnections();
+        if matches!(receiver.try_recv(), Err(TryRecvError::Closed)) {
+            return false;
+        }
+        pending.remove(reporter).is_some()
+    }
+
+    fn lock_pending_disconnections(&self) -> MutexGuard<'_, HashMap<Reporter, OneshotSender<()>>> {
+        self.pending_disconnections
+            .lock()
+            .expect("nothing panics while holding pending disconnections")
     }
 }
 
@@ -148,6 +187,7 @@ async fn upgrade(
                         );
                     }
                 };
+            let reconnected_within_delay = state.cancel_pending_disconnection(&reporter);
             let (new_sender, mut new_receiver) = channel();
             if let Some(previous_sender) = state.register(&reporter, new_sender) {
                 // Dropping it tells the previous connection that it was replaced; that connection
@@ -155,6 +195,8 @@ async fn upgrade(
                 // the reconnect.
                 drop(previous_sender);
                 info!("Celestia reporter {reporter} reconnected, replacing its old connection");
+            } else if reconnected_within_delay {
+                info!("Celestia reporter {reporter} reconnected before its loss was pushed");
             } else {
                 info!("Celestia reporter {reporter} connected");
                 enqueue(
@@ -189,24 +231,56 @@ async fn upgrade(
             // Checked after the exchange ends whatever ended it: a connection that ended on its
             // own just as its replacement arrived still announces the reconnect.
             let own_sender_option = state.unregister(&reporter, &mut new_receiver);
-            let notification_option = match own_sender_option {
+            match own_sender_option {
                 // A newer connection of the reporter replaced this one.
-                None => reconnect_notification(reporter, last_message_at.elapsed()),
+                None => {
+                    if let Some(notification) =
+                        reconnect_notification(reporter, last_message_at.elapsed())
+                    {
+                        enqueue(&state.notification_sender, notification);
+                    }
+                }
                 Some(_own_sender) => match exchange_result {
-                    Ok(reason) => Some(Notification::CelestiaClosed { reporter, reason }),
+                    Ok(reason) => enqueue(
+                        &state.notification_sender,
+                        Notification::CelestiaClosed { reporter, reason },
+                    ),
                     // A database failure is Phanes' problem, not a lost link: the client keeps the
                     // batches and resends them, so do not tell the phone the reporter vanished.
-                    Err(ConnectionError::Storage(_)) => None,
-                    Err(error) => Some(Notification::CelestiaDisconnected {
+                    Err(ConnectionError::Storage(_)) => {}
+                    Err(error) => schedule_disconnection_notification(
+                        Arc::clone(&state),
                         reporter,
-                        reason: error.to_string(),
-                    }),
+                        error.to_string(),
+                    ),
                 },
-            };
-            if let Some(notification) = notification_option {
-                enqueue(&state.notification_sender, notification);
             }
         })
+}
+
+/// Pushes the loss of `reporter` after `DISCONNECT_NOTIFY_DELAY`, unless a reconnection cancels it
+/// first.
+fn schedule_disconnection_notification(
+    state: Arc<CelestiaState>,
+    reporter: Reporter,
+    reason: String,
+) {
+    let (cancel_sender, mut cancel_receiver) = channel();
+    state
+        .lock_pending_disconnections()
+        .insert(reporter.clone(), cancel_sender);
+    spawn(async move {
+        select! {
+            _ = &mut cancel_receiver => return,
+            _ = sleep(DISCONNECT_NOTIFY_DELAY) => {}
+        }
+        if state.take_pending_disconnection(&reporter, &mut cancel_receiver) {
+            enqueue(
+                &state.notification_sender,
+                Notification::CelestiaDisconnected { reporter, reason },
+            );
+        }
+    });
 }
 
 /// The push for a connection that a newer connection of its reporter replaced: `None`, only a log
@@ -1308,6 +1382,19 @@ mod tests {
             harness.next_notification().await,
             Some(closed(CLOSED_BY_CLIENT_REASON))
         );
+    }
+
+    /// A connection that ends and comes back within `DISCONNECT_NOTIFY_DELAY` pushes nothing: the
+    /// loss is canceled and the reconnect replaces it.
+    #[tokio::test]
+    async fn quick_reconnect_cancels_the_loss_and_skips_the_connect_push() {
+        let mut harness = harness().await;
+        let (socket, _) = harness.connect().await;
+        drop(socket);
+        sleep(Duration::from_millis(10)).await;
+        let (new_socket, _) = harness.handshake().await;
+        assert_eq!(harness.next_notification().await, None);
+        drop(new_socket);
     }
 
     #[test]
