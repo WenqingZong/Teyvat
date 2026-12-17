@@ -6,7 +6,7 @@ use std::str::FromStr;
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 use super::endpoint::exchange_info;
@@ -117,14 +117,38 @@ fn build_rules(
     let mut rules = InstrumentRules::new();
     for instrument in ordered {
         let exchange_symbol = venue_symbol(instrument);
-        // The strategy explicitly listed this instrument; when the exchange does not return it,
-        // the configuration is wrong. Fail fast and name the instrument so the operator can fix it.
+        // The strategy requested this instrument, or needs its perpetual for a spot index price;
+        // when the exchange does not return it, the configuration is wrong. Fail fast and name it.
         let symbol = symbols
             .iter()
             .find(|symbol| symbol["symbol"].as_str() == Some(exchange_symbol.as_str()))
             .unwrap_or_else(|| panic!("Binance did not return {exchange_symbol} for {instrument}"));
         let pretty = to_pretty_json(symbol);
         info!("{instrument} from {endpoint}:\n{pretty}");
+        if instrument.underlying_type == UnderlyingType::Perpetual {
+            let actual = symbol["underlyingType"].as_str().unwrap_or("<missing>");
+            let is_stock = instrument.base.is_stock_currency();
+            if is_stock && actual == "PREMARKET" {
+                warn!(
+                    "{exchange_symbol} for {instrument} has underlyingType PREMARKET; accepting it as a stock underlying"
+                );
+            }
+            let matches = if is_stock {
+                actual == "EQUITY" || actual.ends_with("_EQUITY") || actual == "PREMARKET"
+            } else {
+                actual == "COIN"
+            };
+            if !matches {
+                let expected = if is_stock {
+                    "EQUITY, *_EQUITY or PREMARKET"
+                } else {
+                    "COIN"
+                };
+                panic!(
+                    "Binance {exchange_symbol} for {instrument} has underlyingType {actual:?}, expected {expected}: the subscribed instrument resolved to a different underlying class"
+                );
+            }
+        }
         let status = symbol["status"]
             .as_str()
             .expect("an exchange info symbol has a status");
@@ -244,12 +268,94 @@ mod tests {
             "symbols": [{
                 "symbol": "GOOGLUSDT",
                 "status": "TRADING",
+                "underlyingType": "EQUITY",
                 "filters": filters(json!({"filterType": "MIN_NOTIONAL", "notional": "5"})),
             }],
         });
         let stock = instrument(Currency::Googl, UnderlyingType::Perpetual);
         let rules = build_rules(&HashSet::from([stock]), &exchange_info, endpoint());
         assert_eq!(dec!(5), rules[&stock].minimum_notional_size);
+    }
+
+    #[test]
+    fn a_regional_equity_underlying_is_accepted() {
+        let exchange_info = json!({
+            "symbols": [{
+                "symbol": "HK0700USDT",
+                "status": "TRADING",
+                "underlyingType": "HK_EQUITY",
+                "filters": filters(json!({"filterType": "MIN_NOTIONAL", "notional": "5"})),
+            }],
+        });
+        let stock = instrument(Currency::Hk0700, UnderlyingType::Perpetual);
+        let rules = build_rules(&HashSet::from([stock]), &exchange_info, endpoint());
+        assert_eq!(dec!(5), rules[&stock].minimum_notional_size);
+    }
+
+    #[test]
+    fn a_premarket_stock_underlying_is_accepted() {
+        let exchange_info = json!({
+            "symbols": [{
+                "symbol": "SPCXUSDT",
+                "status": "TRADING",
+                "underlyingType": "PREMARKET",
+                "filters": filters(json!({"filterType": "MIN_NOTIONAL", "notional": "5"})),
+            }],
+        });
+        let stock = instrument(Currency::Spcx, UnderlyingType::Perpetual);
+        let rules = build_rules(&HashSet::from([stock]), &exchange_info, endpoint());
+        assert_eq!(dec!(5), rules[&stock].minimum_notional_size);
+    }
+
+    #[test]
+    fn a_crypto_perpetual_with_a_coin_underlying_is_accepted() {
+        let exchange_info = json!({
+            "symbols": [{
+                "symbol": "BTCUSDT",
+                "status": "TRADING",
+                "underlyingType": "COIN",
+                "filters": filters(json!({"filterType": "MIN_NOTIONAL", "notional": "5"})),
+            }],
+        });
+        let crypto = instrument(Currency::Btc, UnderlyingType::Perpetual);
+        let rules = build_rules(&HashSet::from([crypto]), &exchange_info, endpoint());
+        assert_eq!(dec!(5), rules[&crypto].minimum_notional_size);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected EQUITY, *_EQUITY or PREMARKET")]
+    fn a_stock_perpetual_must_not_resolve_to_a_coin() {
+        let exchange_info = json!({
+            "symbols": [{
+                "symbol": "ANTUSDT",
+                "status": "TRADING",
+                "underlyingType": "COIN",
+                "filters": filters(json!({"filterType": "MIN_NOTIONAL", "notional": "5"})),
+            }],
+        });
+        build_rules(
+            &HashSet::from([instrument(Currency::Ant, UnderlyingType::Perpetual)]),
+            &exchange_info,
+            endpoint(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "expected COIN")]
+    fn a_crypto_perpetual_must_not_resolve_to_an_equity() {
+        let exchange_info = json!({
+            "symbols": [{
+                "symbol": "BTCUSDT",
+                "status": "TRADING",
+                "underlyingType": "EQUITY",
+                "filters": filters(json!({"filterType": "MIN_NOTIONAL", "notional": "5"})),
+            }],
+        });
+        build_rules(
+            &HashSet::from([instrument(Currency::Btc, UnderlyingType::Perpetual)]),
+            &exchange_info,
+            endpoint(),
+        );
     }
 
     #[test]

@@ -13,10 +13,9 @@ use url::Url;
 
 use super::endpoint::{kline as kline_endpoint, kline_limit};
 use super::venue_stream::venue_symbol;
-use crate::time::milliseconds_to_nanoseconds;
 use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
-use layline::time::get_current_timestamp_nanoseconds;
+use layline::time::{get_current_timestamp_nanoseconds, milliseconds_to_nanoseconds};
 use layline::types::{
     Instrument, KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
 };

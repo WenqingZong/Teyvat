@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use super::coordinator::Coordinator;
 use super::format_topics;
-use crate::exchanges::{connected_apis, fetch_instrument_rules, fetch_klines};
+use crate::exchanges::{connected_apis, fetch_instrument_rules, fetch_klines, rule_instruments};
 use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::provider_api::{
@@ -255,8 +255,7 @@ async fn fetch_needed_instrument_rules(
     state: &ServerState,
     topics: &HashSet<Topic>,
 ) -> Result<(), Rejection> {
-    let requested_instruments: HashSet<Instrument> =
-        topics.iter().map(|topic| topic.instrument).collect();
+    let requested_instruments = rule_instruments(topics);
     if requested_instruments.is_empty() {
         return Ok(());
     }

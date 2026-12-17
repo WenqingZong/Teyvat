@@ -17,7 +17,9 @@ use layline::bark::Notifier;
 use layline::rate_limit::FixedWindow;
 use layline::rest::{HostBudget, RestClient};
 use layline::types::{ConnectedApi, ConnectedApis};
-use layline::types::{Exchange, Instrument, InstrumentRules, Kline, MarketData, Topic};
+use layline::types::{
+    Exchange, Instrument, InstrumentRules, Kline, MarketData, MarketDataType, Topic, UnderlyingType,
+};
 use okx::OkxConnector;
 pub(crate) use router::ExchangeRouter;
 
@@ -75,6 +77,26 @@ fn instruments_by_exchange(
     instruments_by_exchange
 }
 
+/// Instruments whose rules the request needs. A Binance spot index price is fed by the same
+/// underlying's perpetual, so that perpetual must be validated too even when the strategy only
+/// names the spot instrument.
+pub(crate) fn rule_instruments(topics: &HashSet<Topic>) -> HashSet<Instrument> {
+    let mut instruments = HashSet::new();
+    for topic in topics {
+        instruments.insert(topic.instrument);
+        if topic.instrument.exchange == Exchange::Binance
+            && topic.instrument.underlying_type == UnderlyingType::Spot
+            && topic.market_data_type == MarketDataType::IndexPrice
+        {
+            instruments.insert(Instrument {
+                underlying_type: UnderlyingType::Perpetual,
+                ..topic.instrument
+            });
+        }
+    }
+    instruments
+}
+
 /// What every connector may need besides its venue; each worker gets its own clone.
 #[derive(Clone)]
 pub(crate) struct ConnectorContext {
@@ -126,7 +148,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::gnosis_client::tests::unreachable_gnosis_client;
     use layline::testing::test_instrument;
-    use layline::types::{Currency, UnderlyingType};
+    use layline::types::{Currency, MarketDataType, UnderlyingType};
 
     #[tokio::test]
     async fn okx_has_no_instrument_rules() {
@@ -143,6 +165,27 @@ pub(crate) mod tests {
                 .expect("the OKX dummy never fails")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_binance_spot_index_price_also_needs_its_perpetual_rule() {
+        let spot = test_instrument(
+            Exchange::Binance,
+            Currency::Btc,
+            Currency::Usdt,
+            UnderlyingType::Spot,
+        );
+        let market_data_type = MarketDataType::IndexPrice;
+        let instruments = rule_instruments(&HashSet::from([Topic {
+            instrument: spot,
+            market_data_type,
+        }]));
+        assert!(instruments.contains(&spot));
+        assert!(instruments.contains(&Instrument {
+            underlying_type: UnderlyingType::Perpetual,
+            ..spot
+        }));
+        assert_eq!(2, instruments.len());
     }
 
     /// For connectors that never fetch a key or alert, such as OKX's.

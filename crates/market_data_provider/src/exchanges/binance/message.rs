@@ -15,7 +15,7 @@ use tracing::{error, warn};
 
 use super::kline::WsKlineMessage;
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
-use crate::time::milliseconds_to_nanoseconds;
+use layline::time::milliseconds_to_nanoseconds;
 use layline::types::{
     Bbo, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel,
     Side, Topic, Trade,
@@ -385,13 +385,12 @@ pub(super) fn event_to_market_data(
     received_time_nanoseconds: NonZeroU64,
 ) -> Result<Option<MarketData>> {
     let latency_metric = LatencyMetric::received(received_time_nanoseconds);
-    let exchange_time_nanoseconds_option = data
-        .transaction_time_milliseconds
-        .map(milliseconds_to_nanoseconds);
     let market_data = match topic.market_data_type {
         MarketDataType::Bbo => MarketData::Bbo(Bbo {
             instrument: topic.instrument,
-            exchange_time_nanoseconds: exchange_time_nanoseconds_option,
+            exchange_time_nanoseconds: data
+                .transaction_time_milliseconds
+                .map(milliseconds_to_nanoseconds),
             latency_metric,
             ask_price: required(data.ask_price, "a")?,
             ask_size: required(data.ask_size, "A")?,
@@ -405,7 +404,9 @@ pub(super) fn event_to_market_data(
             }
             MarketData::Trade(Trade {
                 instrument: topic.instrument,
-                exchange_time_nanoseconds: exchange_time_nanoseconds_option,
+                exchange_time_nanoseconds: data
+                    .transaction_time_milliseconds
+                    .map(milliseconds_to_nanoseconds),
                 latency_metric,
                 price: required(data.price, "p")?,
                 size: required(data.size, "q")?,
@@ -416,7 +417,9 @@ pub(super) fn event_to_market_data(
         // Binance aggregates only market trades, so no order type is checked.
         MarketDataType::AggregateTrade => MarketData::AggregateTrade(Trade {
             instrument: topic.instrument,
-            exchange_time_nanoseconds: exchange_time_nanoseconds_option,
+            exchange_time_nanoseconds: data
+                .transaction_time_milliseconds
+                .map(milliseconds_to_nanoseconds),
             latency_metric,
             price: required(data.price, "p")?,
             size: required(data.size, "q")?,
@@ -728,6 +731,21 @@ mod tests {
         assert_eq!(
             RECEIVED_TIME_NANOSECONDS,
             price.latency_metric.provider_receive_time_nanoseconds
+        );
+    }
+
+    #[test]
+    fn an_index_price_with_zero_next_funding_time_uses_event_time() {
+        let event = FUTURES_MARK_PRICE.replace("\"T\":1795724700000", "\"T\":0");
+        let topic = topic(UnderlyingType::Spot, MarketDataType::IndexPrice);
+        let Some(MarketData::IndexPrice(price)) =
+            parse_event(&event, topic).expect("a valid event")
+        else {
+            panic!("an index price is expected");
+        };
+        assert_eq!(
+            NonZeroU64::new(1_795_723_910_613_000_000).expect("not zero"),
+            price.exchange_time_nanoseconds
         );
     }
 
