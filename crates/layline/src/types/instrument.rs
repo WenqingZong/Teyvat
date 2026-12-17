@@ -91,7 +91,8 @@ mod tests {
 
     #[test]
     fn malformed_key_is_refused() {
-        for key in ["BTC-USDT", "BTC-DOGE-SPOT", "BTC-USDT-bbo"] {
+        // AI TODO: 这里应该为每个测试用例添加一行comment, 简要说明下为什么malformed
+        for key in ["BTC-USDT", "BTC-ZZZ-SPOT", "BTC-USDT-bbo"] {
             assert!(Instrument::from_key(Exchange::Binance, key).is_err());
         }
     }

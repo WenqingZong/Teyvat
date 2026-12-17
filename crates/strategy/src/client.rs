@@ -24,6 +24,9 @@ const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 // Far below the provider's lease; a restarted provider gets the topics back within this interval.
 const RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(10);
+/// `/subscribe` can backfill k line history for many instruments before it answers, so it gets longer than
+/// the shared HTTP timeout. Resubscribe has no k line history and keeps that shorter timeout.
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One strategy's subscription to the provider: the same request, first to subscribe, then to
 /// resubscribe.
@@ -83,7 +86,9 @@ impl ProviderSession {
     /// Retries until the provider accepts every topic; fails at once if it rejects a topic or
     /// refuses the request itself.
     pub async fn subscribe(&self) -> Result<Vec<Subscription>> {
-        let response = self.post_with_retry(SUBSCRIBE_PATH).await?;
+        let response = self
+            .post_with_retry(SUBSCRIBE_PATH, Some(SUBSCRIBE_TIMEOUT))
+            .await?;
         self.update_instrument_rules(instrument_rules_from_response(&response));
         extract_successful_subscriptions(response.results)
     }
@@ -114,12 +119,19 @@ impl ProviderSession {
     }
 
     async fn post(&self, path: &str) -> Result<SubscriptionResponse> {
-        let response = self
-            .client
-            .post(self.url_of(path))
-            .json(&self.request)
-            .send()
-            .await?;
+        self.post_with_timeout(path, None).await
+    }
+
+    async fn post_with_timeout(
+        &self,
+        path: &str,
+        timeout_option: Option<Duration>,
+    ) -> Result<SubscriptionResponse> {
+        let mut request = self.client.post(self.url_of(path)).json(&self.request);
+        if let Some(timeout) = timeout_option {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
             // The body of an error answer carries the provider's reason.
@@ -133,10 +145,14 @@ impl ProviderSession {
     }
 
     /// Retries until the provider answers, unless it refuses the request itself.
-    async fn post_with_retry(&self, path: &str) -> Result<SubscriptionResponse> {
+    async fn post_with_retry(
+        &self,
+        path: &str,
+        timeout_option: Option<Duration>,
+    ) -> Result<SubscriptionResponse> {
         let mut failures = 0;
         loop {
-            match self.post(path).await {
+            match self.post_with_timeout(path, timeout_option).await {
                 Ok(response) => return Ok(response),
                 Err(error) if error.is::<Refusal>() => return Err(error),
                 Err(error) => {

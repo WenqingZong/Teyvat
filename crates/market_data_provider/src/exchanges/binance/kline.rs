@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 
 use anyhow::{Context, Result};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -19,6 +20,10 @@ use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{
     Instrument, KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
 };
+
+/// How many history requests may be in flight at once. The host rate limit still controls the total
+/// spend; this only keeps a large subscription from serializing hundreds of round trips.
+const HISTORY_FETCH_CONCURRENCY: usize = 16;
 
 /// A k line's prices and volumes. Binance sends this as a websocket object with named fields; a REST
 /// array holds the same values positionally but has no `x` and is adapted by `RawKlineArray` below.
@@ -143,12 +148,15 @@ pub(crate) async fn fetch_klines(
 ) -> Result<HashMap<Instrument, Vec<Kline>>> {
     let mut instruments: Vec<Instrument> = instruments.iter().copied().collect();
     instruments.sort_by_cached_key(|instrument| venue_symbol(*instrument));
-    let mut klines_by_instrument = HashMap::new();
-    for instrument in instruments {
-        let klines = fetch_instrument_klines(rest_client, demo, instrument).await?;
-        klines_by_instrument.insert(instrument, klines);
-    }
-    Ok(klines_by_instrument)
+    stream::iter(instruments)
+        .map(|instrument| async move {
+            let klines = fetch_instrument_klines(rest_client, demo, instrument).await?;
+            Ok::<_, anyhow::Error>((instrument, klines))
+        })
+        // AI TODO: 我并不反对控制并发请求的数量, 但是, 我可以问下为什么要这么做吗? 我们不是已经实现过rate limiter了吗? 为什么在这里还要控制并发?
+        .buffer_unordered(HISTORY_FETCH_CONCURRENCY)
+        .try_collect()
+        .await
 }
 
 async fn fetch_instrument_klines(

@@ -160,7 +160,7 @@ deploy/latency_analyzer/latency_analyzer.sh install
 
 脚本会编译 release 二进制、安装 unit，把 `strategy.example.toml` 复制为 `/etc/latency_analyzer/strategy.toml`（600，已有则保留），**每次**都从行情服务的配置拷来 `[celestia_client]`（所以必须先装好、填好行情服务），然后重启并在几秒后确认仍在运行；配置无效时进程退出，日志里有原因。
 
-`strategy.toml` 是所有策略共用的格式，字段见[模板](latency_analyzer/strategy.example.toml)和 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)：
+`strategy.toml` 是所有策略共用的格式，字段见[模板](latency_analyzer/strategy.example.toml)和 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)。模板默认是实盘（`demo = false`）的全量订阅；demo 环境用 `deploy/latency_analyzer/strategy.demo.example.toml`，它只列出 demo 交易所返回为 `TRADING` 的品种：
 
 - `strategy_name`：策略名，也是它在 `/dev/shm/market_data_provider/` 下的 ring 目录名；
 - `provider_address`：行情服务的 HTTP 地址，即 `127.0.0.1:<market_data_provider.toml 的 port>`；
@@ -196,7 +196,7 @@ clickhouse-client --multiquery --database market_data < deploy/clickhouse/market
 deploy/market_data_recorder/market_data_recorder.sh install
 ```
 
-脚本会编译 release 二进制、安装 unit、从模板生成 `/etc/market_data_recorder/strategy.toml` 和 `/etc/market_data_recorder/irminsul.toml`（都为 600，已有则保留），并和 latency_analyzer 一样**每次**从行情服务的配置拷来 `[celestia_client]` 表；然后重启并检查进程仍在运行。需要手填：
+脚本会编译 release 二进制、安装 unit、从模板生成 `/etc/market_data_recorder/strategy.toml` 和 `/etc/market_data_recorder/irminsul.toml`（都为 600，已有则保留），并和 latency_analyzer 一样**每次**从行情服务的配置拷来 `[celestia_client]` 表；然后重启并检查进程仍在运行。模板默认是实盘（`demo = false`）的全量订阅；demo 环境用 `deploy/market_data_recorder/strategy.demo.example.toml`，它只列出 demo 交易所返回为 `TRADING` 的品种。需要手填：
 
 - `/etc/market_data_recorder/strategy.toml`：`demo` 与行情服务一致；`[topics.<交易所>]` 只允许 `K_LINE`、`ORDER_BOOK`，每个需要采集的 instrument 两种都要写；
 - `/etc/market_data_recorder/irminsul.toml`：ClickHouse 的 `url`、`database`、`user`、`password`（本机明文 http 可用，建议用只有该库读写权限的账号）。

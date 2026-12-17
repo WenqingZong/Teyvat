@@ -86,19 +86,116 @@ pub(super) fn venue_symbol(instrument: Instrument) -> String {
         ..
     } = instrument;
     let base = match (underlying_type, base) {
-        (
-            UnderlyingType::Spot,
-            Currency::Aapl
-            | Currency::Amzn
-            | Currency::Googl
-            | Currency::Meta
-            | Currency::Msft
-            | Currency::Nvda
-            | Currency::Tsla,
-        ) => format!("{base}B"),
+        (UnderlyingType::Spot, base) if is_stock_currency(base) => format!("{base}B"),
         _ => base.to_string(),
     };
     format!("{base}{quote}")
+}
+
+/// Binance lists a stock's spot market as a bStock: the base asset gets a `B` suffix, while the
+/// perpetual keeps the plain ticker.
+fn is_stock_currency(currency: Currency) -> bool {
+    matches!(
+        currency,
+        Currency::Aaoi
+            | Currency::Aapl
+            | Currency::Alab
+            | Currency::Amat
+            | Currency::Amd
+            | Currency::Amzn
+            | Currency::Ant
+            | Currency::App
+            | Currency::Arm
+            | Currency::Asml
+            | Currency::Asts
+            | Currency::Avgo
+            | Currency::Axti
+            | Currency::Baba
+            | Currency::Be
+            | Currency::Bito
+            | Currency::Bmnr
+            | Currency::Bnc
+            | Currency::Cbrs
+            | Currency::Cohr
+            | Currency::Coin
+            | Currency::Cost
+            | Currency::Crcl
+            | Currency::Crdo
+            | Currency::Crwd
+            | Currency::Crwv
+            | Currency::Cxmt
+            | Currency::Dell
+            | Currency::Djt
+            | Currency::Dram
+            | Currency::Ewt
+            | Currency::Ewy
+            | Currency::Flnc
+            | Currency::Gigadev
+            | Currency::Glw
+            | Currency::Googl
+            | Currency::Hk0700
+            | Currency::Hk1810
+            | Currency::Hood
+            | Currency::Hyundai
+            | Currency::Ibm
+            | Currency::Intc
+            | Currency::Intw
+            | Currency::Iren
+            | Currency::Koru
+            | Currency::Kstr
+            | Currency::Lite
+            | Currency::Lly
+            | Currency::Lrcx
+            | Currency::Meta
+            | Currency::Minimax
+            | Currency::Mrna
+            | Currency::Mrvl
+            | Currency::Msft
+            | Currency::Mstr
+            | Currency::Mstu
+            | Currency::Mu
+            | Currency::Muu
+            | Currency::Mvll
+            | Currency::Nbis
+            | Currency::Nflx
+            | Currency::Nvda
+            | Currency::Nvdl
+            | Currency::Onds
+            | Currency::Orcl
+            | Currency::Panw
+            | Currency::Pltr
+            | Currency::Qcom
+            | Currency::Qqq
+            | Currency::Ram
+            | Currency::Rklb
+            | Currency::Samsung
+            | Currency::Shaz
+            | Currency::Skdd
+            | Currency::Skhy
+            | Currency::Skhynix
+            | Currency::Skuu
+            | Currency::Smci
+            | Currency::Sndk
+            | Currency::Snxx
+            | Currency::Soxl
+            | Currency::Soxs
+            | Currency::Spcx
+            | Currency::Spy
+            | Currency::Sqqq
+            | Currency::Strc
+            | Currency::Stxx
+            | Currency::Tencent
+            | Currency::Tqqq
+            | Currency::Tsla
+            | Currency::Tsm
+            | Currency::Ttwo
+            | Currency::Unitree
+            | Currency::Usar
+            | Currency::Uvxy
+            | Currency::Wdc
+            | Currency::Zhipu
+            | Currency::Zhongji
+    )
 }
 
 /// The stream name of an SBE event, which carries its symbol but not its stream. Written into `buffer`,
@@ -225,6 +322,22 @@ mod tests {
     fn stock_tokens_are_spelled_with_a_b_only_on_spot() {
         let spot = stock_topic(UnderlyingType::Spot, MarketDataType::Bbo);
         assert_eq!("AAPLBUSDT", venue_symbol(spot.instrument));
+        let soxl_spot = Topic {
+            instrument: Instrument {
+                base: Currency::Soxl,
+                ..spot.instrument
+            },
+            ..spot
+        };
+        assert_eq!("SOXLBUSDT", venue_symbol(soxl_spot.instrument));
+        let soxl_perpetual = Topic {
+            instrument: Instrument {
+                underlying_type: UnderlyingType::Perpetual,
+                ..soxl_spot.instrument
+            },
+            ..soxl_spot
+        };
+        assert_eq!("SOXLUSDT", venue_symbol(soxl_perpetual.instrument));
         let perpetual = stock_topic(UnderlyingType::Perpetual, MarketDataType::Bbo);
         assert_eq!("AAPLUSDT", venue_symbol(perpetual.instrument));
         let bitcoin = topic(UnderlyingType::Spot, MarketDataType::Bbo);

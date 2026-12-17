@@ -494,9 +494,10 @@ mod tests {
     #[test]
     fn malformed_topics_are_rejected() {
         for topics in [
+            // AI TODO: 这里应该为每一个测试案例都添加一条comment, 简要说下为什么malformed
             json!({"Bybit": {"BTC-USDT-SPOT": ["BBO"]}}),
             json!({"Binance": {"BTC-USDT": ["BBO"]}}),
-            json!({"Binance": {"BTC-DOGE-SPOT": ["BBO"]}}),
+            json!({"Binance": {"BTC-ZZZ-SPOT": ["BBO"]}}),
             json!({"Binance": {"BTC-USDT-SPOT": ["bbo"]}}),
         ] {
             let request =
