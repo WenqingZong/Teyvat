@@ -91,8 +91,11 @@ mod tests {
 
     #[test]
     fn malformed_key_is_refused() {
-        // AI TODO: 这里应该为每个测试用例添加一行comment, 简要说明下为什么malformed
-        for key in ["BTC-USDT", "BTC-ZZZ-SPOT", "BTC-USDT-bbo"] {
+        for key in [
+            "BTC-USDT",     // no underlying type segment
+            "BTC-ZZZ-SPOT", // ZZZ is not a supported currency
+            "BTC-USDT-bbo", // the underlying type must be the uppercase enum spelling
+        ] {
             assert!(Instrument::from_key(Exchange::Binance, key).is_err());
         }
     }

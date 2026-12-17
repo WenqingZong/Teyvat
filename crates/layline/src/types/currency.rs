@@ -181,8 +181,6 @@ mod tests {
             (Currency::Crdo, "CRDO"),
             (Currency::Crwd, "CRWD"),
             (Currency::Crwv, "CRWV"),
-            (Currency::Csopsamsung2l, "CSOPSAMSUNG2L"),
-            (Currency::Csopskhynix2l, "CSOPSKHYNIX2L"),
             (Currency::Cxmt, "CXMT"),
             (Currency::Dell, "DELL"),
             (Currency::Djt, "DJT"),

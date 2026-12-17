@@ -494,11 +494,10 @@ mod tests {
     #[test]
     fn malformed_topics_are_rejected() {
         for topics in [
-            // AI TODO: 这里应该为每一个测试案例都添加一条comment, 简要说下为什么malformed
-            json!({"Bybit": {"BTC-USDT-SPOT": ["BBO"]}}),
-            json!({"Binance": {"BTC-USDT": ["BBO"]}}),
-            json!({"Binance": {"BTC-ZZZ-SPOT": ["BBO"]}}),
-            json!({"Binance": {"BTC-USDT-SPOT": ["bbo"]}}),
+            json!({"Bybit": {"BTC-USDT-SPOT": ["BBO"]}}), // Bybit is not a supported exchange
+            json!({"Binance": {"BTC-USDT": ["BBO"]}}),    // no underlying type segment
+            json!({"Binance": {"BTC-ZZZ-SPOT": ["BBO"]}}), // ZZZ is not a supported currency
+            json!({"Binance": {"BTC-USDT-SPOT": ["bbo"]}}), // market data types are uppercase
         ] {
             let request =
                 json!({"strategy_name": "latency_analyzer", "demo": false, "topics": topics});

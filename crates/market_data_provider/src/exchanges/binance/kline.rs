@@ -23,7 +23,7 @@ use layline::types::{
 
 /// How many history requests may be in flight at once. The host rate limit still controls the total
 /// spend; this only keeps a large subscription from serializing hundreds of round trips.
-const HISTORY_FETCH_CONCURRENCY: usize = 16;
+const HISTORY_FETCH_CONCURRENCY: usize = 20;
 
 /// A k line's prices and volumes. Binance sends this as a websocket object with named fields; a REST
 /// array holds the same values positionally but has no `x` and is adapted by `RawKlineArray` below.
@@ -153,7 +153,6 @@ pub(crate) async fn fetch_klines(
             let klines = fetch_instrument_klines(rest_client, demo, instrument).await?;
             Ok::<_, anyhow::Error>((instrument, klines))
         })
-        // AI TODO: 我并不反对控制并发请求的数量, 但是, 我可以问下为什么要这么做吗? 我们不是已经实现过rate limiter了吗? 为什么在这里还要控制并发?
         .buffer_unordered(HISTORY_FETCH_CONCURRENCY)
         .try_collect()
         .await

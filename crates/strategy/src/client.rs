@@ -26,7 +26,7 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 const RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(10);
 /// `/subscribe` can backfill k line history for many instruments before it answers, so it gets longer than
 /// the shared HTTP timeout. Resubscribe has no k line history and keeps that shorter timeout.
-const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(300);
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One strategy's subscription to the provider: the same request, first to subscribe, then to
 /// resubscribe.

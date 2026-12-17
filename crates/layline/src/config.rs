@@ -41,7 +41,6 @@ pub(crate) fn transport_is_acceptable(url: &Url, release_build: bool) -> bool {
     }
 }
 
-// AI TODO: 我觉得这个方法可以被删掉了, release模式下, 为什么需要支持loopback? 如果是release模式的mdp和strategy之间的沟通的话, 虽然确实是loopback的, 但是这时完全没必要调用transport_is_acceptable不就可以了? 写这份代码反而是平白无故增添diff
 fn is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(address)) => address.is_loopback(),
