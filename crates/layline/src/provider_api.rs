@@ -59,6 +59,31 @@
 //!   }
 //! }
 //!
+//! A history bar is the array `[open_price, close_price, high_price, low_price, base_volume,
+//! quote_volume, open_time_nanoseconds, close_time_nanoseconds]`; its instrument is the map key,
+//! and history bars have no latency or exchange time.
+//!
+//! POST /k_line_history
+//! {
+//!   "demo": false,
+//!   "instruments": {
+//!     "Binance": ["BTC-USDT-SPOT"]
+//!   }
+//! }
+//!
+//! 200 OK
+//! {
+//!   "results": {
+//!     "Binance": {
+//!       "BTC-USDT-SPOT": {
+//!         "Ok": [
+//!           ["1", "1", "1", "1", "1", "1", 1, 300000000000]
+//!         ]
+//!       }
+//!     }
+//!   }
+//! }
+//!
 //! GET /connected_apis
 //! {
 //!   "Binance": [
@@ -73,13 +98,17 @@
 //! ```
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Formatter, Result as FormatResult};
+use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::path::PathBuf;
 
+use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub use crate::types::{ConnectedApi, ConnectedApis, Subscription};
-use crate::types::{Exchange, Instrument, InstrumentRule, MarketDataType, StrategyName, Topic};
+use crate::types::{
+    Exchange, Instrument, InstrumentRule, Kline, LatencyMetric, MarketDataType, StrategyName, Topic,
+};
 
 pub const HEALTH_PATH: &str = "/health";
 pub const INFO_PATH: &str = "/info";
@@ -89,6 +118,8 @@ pub const SUBSCRIBE_PATH: &str = "/subscribe";
 pub const RESUBSCRIBE_PATH: &str = "/resubscribe";
 pub const UNSUBSCRIBE_PATH: &str = "/unsubscribe";
 pub const SUBSCRIBED_PATH: &str = "/subscribed";
+/// Fetches completed k line history without changing a subscription or any ring.
+pub const KLINE_HISTORY_PATH: &str = "/k_line_history";
 pub const CONNECTED_APIS_PATH: &str = "/connected_apis";
 
 /// Body of `/subscribe`, `/resubscribe` and `/unsubscribe`.
@@ -118,6 +149,126 @@ pub struct SubscriptionResponse {
     #[serde(with = "instrument_subscriptions")]
     pub results: HashMap<Instrument, InstrumentSubscription>,
 }
+
+/// Body of `/k_line_history`: completed k lines for the requested instruments.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct KlineHistoryRequest {
+    /// The venues' demo-trading data instead of live; each exchange serves one environment at a time.
+    pub demo: bool,
+    #[serde(with = "instrument_set")]
+    pub instruments: HashSet<Instrument>,
+}
+
+/// One historical bar. Its wire form is a JSON array; the instrument is the enclosing map key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(from = "KlineHistoryBarTuple", into = "KlineHistoryBarTuple")]
+pub struct KlineHistoryBar {
+    pub open_price: Decimal,
+    pub close_price: Decimal,
+    pub high_price: Decimal,
+    pub low_price: Decimal,
+    pub base_volume: Decimal,
+    pub quote_volume: Decimal,
+    pub open_time_nanoseconds: NonZeroU64,
+    pub close_time_nanoseconds: NonZeroU64,
+}
+
+impl From<&Kline> for KlineHistoryBar {
+    fn from(kline: &Kline) -> Self {
+        Self {
+            open_price: kline.open_price,
+            close_price: kline.close_price,
+            high_price: kline.high_price,
+            low_price: kline.low_price,
+            base_volume: kline.base_volume,
+            quote_volume: kline.quote_volume,
+            open_time_nanoseconds: kline.open_time_nanoseconds,
+            close_time_nanoseconds: kline.close_time_nanoseconds,
+        }
+    }
+}
+
+impl KlineHistoryBar {
+    pub fn into_kline(self, instrument: Instrument, latency_metric: LatencyMetric) -> Kline {
+        Kline {
+            instrument,
+            exchange_time_nanoseconds: None,
+            latency_metric,
+            open_time_nanoseconds: self.open_time_nanoseconds,
+            close_time_nanoseconds: self.close_time_nanoseconds,
+            open_price: self.open_price,
+            high_price: self.high_price,
+            low_price: self.low_price,
+            close_price: self.close_price,
+            base_volume: self.base_volume,
+            quote_volume: self.quote_volume,
+        }
+    }
+}
+
+/// The compact JSON array behind `KlineHistoryBar`: open, close, high, low, base volume, quote
+/// volume, open time, close time.
+#[derive(Deserialize, Serialize)]
+struct KlineHistoryBarTuple(
+    #[serde(with = "rust_decimal::serde::str")] Decimal,
+    #[serde(with = "rust_decimal::serde::str")] Decimal,
+    #[serde(with = "rust_decimal::serde::str")] Decimal,
+    #[serde(with = "rust_decimal::serde::str")] Decimal,
+    #[serde(with = "rust_decimal::serde::str")] Decimal,
+    #[serde(with = "rust_decimal::serde::str")] Decimal,
+    NonZeroU64,
+    NonZeroU64,
+);
+
+impl From<KlineHistoryBar> for KlineHistoryBarTuple {
+    fn from(bar: KlineHistoryBar) -> Self {
+        Self(
+            bar.open_price,
+            bar.close_price,
+            bar.high_price,
+            bar.low_price,
+            bar.base_volume,
+            bar.quote_volume,
+            bar.open_time_nanoseconds,
+            bar.close_time_nanoseconds,
+        )
+    }
+}
+
+impl From<KlineHistoryBarTuple> for KlineHistoryBar {
+    fn from(tuple: KlineHistoryBarTuple) -> Self {
+        let KlineHistoryBarTuple(
+            open_price,
+            close_price,
+            high_price,
+            low_price,
+            base_volume,
+            quote_volume,
+            open_time_nanoseconds,
+            close_time_nanoseconds,
+        ) = tuple;
+        Self {
+            open_price,
+            close_price,
+            high_price,
+            low_price,
+            base_volume,
+            quote_volume,
+            open_time_nanoseconds,
+            close_time_nanoseconds,
+        }
+    }
+}
+
+/// Body returned by `/k_line_history`, one entry per requested instrument.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct KlineHistoryResponse {
+    #[serde(with = "instrument_kline_histories")]
+    pub results: HashMap<Instrument, KlineHistoryBarResult>,
+}
+
+/// An instrument's history from oldest to newest, or why its venue request failed.
+pub type KlineHistoryBarResult = Result<Vec<KlineHistoryBar>, String>;
 
 /// The ring path to read, or why the topic was refused.
 pub type SubscriptionResult = Result<PathBuf, String>;
@@ -268,6 +419,47 @@ pub mod topic_set {
     }
 }
 
+/// `HashSet<Instrument>` as `{exchange: [instrument, ...]}`, for
+/// `#[serde(with = "instrument_set")]`; instruments are sorted for a stable encoding.
+mod instrument_set {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+    use serde::de::Error as DeserializeError;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::types::{Exchange, Instrument};
+
+    type InstrumentSetTree = BTreeMap<Exchange, BTreeSet<String>>;
+
+    pub fn serialize<SerializerType: Serializer>(
+        instruments: &HashSet<Instrument>,
+        serializer: SerializerType,
+    ) -> Result<SerializerType::Ok, SerializerType::Error> {
+        let mut tree = InstrumentSetTree::new();
+        for instrument in instruments {
+            tree.entry(instrument.exchange)
+                .or_default()
+                .insert(instrument.key());
+        }
+        tree.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, DeserializerType: Deserializer<'de>>(
+        deserializer: DeserializerType,
+    ) -> Result<HashSet<Instrument>, DeserializerType::Error> {
+        let tree = InstrumentSetTree::deserialize(deserializer)?;
+        let mut instruments = HashSet::new();
+        for (exchange, keys) in tree {
+            for key in keys {
+                instruments.insert(
+                    Instrument::from_key(exchange, &key).map_err(DeserializeError::custom)?,
+                );
+            }
+        }
+        Ok(instruments)
+    }
+}
+
 /// `HashMap<Instrument, InstrumentSubscription>` as
 /// `{exchange: {instrument: {instrument_rule: ..., market_data_type: result}}}`.
 mod instrument_subscriptions {
@@ -298,13 +490,45 @@ mod instrument_subscriptions {
     }
 }
 
+/// `HashMap<Instrument, KlineHistoryBarResult>` as
+/// `{exchange: {instrument: {"Ok": [[...], ...]}}}`.
+mod instrument_kline_histories {
+    use std::collections::HashMap;
+
+    use serde::de::Error as DeserializeError;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{InstrumentTree, KlineHistoryBarResult, nest, unnest};
+    use crate::types::Instrument;
+
+    pub fn serialize<SerializerType: Serializer>(
+        histories: &HashMap<Instrument, KlineHistoryBarResult>,
+        serializer: SerializerType,
+    ) -> Result<SerializerType::Ok, SerializerType::Error> {
+        nest(histories.iter()).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, DeserializerType: Deserializer<'de>>(
+        deserializer: DeserializerType,
+    ) -> Result<HashMap<Instrument, KlineHistoryBarResult>, DeserializerType::Error> {
+        let tree = InstrumentTree::<KlineHistoryBarResult>::deserialize(deserializer)?;
+        let histories = unnest(tree)
+            .map_err(DeserializeError::custom)?
+            .into_iter()
+            .collect();
+        Ok(histories)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use rust_decimal::dec;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::testing::{test_instrument, test_topic};
+    use crate::testing::{test_instrument, test_kline, test_topic};
     use crate::types::{Currency, Exchange, InstrumentRule, MarketDataType, UnderlyingType};
 
     fn topic(
@@ -489,6 +713,53 @@ mod tests {
             "OKX": [],
         });
         assert_eq!(expected, to_json(&connected_apis));
+    }
+
+    #[test]
+    fn kline_history_request_and_response_round_trip() {
+        let instrument = topic(
+            Exchange::Binance,
+            UnderlyingType::Perpetual,
+            MarketDataType::Kline,
+        )
+        .instrument;
+        let request = KlineHistoryRequest {
+            demo: false,
+            instruments: HashSet::from([instrument]),
+        };
+        let expected_request = json!({
+            "demo": false,
+            "instruments": {"Binance": ["BTC-USDT-PERP"]},
+        });
+        assert_eq!(expected_request, to_json(&request));
+        let decoded_request: KlineHistoryRequest = serde_json::from_value(expected_request)
+            .expect("deserialization is expected to not fail");
+        assert_eq!(request, decoded_request);
+
+        let kline = test_kline(
+            instrument,
+            NonZeroU64::new(1_800_000_000_000_000_000).expect("not zero"),
+        );
+        let response = KlineHistoryResponse {
+            results: HashMap::from([(instrument, Ok(vec![KlineHistoryBar::from(&kline)]))]),
+        };
+        let value = to_json(&response);
+        assert_eq!(
+            json!([
+                "101",
+                "101.5",
+                "102",
+                "100",
+                "3",
+                "304.5",
+                1_800_000_000_000_000_000_u64,
+                1_800_000_300_000_000_000_u64
+            ]),
+            value["results"]["Binance"]["BTC-USDT-PERP"]["Ok"][0]
+        );
+        let decoded_response: KlineHistoryResponse =
+            serde_json::from_value(value).expect("deserialization is expected to not fail");
+        assert_eq!(response, decoded_response);
     }
 
     #[test]

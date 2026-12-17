@@ -13,8 +13,10 @@ use strum::IntoEnumIterator;
 
 use crate::gnosis_client::GnosisClient;
 use binance::BinanceConnector;
+use binance::instrument_rules::fetch_instrument_rules as fetch_binance_instrument_rules;
+use binance::kline::fetch_klines as fetch_binance_klines;
 use layline::bark::Notifier;
-use layline::rate_limit::FixedWindow;
+use layline::rate_limit::{FixedWindow, RateLimiter};
 use layline::rest::{HostBudget, RestClient};
 use layline::types::{ConnectedApi, ConnectedApis};
 use layline::types::{
@@ -25,8 +27,8 @@ pub(crate) use router::ExchangeRouter;
 
 /// Fetches the rules for `instruments` from their exchanges. OKX is still synthetic and has no
 /// rules; its dummy arm keeps this dispatch exchange-agnostic until the real connector lands.
-pub(crate) async fn fetch_instrument_rules(
-    rest: &RestClient<FixedWindow>,
+pub(crate) async fn fetch_instrument_rules<R: RateLimiter>(
+    rest: &RestClient<R>,
     demo: bool,
     instruments: &HashSet<Instrument>,
 ) -> Result<InstrumentRules> {
@@ -34,9 +36,7 @@ pub(crate) async fn fetch_instrument_rules(
     let mut rules = InstrumentRules::new();
     for (exchange, instruments) in instruments_by_exchange {
         let fetched = match exchange {
-            Exchange::Binance => {
-                binance::instrument_rules::fetch_instrument_rules(rest, demo, &instruments).await
-            }
+            Exchange::Binance => fetch_binance_instrument_rules(rest, demo, &instruments).await,
             Exchange::Okx => Ok(InstrumentRules::new()),
         };
         rules.extend(fetched.with_context(|| format!("failed to fetch the {exchange} rules"))?);
@@ -44,23 +44,31 @@ pub(crate) async fn fetch_instrument_rules(
     Ok(rules)
 }
 
-/// Fetches the completed k lines of `instruments`, oldest first per instrument. One request per
-/// instrument: the venue's batch limit is the whole history this provider keeps.
-pub(crate) async fn fetch_klines(
-    rest: &RestClient<FixedWindow>,
+/// Fetches the completed k lines of `instruments`, oldest first per instrument. Binance needs one
+/// request per instrument (the venue's batch limit is the whole history this provider keeps); the
+/// synthetic OKX feed builds the same shape locally.
+pub(crate) async fn fetch_klines<R: RateLimiter>(
+    rest: &RestClient<R>,
     demo: bool,
     instruments: &HashSet<Instrument>,
-) -> Result<HashMap<Instrument, Vec<Kline>>> {
+) -> HashMap<Instrument, Result<Vec<Kline>, String>> {
     let instruments_by_exchange = instruments_by_exchange(instruments);
     let mut klines = HashMap::new();
     for (exchange, instruments) in instruments_by_exchange {
-        let fetched = match exchange {
-            Exchange::Binance => binance::kline::fetch_klines(rest, demo, &instruments).await,
-            Exchange::Okx => Ok(HashMap::new()),
-        };
-        klines.extend(fetched.with_context(|| format!("failed to fetch the {exchange} klines"))?);
+        match exchange {
+            Exchange::Binance => {
+                klines.extend(fetch_binance_klines(rest, demo, &instruments).await);
+            }
+            Exchange::Okx => {
+                klines.extend(
+                    synthetic::history(&instruments)
+                        .into_iter()
+                        .map(|(instrument, history)| (instrument, Ok::<_, String>(history))),
+                );
+            }
+        }
     }
-    Ok(klines)
+    klines
 }
 
 /// The instruments of each exchange, so a per-venue fetch gets only its own.
@@ -147,6 +155,7 @@ pub(crate) fn connected_apis() -> ConnectedApis {
 pub(crate) mod tests {
     use super::*;
     use crate::gnosis_client::tests::unreachable_gnosis_client;
+    use layline::rate_limit::SlidingWindow;
     use layline::testing::test_instrument;
     use layline::types::{Currency, MarketDataType, UnderlyingType};
 
@@ -164,6 +173,31 @@ pub(crate) mod tests {
                 .await
                 .expect("the OKX dummy never fails")
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn okx_fetches_work_with_any_rate_limiter() {
+        let instrument = test_instrument(
+            Exchange::Okx,
+            Currency::Btc,
+            Currency::Usdt,
+            UnderlyingType::Spot,
+        );
+        let rest = RestClient::<SlidingWindow>::new(Vec::new());
+        assert!(
+            fetch_instrument_rules(&rest, false, &HashSet::from([instrument]))
+                .await
+                .expect("the OKX dummy never fails")
+                .is_empty()
+        );
+        let histories = fetch_klines(&rest, false, &HashSet::from([instrument])).await;
+        assert!(
+            histories[&instrument]
+                .as_ref()
+                .expect("synthetic history succeeds")
+                .len()
+                > 1
         );
     }
 

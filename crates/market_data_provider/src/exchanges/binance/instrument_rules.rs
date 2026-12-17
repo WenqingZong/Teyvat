@@ -12,7 +12,7 @@ use url::Url;
 use super::endpoint::exchange_info;
 use super::venue_stream::venue_symbol;
 use crate::utils::to_pretty_json;
-use layline::rate_limit::FixedWindow;
+use layline::rate_limit::RateLimiter;
 use layline::rest::RestClient;
 use layline::types::{Instrument, InstrumentRule, InstrumentRules, UnderlyingType};
 
@@ -23,8 +23,12 @@ const TRADING_HALT_STATUS: &str = "TRADING_HALT";
 /// instrument the response does not list, or lists as not trading, is a configuration error and
 /// panics; a failed HTTP request is returned to the caller, which decides whether the request
 /// fails or a refresh backs off.
-pub(crate) async fn fetch_instrument_rules(
-    rest_client: &RestClient<FixedWindow>,
+///
+/// `R` is generic only because `exchanges/mod.rs` dispatches over `R: RateLimiter` and Rust
+/// requires the whole call chain to take the same type; Binance calls always arrive with
+/// `RestClient<FixedWindow>`.
+pub(crate) async fn fetch_instrument_rules<R: RateLimiter>(
+    rest_client: &RestClient<R>,
     demo: bool,
     instruments: &HashSet<Instrument>,
 ) -> Result<InstrumentRules> {
@@ -48,8 +52,8 @@ pub(crate) async fn fetch_instrument_rules(
 /// Sends one `exchangeInfo` request and turns the answer into rules for `instruments`. Spot filters
 /// the request by symbol; futures has no such filter and lists every symbol (about 905 KiB). So
 /// neither answer is logged whole: `build_rules` logs the object of each requested instrument.
-async fn rules_from_exchange_info(
-    rest_client: &RestClient<FixedWindow>,
+async fn rules_from_exchange_info<R: RateLimiter>(
+    rest_client: &RestClient<R>,
     demo: bool,
     underlying_type: UnderlyingType,
     instruments: &HashSet<Instrument>,

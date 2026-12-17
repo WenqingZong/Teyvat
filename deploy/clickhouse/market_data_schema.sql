@@ -1,8 +1,8 @@
 -- Tables of the market data recorder. Apply to the database named in its irminsul config:
 --   clickhouse-client --multiquery --database market_data < deploy/clickhouse/market_data_schema.sql
 --
--- `klines` keeps every completed k line, including the history the provider backfills on
--- subscription; `ReplacingMergeTree` collapses the rows a restart inserts again. `order_books`
+-- `klines` keeps every completed k line, including the history the recorder fetches through
+-- `/k_line_history` at startup; `ReplacingMergeTree` collapses the rows a restart inserts again. `order_books`
 -- keeps every order book whose exchange time is within ten seconds after a live k line close.
 -- Both tables are partitioned by day so a manual sync can drop whole partitions afterwards.
 -- There is no TTL and no received time: capacity is watched and pruned by hand.

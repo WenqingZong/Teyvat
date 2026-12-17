@@ -64,9 +64,9 @@ impl SerializedMarketData {
 pub struct MarketDataWriter {
     ring_key: RingKey,
     writer: Writer,
-    // `reset` re-reads it, and it must stay alive: `writer` points into this mapping, and dropping it
-    // would unmap the ring under the writer. Declared after `writer`, so it is dropped after it.
-    memory_map: MmapMut,
+    // Never read, only kept alive: `writer` points into this mapping, and dropping it would unmap the
+    // ring under the writer. Declared after `writer`, so it is dropped after it.
+    _memory_map: MmapMut,
 }
 
 impl MarketDataWriter {
@@ -109,16 +109,8 @@ impl MarketDataWriter {
         Ok(Self {
             ring_key,
             writer,
-            memory_map,
+            _memory_map: memory_map,
         })
-    }
-
-    /// Rewrites the ring from position 0, so a reader that starts at 0 sees the history a fresh
-    /// subscription writes next instead of an earlier producer position.
-    pub fn reset(&mut self) {
-        let market_data_type = self.ring_key.market_data_type;
-        self.writer = RingBuffer::new(self.memory_map.as_ref())
-            .into_writer_with_metadata(|metadata| write_metadata(metadata, market_data_type));
     }
 
     pub fn publish(&self, serialized: &SerializedMarketData) {
@@ -363,31 +355,22 @@ mod tests {
     }
 
     #[test]
-    fn kline_reader_starts_at_zero_and_reset_hides_the_previous_bars() {
+    fn kline_reader_starts_at_the_current_producer_position() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
         let kline_subscription = subscription(&directory, MarketDataType::Kline);
-        let mut kline_writer = writer(&directory, MarketDataType::Kline);
-        let reader = market_data_reader(&[kline_subscription]);
+        let kline_writer = writer(&directory, MarketDataType::Kline);
         let mut collector = Collector::default();
 
         publish(&kline_writer, kline(1_000));
+        let reader = market_data_reader(&[kline_subscription]);
+        // A reader opened after earlier bars were published starts at the current producer position,
+        // so it sees only what is published after it opens.
+        assert_eq!(0, poll(&reader, &mut collector));
+        publish(&kline_writer, kline(2_000));
         assert_eq!(1, poll(&reader, &mut collector));
         assert_eq!(
-            vec![NonZeroU64::new(1_000).expect("not zero")],
-            collector.kline_open_times
-        );
-
-        // A new subscription resets the ring before writing its history; a reader opened afterwards
-        // must see only that history, never what the previous producer position held.
-        kline_writer.reset();
-        publish(&kline_writer, kline(2_000));
-        let restarted_reader =
-            market_data_reader(&[subscription(&directory, MarketDataType::Kline)]);
-        let mut restarted_collector = Collector::default();
-        assert_eq!(1, poll(&restarted_reader, &mut restarted_collector));
-        assert_eq!(
             vec![NonZeroU64::new(2_000).expect("not zero")],
-            restarted_collector.kline_open_times
+            collector.kline_open_times
         );
     }
 

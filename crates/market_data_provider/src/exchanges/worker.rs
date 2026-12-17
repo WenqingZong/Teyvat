@@ -14,26 +14,17 @@ use tracing::{info, warn};
 
 use super::ExchangeConnector;
 use layline::shared_memory::{MarketDataWriter, SerializedMarketData};
-use layline::types::{Exchange, Kline, MarketData, MarketDataType, RingKey, StrategyName, Topic};
+use layline::types::{Exchange, MarketData, RingKey, StrategyName, Topic};
 
 /// A command to one exchange worker.
 enum WorkerCommand {
     /// Makes `topics` the strategy's whole set on this exchange.
     SetTopics(SetTopics),
-    /// Resets the strategy's k line rings and writes the history `/subscribe` fetched, before the
-    /// subscription itself is installed.
-    BackfillKlines(BackfillKlines),
 }
 
 struct SetTopics {
     strategy_name: StrategyName,
     topics: HashSet<Topic>,
-    reply_sender: oneshot::Sender<WorkerReply>,
-}
-
-struct BackfillKlines {
-    strategy_name: StrategyName,
-    klines_by_topic: HashMap<Topic, Vec<Kline>>,
     reply_sender: oneshot::Sender<WorkerReply>,
 }
 
@@ -69,22 +60,6 @@ impl WorkerHandle {
             reply_sender,
         });
         self.send(command, topics.clone(), reply_receiver).await
-    }
-
-    /// Resets the strategy's k line rings and writes the fetched history, before the subscription is installed.
-    pub(crate) async fn backfill_klines(
-        &self,
-        strategy_name: &StrategyName,
-        klines_by_topic: HashMap<Topic, Vec<Kline>>,
-    ) -> WorkerReply {
-        let (reply_sender, reply_receiver) = oneshot::channel();
-        let topics: HashSet<Topic> = klines_by_topic.keys().copied().collect();
-        let command = WorkerCommand::BackfillKlines(BackfillKlines {
-            strategy_name: strategy_name.clone(),
-            klines_by_topic,
-            reply_sender,
-        });
-        self.send(command, topics, reply_receiver).await
     }
 
     async fn send(
@@ -185,15 +160,6 @@ impl StrategyRings {
     }
 }
 
-/// Writes every bar of `entries` into `writer`, which already points at the ring.
-fn write_klines(writer: &MarketDataWriter, entries: &[(Topic, &Vec<Kline>)]) {
-    for (_, klines) in entries {
-        for kline in *klines {
-            writer.publish(&SerializedMarketData::new(&MarketData::Kline(*kline)));
-        }
-    }
-}
-
 impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
     async fn run(mut self, mut commands: UnboundedReceiver<WorkerCommand>) {
         loop {
@@ -202,24 +168,18 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                     let Some(command) = command_option else {
                         break;
                     };
-                    let (reply_sender, failures) = match command {
-                        WorkerCommand::SetTopics(SetTopics { strategy_name, topics, reply_sender }) => {
-                            let failures = self.set_topics(&strategy_name, &topics).await;
-                            (reply_sender, failures)
-                        }
-                        WorkerCommand::BackfillKlines(BackfillKlines { strategy_name, klines_by_topic, reply_sender }) => {
-                            let failures = self.backfill_klines(&strategy_name, &klines_by_topic);
-                            (reply_sender, failures)
-                        }
-                    };
+                    // WorkerCommand has one variant today, so this irrefutable let is intentional;
+                    // a second variant must turn it back into a match.
+                    let WorkerCommand::SetTopics(SetTopics { strategy_name, topics, reply_sender }) = command;
+                    let failures = self.set_topics(&strategy_name, &topics).await;
                     if reply_sender.send(failures).is_err() {
                         warn!("{} requester went away before the reply", Connector::EXCHANGE);
                     }
                 }
                 data = self.connector.next_event() => self.publish(&data),
             }
-            // A strategy with neither topics nor rings is gone; a backfilled strategy keeps its
-            // writers until `set_topics` joins the rings.
+            // A strategy with neither topics nor rings is gone; writers opened for a topic whose
+            // venue subscription failed are kept so the next `set_topics` can reuse them.
             self.strategies
                 .retain(|_, rings| !rings.topics.is_empty() || !rings.writers.is_empty());
             if self.strategies.is_empty() {
@@ -227,42 +187,6 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
             }
         }
         self.connector.disconnect().await;
-    }
-
-    /// Resets each k line ring once, then writes every backfilled bar into it. A strategy that
-    /// already holds the topic reuses its writer; a new one writes through a temporary writer, and
-    /// `set_topics` then joins the ring after it. Resetting per topic would erase the history written
-    /// for the topics before it, because one ring holds every instrument of the same underlying type.
-    fn backfill_klines(
-        &mut self,
-        strategy_name: &StrategyName,
-        klines_by_topic: &HashMap<Topic, Vec<Kline>>,
-    ) -> WorkerReply {
-        let mut failures = WorkerReply::new();
-        let mut klines_by_ring: HashMap<RingKey, Vec<(Topic, &Vec<Kline>)>> = HashMap::new();
-        for (topic, klines) in klines_by_topic {
-            debug_assert_eq!(topic.market_data_type, MarketDataType::Kline);
-            klines_by_ring
-                .entry(topic.ring_key())
-                .or_default()
-                .push((*topic, klines));
-        }
-        for (ring_key, entries) in klines_by_ring {
-            let rings = self.strategies.entry(strategy_name.clone()).or_default();
-            match rings.writer(&self.root_directory, strategy_name, ring_key) {
-                Ok(writer) => {
-                    writer.reset();
-                    write_klines(writer, &entries);
-                }
-                Err(error) => {
-                    let reason = format!("{error:#}");
-                    for (topic, _) in entries {
-                        failures.insert(topic, reason.clone());
-                    }
-                }
-            }
-        }
-        failures
     }
 
     /// Opens the rings of the added topics, then has the exchange send the topics no strategy wanted
@@ -366,7 +290,6 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
 pub(super) mod tests {
     use std::fs::create_dir_all;
     use std::future::pending;
-    use std::num::NonZeroU64;
 
     use anyhow::bail;
     use tempfile::tempdir;
@@ -375,7 +298,7 @@ pub(super) mod tests {
     use super::*;
     use crate::exchanges::OkxConnector;
     use layline::shared_memory::MarketDataReader;
-    use layline::testing::{test_instrument, test_kline, test_subscription, test_topic};
+    use layline::testing::{test_instrument, test_subscription, test_topic};
     use layline::types::ConnectedApi;
     use layline::types::{Currency, Instrument, MarketDataType, UnderlyingType};
 
@@ -587,186 +510,6 @@ pub(super) mod tests {
                 .await
                 .len()
         );
-    }
-
-    /// Collects the next `count` Kline open times from a strategy's Kline ring.
-    async fn next_kline_open_times(
-        root_directory: &Path,
-        strategy_name: &StrategyName,
-        count: usize,
-    ) -> Vec<u64> {
-        let topic = okx_spot_topic(Currency::Btc, MarketDataType::Kline);
-        let reader =
-            MarketDataReader::open(&[test_subscription(root_directory, strategy_name, topic)])
-                .expect("reader open is expected to not fail");
-        let mut open_times = Vec::new();
-        timeout(DATA_TIMEOUT, async {
-            while open_times.len() < count {
-                reader
-                    .poll(|data, _received_at_nanoseconds| {
-                        if let MarketData::Kline(kline) = data {
-                            open_times.push(kline.open_time_nanoseconds.get());
-                        }
-                    })
-                    .expect("poll is expected to not fail");
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .expect("klines are expected to keep arriving");
-        open_times
-    }
-
-    #[tokio::test]
-    async fn kline_history_is_written_before_the_live_feed() {
-        let strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
-        let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let worker = spawn(directory.path(), OkxConnector::new);
-        let topic = okx_spot_topic(Currency::Btc, MarketDataType::Kline);
-        let history = HashMap::from([(
-            topic,
-            vec![
-                test_kline(topic.instrument, NonZeroU64::new(1_000).expect("not zero")),
-                test_kline(topic.instrument, NonZeroU64::new(2_000).expect("not zero")),
-            ],
-        )]);
-
-        assert!(
-            worker
-                .backfill_klines(&strategy_name, history)
-                .await
-                .is_empty()
-        );
-        let reply = worker
-            .set_topics(&strategy_name, &HashSet::from([topic]))
-            .await;
-        assert!(reply.is_empty(), "{reply:?}");
-        let open_times = next_kline_open_times(directory.path(), &strategy_name, 3).await;
-        assert_eq!(vec![1_000, 2_000], open_times[..2]);
-        assert!(open_times[2] > 2_000);
-    }
-
-    #[tokio::test]
-    async fn histories_of_instruments_sharing_a_kline_ring_all_survive_the_reset() {
-        let strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
-        let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let worker = spawn(directory.path(), OkxConnector::new);
-        let bitcoin_topic = okx_spot_topic(Currency::Btc, MarketDataType::Kline);
-        let ether_topic = okx_spot_topic(Currency::Eth, MarketDataType::Kline);
-        assert_eq!(bitcoin_topic.ring_key(), ether_topic.ring_key());
-        let history = HashMap::from([
-            (
-                bitcoin_topic,
-                vec![test_kline(
-                    bitcoin_topic.instrument,
-                    NonZeroU64::new(1_000).expect("not zero"),
-                )],
-            ),
-            (
-                ether_topic,
-                vec![test_kline(
-                    ether_topic.instrument,
-                    NonZeroU64::new(2_000).expect("not zero"),
-                )],
-            ),
-        ]);
-
-        assert!(
-            worker
-                .backfill_klines(&strategy_name, history)
-                .await
-                .is_empty()
-        );
-        assert!(
-            worker
-                .set_topics(&strategy_name, &HashSet::from([bitcoin_topic, ether_topic]))
-                .await
-                .is_empty()
-        );
-        let open_times = next_kline_open_times(directory.path(), &strategy_name, 2).await;
-        assert!(open_times.contains(&1_000), "{open_times:?}");
-        assert!(open_times.contains(&2_000), "{open_times:?}");
-    }
-
-    /// A strategy that still holds the topic when `/subscribe` repeats it (a restart inside the
-    /// lease) must get the ring reset and the history rewritten, not a second live subscription.
-    #[tokio::test]
-    async fn backfilling_an_already_held_kline_ring_resets_and_refills_it() {
-        let strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
-        let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let worker = spawn(directory.path(), OkxConnector::new);
-        let topic = okx_spot_topic(Currency::Btc, MarketDataType::Kline);
-        assert!(
-            worker
-                .set_topics(&strategy_name, &HashSet::from([topic]))
-                .await
-                .is_empty()
-        );
-
-        let history = HashMap::from([(
-            topic,
-            vec![test_kline(
-                topic.instrument,
-                NonZeroU64::new(1_000).expect("not zero"),
-            )],
-        )]);
-        assert!(
-            worker
-                .backfill_klines(&strategy_name, history)
-                .await
-                .is_empty()
-        );
-        let open_times = next_kline_open_times(directory.path(), &strategy_name, 1).await;
-        assert_eq!(1_000, open_times[0]);
-        // The live topic is still held, so subsequent messages are the synthetic feed, not a second
-        // subscription or a replay.
-        assert!(
-            worker
-                .set_topics(&strategy_name, &HashSet::from([topic]))
-                .await
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn kline_history_reaches_only_the_subscribing_strategy() {
-        let first_strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
-        let second_strategy_name = StrategyName::from(SECOND_STRATEGY_NAME);
-        let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let worker = spawn(directory.path(), OkxConnector::new);
-        let topic = okx_spot_topic(Currency::Btc, MarketDataType::Kline);
-        assert!(
-            worker
-                .set_topics(&first_strategy_name, &HashSet::from([topic]))
-                .await
-                .is_empty()
-        );
-
-        let history = HashMap::from([(
-            topic,
-            vec![test_kline(
-                topic.instrument,
-                NonZeroU64::new(1_000).expect("not zero"),
-            )],
-        )]);
-        assert!(
-            worker
-                .backfill_klines(&second_strategy_name, history)
-                .await
-                .is_empty()
-        );
-        assert!(
-            worker
-                .set_topics(&second_strategy_name, &HashSet::from([topic]))
-                .await
-                .is_empty()
-        );
-        let second_open_times =
-            next_kline_open_times(directory.path(), &second_strategy_name, 1).await;
-        assert_eq!(1_000, second_open_times[0]);
-        let first_open_times =
-            next_kline_open_times(directory.path(), &first_strategy_name, 1).await;
-        assert!(first_open_times[0] > 2_000);
     }
 
     #[tokio::test]

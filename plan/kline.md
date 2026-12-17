@@ -1,8 +1,9 @@
 # 策略侧 K 线 buffer
 
-状态：provider 侧的订阅、REST 回填、实时 K 线和 ring 语义已实现，见
-[`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「K 线」。本文件只剩**真实策略**还没写的
-buffer；`latency_analyzer` 只逐条打印 K 线，不做交易决策，所以不在这个仓库实现它。
+状态：provider 侧的订阅、实时 K 线和 `/k_line_history` 历史接口已实现，见
+[`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「K 线」。历史不再写进 ring，由策略自己通过
+`KlineHistoryClient` 拉取并与实时 K 线合并。本文件只剩**真实策略**还没写的 buffer；`latency_analyzer` 只逐条打印 K 线，
+不做交易决策，所以不在这个仓库实现它。
 
 ## buffer
 

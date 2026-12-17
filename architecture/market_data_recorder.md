@@ -1,13 +1,13 @@
 # 行情数据采集器 market_data_recorder
 
-把行情服务发布给策略的真实行情保存到 ClickHouse，供以后在本地回测。它是一个普通策略：通过行情服务的 HTTP API 订阅 topic，从共享内存 ring 读取 `MarketData`，不需要直接连接交易所，也没有任何交易所专属代码；当前只收集 K 线和 orderbook，交易所由配置里的 `topics` 决定。二进制是 `src/bin/market_data_recorder.rs`，所有策略共用的配置、ProviderSession 和 `Strategy` trait 在 `crates/strategy`。
+把行情服务发布给策略的真实行情保存到 ClickHouse，供以后在本地回测。它是一个普通策略：通过行情服务的 HTTP API 订阅 topic，从共享内存 ring 读取 `MarketData`，不需要直接连接交易所，也没有任何交易所专属代码；当前只收集 K 线和 orderbook，交易所由配置里的 `topics` 决定。K 线历史不由 ring 回放，而是启动时通过 `/k_line_history` 单独拉取。二进制是 `src/bin/market_data_recorder.rs`，所有策略共用的配置、ProviderSession、KlineHistoryClient 和 `Strategy` trait 在 `crates/strategy`。
 
 部署在生产环境，与 ClickHouse 同机；生产机磁盘有限，由人定期把数据同步到家里的机器，并在生产机上删除已同步的部分。同步和删除不写进代码。
 
 ## 收集什么
 
-- **K 线**：行情服务发布的每一条 `Kline`，包括 `/subscribe` 时通过 REST 回填的历史。行情服务目前只发布已收盘的 5 分钟 K 线，所以一个 instrument 每 5 分钟一条。
-- **orderbook**：只保存在**实时 K 线收盘后的 10 秒内**的 `OrderBook`，时间区间是交易所时间的 `[close_time, close_time + 10s)`。窗口从该 K 线收盘时间开始，由每一条实时 K 线打开；REST 回填的 K 线没有实时 orderbook，不会打开窗口。orderbook 没有交易所时间（例如某些初始 REST 快照）时不保存，因为无法判断它是否落在窗口内。
+- **K 线**：实时流发布的每一条 `Kline`，以及启动时通过 `/k_line_history` 拉取的已收盘 K 线历史。启动后主循环先继续读 ring，实时 K 线到达时先打开 orderbook 窗口；历史尚未返回时把实时 K 线缓存起来，历史返回后按 `open_time` 合并去重再交给 writer，历史条目不会打开 orderbook 窗口。历史返回后才到达、且已经包含在历史里的实时 K 线会再次写入，由 `klines` 表的 `ReplacingMergeTree` 按 `open_time` 收敛。行情服务目前只发布已收盘的 5 分钟 K 线，所以一个 instrument 每 5 分钟一条。
+- **orderbook**：只保存在**实时 K 线收盘后的 10 秒内**的 `OrderBook`，时间区间是交易所时间的 `[close_time, close_time + 10s)`。窗口从该 K 线收盘时间开始，由每一条实时 K 线打开；`/k_line_history` 拉取的历史 K 线没有实时 orderbook，不会打开窗口。orderbook 没有交易所时间（例如某些初始 REST 快照）时不保存，因为无法判断它是否落在窗口内。
 - 不在窗口内的 orderbook 在内存里直接丢弃；in-flight 的 `BBO`、`Trade` 等类型也不会被订阅。
 
 窗口判断和表里的时间都使用交易所时间（K 线的 `close_time`、orderbook 的 `exchange_time_nanoseconds`），不用本机接收时间。
@@ -24,15 +24,15 @@
 
 行类型和表列一一对应：
 
-- `klines`：`exchange`、`base`、`quote`、`underlying_type`、`open_time`、`close_time`、OHLC、base/quote volume。没有交易所时间和接收时间；`open_time` 是去重键，`ReplacingMergeTree` 消除 recorder 重启后回填的重复行。
+- `klines`：`exchange`、`base`、`quote`、`underlying_type`、`open_time`、`close_time`、OHLC、base/quote volume。没有交易所时间和接收时间；`open_time` 是去重键，`ReplacingMergeTree` 消除 recorder 重启后重新拉取历史产生的重复行。
 - `order_books`：`exchange`、`base`、`quote`、`underlying_type`、`exchange_time`、`sequence`、买卖各十档的价格和数量数组。没有窗口字段和接收时间；回测时用 `klines.close_time <= order_books.exchange_time < klines.close_time + 10s` 还原它属于哪条 K 线。
 - 时间列是 `DateTime64(9, 'UTC')`，Rust 侧用纳秒 `i64` 写入；价格和数量是 `Decimal128(12)`，Rust 侧把 `rust_decimal::Decimal` 按 12 位小数缩放成 `i128`。Binance 的 tick/step 最多 8 位小数，12 位给以后其他交易所留余量，同时整数部分仍足够大。
 - 两张表按月中的**天**分区（`toYYYYMMDD`），不设 TTL。手工同步某一天的数据后，在生产机上直接 `DROP PARTITION`；表结构在 `deploy/clickhouse/market_data_schema.sql`，表级的 `fsync_after_insert = 1` 和现有 Celestia 表一致。
 
 ## 代码分布
 
-- `crates/strategy`：`StrategyConfig`、`ProviderSession`（订阅、租约、resubscribe）、`Strategy` trait。真实策略和 latency_analyzer 都用它。
-- `src/bin/market_data_recorder.rs`：`Recorder` 状态机（每个 instrument 一个窗口）、行转换、writer 和配置加载；单元测试覆盖窗口边界、回填不打开窗口和整行转换。
+- `crates/strategy`：`StrategyConfig`、`ProviderSession`（订阅、租约、resubscribe）、`KlineHistoryClient`（批量拉取 K 线历史）、`Strategy` trait。真实策略和 latency_analyzer 共用这个 crate；latency_analyzer 不调用 `KlineHistoryClient`。
+- `src/bin/market_data_recorder.rs`：`Recorder` 状态机（每个 instrument 一个窗口和 K 线历史/实时合并）、行转换、writer 和配置加载；单元测试覆盖窗口边界、历史不打开窗口、历史和实时去重合并和整行转换。
 - `src/bin/latency_analyzer.rs`：延迟统计和 steal 采样直接内联在 binary 里；不再是单独的 crate。
 - `deploy/market_data_recorder/`：systemd unit、部署脚本和两个配置模板；表结构在 `deploy/clickhouse/market_data_schema.sql`。
 
@@ -45,4 +45,4 @@ cargo run --release --bin market_data_recorder -- --config strategy.toml --irmin
 
 ## 手工同步约定
 
-表按天分区且不保留接收时间，所以生产机上的操作就是按天把 K 线和 orderbook 两个表的完整分区同步走，再对两张表执行对应的 `DROP PARTITION`。recorder 重启后回填的最近历史 K 线可能与已同步的数据重叠，同步时由手工去重；当前版本不提供同步脚本。
+表按天分区且不保留接收时间，所以生产机上的操作就是按天把 K 线和 orderbook 两个表的完整分区同步走，再对两张表执行对应的 `DROP PARTITION`。recorder 重启后重新拉取的最近历史 K 线可能与已同步的数据重叠，同步时由手工去重；当前版本不提供同步脚本。

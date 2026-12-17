@@ -54,14 +54,6 @@ impl RingReader {
             "{displayed_path} holds {actual_market_data_type}, expected {expected_market_data_type}"
         );
         let reader = RingBuffer::new(memory_map.as_ref()).into_reader();
-        // A Kline ring is reset before its history is written, and the strategy opens its reader
-        // after `/subscribe` answers, so it must start at 0 to still see that history. Every other
-        // ring continues from the producer's current position.
-        let reader = if expected_market_data_type == MarketDataType::Kline {
-            reader.with_initial_position(0)
-        } else {
-            reader
-        };
         Ok(Self {
             path: path.clone(),
             market_data_type: expected_market_data_type,
