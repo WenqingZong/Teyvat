@@ -6,7 +6,6 @@ pub mod exit_reason;
 mod gnosis_client;
 mod order_book_state;
 pub mod server;
-mod time;
 mod utils;
 
 /// Where `server::run` creates the rings. Linux keeps them on tmpfs; every other platform is a

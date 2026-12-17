@@ -142,6 +142,113 @@ pub enum Currency {
     Zhongji,
 }
 
+impl Currency {
+    /// Whether this currency names a stock rather than a crypto asset.
+    pub fn is_stock_currency(self) -> bool {
+        matches!(
+            self,
+            Currency::Aaoi
+                | Currency::Aapl
+                | Currency::Alab
+                | Currency::Amat
+                | Currency::Amd
+                | Currency::Amzn
+                | Currency::Ant
+                | Currency::App
+                | Currency::Arm
+                | Currency::Asml
+                | Currency::Asts
+                | Currency::Avgo
+                | Currency::Axti
+                | Currency::Baba
+                | Currency::Be
+                | Currency::Bito
+                | Currency::Bmnr
+                | Currency::Bnc
+                | Currency::Cbrs
+                | Currency::Cohr
+                | Currency::Coin
+                | Currency::Cost
+                | Currency::Crcl
+                | Currency::Crdo
+                | Currency::Crwd
+                | Currency::Crwv
+                | Currency::Cxmt
+                | Currency::Dell
+                | Currency::Djt
+                | Currency::Dram
+                | Currency::Ewt
+                | Currency::Ewy
+                | Currency::Flnc
+                | Currency::Gigadev
+                | Currency::Glw
+                | Currency::Googl
+                | Currency::Hk0700
+                | Currency::Hk1810
+                | Currency::Hood
+                | Currency::Hyundai
+                | Currency::Ibm
+                | Currency::Intc
+                | Currency::Intw
+                | Currency::Iren
+                | Currency::Koru
+                | Currency::Kstr
+                | Currency::Lite
+                | Currency::Lly
+                | Currency::Lrcx
+                | Currency::Meta
+                | Currency::Minimax
+                | Currency::Mrna
+                | Currency::Mrvl
+                | Currency::Msft
+                | Currency::Mstr
+                | Currency::Mstu
+                | Currency::Mu
+                | Currency::Muu
+                | Currency::Mvll
+                | Currency::Nbis
+                | Currency::Nflx
+                | Currency::Nvda
+                | Currency::Nvdl
+                | Currency::Onds
+                | Currency::Orcl
+                | Currency::Panw
+                | Currency::Pltr
+                | Currency::Qcom
+                | Currency::Qqq
+                | Currency::Ram
+                | Currency::Rklb
+                | Currency::Samsung
+                | Currency::Shaz
+                | Currency::Skdd
+                | Currency::Skhy
+                | Currency::Skhynix
+                | Currency::Skuu
+                | Currency::Smci
+                | Currency::Sndk
+                | Currency::Snxx
+                | Currency::Soxl
+                | Currency::Soxs
+                | Currency::Spcx
+                | Currency::Spy
+                | Currency::Sqqq
+                | Currency::Strc
+                | Currency::Stxx
+                | Currency::Tencent
+                | Currency::Tqqq
+                | Currency::Tsla
+                | Currency::Tsm
+                | Currency::Ttwo
+                | Currency::Unitree
+                | Currency::Usar
+                | Currency::Uvxy
+                | Currency::Wdc
+                | Currency::Zhipu
+                | Currency::Zhongji
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -275,5 +382,13 @@ mod tests {
             assert_eq!(text, currency.to_string());
             assert_eq!(Ok(currency), Currency::from_str(text));
         }
+    }
+
+    #[test]
+    fn stock_currencies_are_distinguished_from_crypto() {
+        assert!(Currency::Aapl.is_stock_currency());
+        assert!(Currency::Hk0700.is_stock_currency());
+        assert!(!Currency::Btc.is_stock_currency());
+        assert!(!Currency::Usdt.is_stock_currency());
     }
 }

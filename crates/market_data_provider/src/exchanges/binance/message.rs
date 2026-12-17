@@ -15,7 +15,7 @@ use tracing::{error, warn};
 
 use super::kline::WsKlineMessage;
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
-use crate::time::milliseconds_to_nanoseconds;
+use layline::time::milliseconds_to_nanoseconds;
 use layline::types::{
     Bbo, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel,
     Side, Topic, Trade,
