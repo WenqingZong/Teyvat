@@ -746,12 +746,15 @@ mod latency_bench {
         }
 
         fn record(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
-            // K line history is REST backfill, whose kernel receive time is the REST answer, not a
-            // venue event; its latency is not comparable with live messages.
-            if matches!(
-                data,
-                MarketData::Kline(kline) if kline.exchange_time_nanoseconds.is_none()
-            ) {
+            // K line history and an order book built only from a REST snapshot have no venue event
+            // time; their receive time is the REST answer, not a live event, so their latency is
+            // not comparable with live messages.
+            let rest_backfill = match data {
+                MarketData::Kline(kline) => kline.exchange_time_nanoseconds.is_none(),
+                MarketData::OrderBook(order_book) => order_book.exchange_time_nanoseconds.is_none(),
+                _ => false,
+            };
+            if rest_backfill {
                 return;
             }
             let handled_at_nanoseconds = get_current_timestamp_nanoseconds();
@@ -1025,6 +1028,7 @@ mod latency_bench {
         fn order_book(latency_metric: LatencyMetric) -> MarketData {
             MarketData::OrderBook(OrderBook {
                 latency_metric,
+                exchange_time_nanoseconds: Some(NonZeroU64::MIN),
                 ..test_order_book(instrument(), 3)
             })
         }
@@ -1219,6 +1223,29 @@ mod latency_bench {
                     .latencies
                     .get(&history.topic().ring_key())
                     .expect("the live K line created the ring")
+                    .sample_count
+            );
+        }
+
+        #[test]
+        fn snapshot_only_order_books_are_skipped_but_live_order_books_are_measured() {
+            let (reports, mut receiver) = unbounded_channel();
+            let mut bench = LatencyBench::with_manual_window(reports);
+            let now = now_nanoseconds();
+            let mut snapshot_only = test_order_book(instrument(), 3);
+            snapshot_only.latency_metric = latency_metric(now.get(), 1_000, 2_000);
+            bench.on_market_data(&MarketData::OrderBook(snapshot_only), now);
+
+            bench.on_market_data(&order_book(latency_metric(now.get(), 1_000, 2_000)), now);
+
+            let report = close_and_receive(&mut bench, &mut receiver);
+            assert_eq!(1, report.latencies.len());
+            assert_eq!(
+                1,
+                report
+                    .latencies
+                    .get(&ring_key(MarketDataType::OrderBook))
+                    .expect("the live order book created the ring")
                     .sample_count
             );
         }

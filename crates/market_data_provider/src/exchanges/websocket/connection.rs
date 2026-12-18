@@ -113,21 +113,14 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
     /// the peer closed it, it failed, or nothing arrived for `dead_after_silence`.
     /// Cancel-safe: reads are, deadlines are absolute, and an interrupted send is flushed on the next call.
     pub(crate) async fn next_message(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
-        let receive_call_start_time_nanoseconds = clock.now();
-        let message_result = self
-            .receive(clock, receive_call_start_time_nanoseconds)
-            .await;
+        let message_result = self.receive(clock).await;
         if message_result.is_err() {
             self.disconnect();
         }
         message_result
     }
 
-    async fn receive(
-        &mut self,
-        clock: &impl Clock,
-        receive_call_start_time_nanoseconds: NonZeroU64,
-    ) -> Result<ReceivedMessage> {
+    async fn receive(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
         if !self.connected {
             bail!("not connected");
         }
@@ -136,6 +129,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
             self.flush_pending = false;
         }
         loop {
+            // A control frame and the following data frame can arrive in the same socket read.
+            // Sampling the receive-call start per iteration keeps the control-frame handling in
+            // the queue rather than in decode.
+            let receive_call_start_time_nanoseconds = clock.now();
             select! {
                 frame_option = self.client.next() => {
                     self.last_received = Instant::now();
@@ -308,6 +305,7 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::future::pending;
 
     use tokio::task::yield_now;
@@ -326,6 +324,8 @@ mod tests {
         connect_timeout: Duration::from_secs(2),
         keepalive: Keepalive::PingFrame,
     };
+    /// Simulated time spent handling a control frame that shares a socket read with the data.
+    const CONTROL_FRAME_PROCESSING_NANOSECONDS: u64 = 100;
     /// Steps just before or past a deadline, since a deadline equal to the test's timeout may fire either way.
     const MILLISECOND: Duration = Duration::from_millis(1);
 
@@ -428,6 +428,37 @@ mod tests {
         fn disconnect(&mut self) {}
     }
 
+    /// Returns a Ping and a data frame with the same read timestamps, and advances the connection's
+    /// clock while the Pong is sent.
+    struct ControlFrameThenDataClient {
+        frames: VecDeque<ReceivedFrame>,
+        clock: MockClock,
+    }
+
+    impl WebSocketClient for ControlFrameThenDataClient {
+        async fn connect(&mut self, _url: &str, _header: Option<Header>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send(&mut self, message: Message) -> Result<()> {
+            if matches!(message, Message::Pong(_)) {
+                self.clock
+                    .advance(Duration::from_nanos(CONTROL_FRAME_PROCESSING_NANOSECONDS));
+            }
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn next(&mut self) -> Option<Result<ReceivedFrame>> {
+            self.frames.pop_front().map(Ok)
+        }
+
+        fn disconnect(&mut self) {}
+    }
+
     fn close_frame(code: CloseCode, reason: &'static str) -> CloseFrame {
         CloseFrame {
             code,
@@ -525,6 +556,47 @@ mod tests {
             received.user_space_receive_time_nanoseconds
         );
         assert!(received.decode_start_time_nanoseconds > call_start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_frame_handling_in_the_same_read_is_not_part_of_decode() {
+        let clock = mock_clock();
+        let read_time = clock.now();
+        let frames = VecDeque::from([
+            ReceivedFrame {
+                message: Message::Ping(Bytes::new()),
+                kernel_receive_time_nanoseconds: read_time,
+                user_space_receive_time_nanoseconds: read_time,
+            },
+            ReceivedFrame {
+                message: Message::Text(Utf8Bytes::from_static("data")),
+                kernel_receive_time_nanoseconds: read_time,
+                user_space_receive_time_nanoseconds: read_time,
+            },
+        ]);
+        let client = ControlFrameThenDataClient {
+            frames,
+            clock: clock.clone(),
+        };
+        let mut connection = WebSocketConnection::new(client, HEARTBEAT);
+        connection
+            .connect(URL, None)
+            .await
+            .expect("the mock connection is expected to connect");
+
+        let received = connection
+            .next_message(&clock)
+            .await
+            .expect("the data frame is expected");
+        assert_eq!(received.user_space_receive_time_nanoseconds, read_time);
+        assert_eq!(
+            received.decode_start_time_nanoseconds.get(),
+            read_time.get() + CONTROL_FRAME_PROCESSING_NANOSECONDS
+        );
+        assert_eq!(
+            received.tls_decoded_time_nanoseconds,
+            received.decode_start_time_nanoseconds
+        );
     }
 
     #[tokio::test(start_paused = true)]

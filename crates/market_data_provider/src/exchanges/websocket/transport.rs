@@ -77,14 +77,14 @@ impl AsyncRead for TimestampedTcpStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             match this.inner.poll_read_ready(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => return Poll::Pending,
-            }
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
             }
             match this.inner.try_io(Interest::READABLE, || {
                 recv_with_timestamp(&this.inner, &this.times, buf)
@@ -124,9 +124,6 @@ fn recv_with_timestamp(
     // The bytes `recvmsg` writes are initialized by the kernel; avoid zeroing the whole read buffer
     // first, which on the hot path would be a 128 KiB memset per socket read.
     let unfilled = unsafe { buf.unfilled_mut() };
-    if unfilled.is_empty() {
-        return Ok(());
-    }
     let mut iovec = libc::iovec {
         iov_base: unfilled.as_mut_ptr().cast(),
         iov_len: unfilled.len(),
@@ -243,6 +240,7 @@ fn enable_software_receive_timestamps(stream: &TcpStream) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -278,5 +276,31 @@ mod tests {
 
         let (kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds) = times.latest();
         assert!(kernel_receive_time_nanoseconds < user_space_receive_time_nanoseconds);
+    }
+
+    #[tokio::test]
+    async fn a_zero_capacity_read_returns_without_waiting_for_data() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binding a local port is expected to not fail");
+        let address = listener
+            .local_addr()
+            .expect("a bound listener has an address");
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let client = client.expect("connecting is expected to not fail");
+        let _accepted = accepted.expect("the listener is expected to accept");
+        let mut stream = TimestampedTcpStream::new(client, Arc::new(TransportTimes::default()))
+            .expect("Linux enables software receive timestamps");
+        let mut buffer = [];
+        let mut read_buf = ReadBuf::new(&mut buffer);
+
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut read_buf)),
+        )
+        .await
+        .expect("a zero-capacity read must not wait for data")
+        .expect("a zero-capacity read is expected to succeed");
+        assert!(read_buf.filled().is_empty());
     }
 }
