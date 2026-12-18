@@ -530,8 +530,12 @@ mod latency_bench {
     /// One window's samples of one ring, in nanoseconds.
     struct LatencySamples {
         provider_nanoseconds: Histogram<u64>,
+        provider_wait_nanoseconds: Histogram<u64>,
+        provider_decode_nanoseconds: Histogram<u64>,
+        provider_parse_nanoseconds: Histogram<u64>,
+        provider_queue_nanoseconds: Histogram<u64>,
         transport_nanoseconds: Histogram<u64>,
-        parse_nanoseconds: Histogram<u64>,
+        strategy_parse_nanoseconds: Histogram<u64>,
         internal_nanoseconds: Histogram<u64>,
         /// Only BBO messages carry a venue time, so only their rings get this histogram.
         network_latency_nanoseconds: Option<NetworkLatencySamples>,
@@ -541,32 +545,55 @@ mod latency_bench {
         fn default() -> Self {
             Self {
                 provider_nanoseconds: histogram(),
+                provider_wait_nanoseconds: histogram(),
+                provider_decode_nanoseconds: histogram(),
+                provider_parse_nanoseconds: histogram(),
+                provider_queue_nanoseconds: histogram(),
                 transport_nanoseconds: histogram(),
-                parse_nanoseconds: histogram(),
+                strategy_parse_nanoseconds: histogram(),
                 internal_nanoseconds: histogram(),
                 network_latency_nanoseconds: None,
             }
         }
     }
 
+    /// One message's provider-side phases.
+    struct ProviderLatencies {
+        total_nanoseconds: u64,
+        wait_nanoseconds: u64,
+        decode_nanoseconds: u64,
+        parse_nanoseconds: u64,
+        queue_nanoseconds: u64,
+    }
+
     impl LatencySamples {
         fn record(
             &mut self,
-            provider_nanoseconds: u64,
+            provider: ProviderLatencies,
             transport_nanoseconds: u64,
-            parse_nanoseconds: u64,
+            strategy_parse_nanoseconds: u64,
         ) {
             // A sample beyond the bound is clamped, not an error: measuring must never bring down the
             // process it measures.
             self.provider_nanoseconds
-                .saturating_record(provider_nanoseconds);
+                .saturating_record(provider.total_nanoseconds);
+            self.provider_wait_nanoseconds
+                .saturating_record(provider.wait_nanoseconds);
+            self.provider_decode_nanoseconds
+                .saturating_record(provider.decode_nanoseconds);
+            self.provider_parse_nanoseconds
+                .saturating_record(provider.parse_nanoseconds);
+            self.provider_queue_nanoseconds
+                .saturating_record(provider.queue_nanoseconds);
             self.transport_nanoseconds
                 .saturating_record(transport_nanoseconds);
-            self.parse_nanoseconds.saturating_record(parse_nanoseconds);
+            self.strategy_parse_nanoseconds
+                .saturating_record(strategy_parse_nanoseconds);
             self.internal_nanoseconds.saturating_record(
-                provider_nanoseconds
+                provider
+                    .total_nanoseconds
                     .saturating_add(transport_nanoseconds)
-                    .saturating_add(parse_nanoseconds),
+                    .saturating_add(strategy_parse_nanoseconds),
             );
         }
 
@@ -719,7 +746,7 @@ mod latency_bench {
         }
 
         fn record(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
-            // K line history is REST backfill, whose provider receive time is the REST answer, not a
+            // K line history is REST backfill, whose kernel receive time is the REST answer, not a
             // venue event; its latency is not comparable with live messages.
             if matches!(
                 data,
@@ -729,26 +756,54 @@ mod latency_bench {
             }
             let handled_at_nanoseconds = get_current_timestamp_nanoseconds();
             let latency_metric = data.latency_metric();
-            let provider_latency_nanoseconds = latency_metric
-                .provider_write_time_nanoseconds
-                .get()
-                .checked_sub(latency_metric.provider_receive_time_nanoseconds.get())
+            let kernel_receive_time_nanoseconds =
+                latency_metric.kernel_receive_time_nanoseconds.get();
+            let user_space_receive_time_nanoseconds =
+                latency_metric.user_space_receive_time_nanoseconds.get();
+            let decode_start_time_nanoseconds = latency_metric.decode_start_time_nanoseconds.get();
+            let tls_decoded_time_nanoseconds = latency_metric.tls_decoded_time_nanoseconds.get();
+            let parsed_time_nanoseconds = latency_metric.parsed_time_nanoseconds.get();
+            let write_time_nanoseconds = latency_metric.write_time_nanoseconds.get();
+            let provider_latency_nanoseconds = write_time_nanoseconds
+                .checked_sub(kernel_receive_time_nanoseconds)
                 .expect("the provider writes a message after it receives it");
+            let provider_wait_nanoseconds = user_space_receive_time_nanoseconds
+                .checked_sub(kernel_receive_time_nanoseconds)
+                .expect("the provider reads a message after the kernel receives it");
+            let provider_decode_nanoseconds = tls_decoded_time_nanoseconds
+                .checked_sub(decode_start_time_nanoseconds)
+                .expect("the provider decodes a message after it starts decoding it");
+            let provider_parse_nanoseconds = parsed_time_nanoseconds
+                .checked_sub(tls_decoded_time_nanoseconds)
+                .expect("the provider parses a message after it decodes it");
+            let provider_publish_queue_nanoseconds = write_time_nanoseconds
+                .checked_sub(parsed_time_nanoseconds)
+                .expect("the provider writes a message after it parses it");
+            let provider_queue_nanoseconds = decode_start_time_nanoseconds
+                .checked_sub(user_space_receive_time_nanoseconds)
+                .expect("the provider starts decoding after the socket read returns")
+                .saturating_add(provider_publish_queue_nanoseconds);
             let transport_latency_nanoseconds = received_at_nanoseconds
                 .get()
-                .checked_sub(latency_metric.provider_write_time_nanoseconds.get())
+                .checked_sub(write_time_nanoseconds)
                 .expect("the strategy receives a message after the provider writes it");
             // The reader stamps `received_at_nanoseconds` before it deserializes the ring payload, so
-            // this span covers the parse and the dispatch, not only the time after parsing.
-            let parse_latency_nanoseconds = handled_at_nanoseconds
+            // this span covers the strategy's parse and dispatch, not only the time after parsing.
+            let strategy_parse_latency_nanoseconds = handled_at_nanoseconds
                 .get()
                 .checked_sub(received_at_nanoseconds.get())
                 .expect("the strategy handles a message after it receives it");
             let samples = self.samples.entry(data.topic().ring_key()).or_default();
             samples.record(
-                provider_latency_nanoseconds,
+                ProviderLatencies {
+                    total_nanoseconds: provider_latency_nanoseconds,
+                    wait_nanoseconds: provider_wait_nanoseconds,
+                    decode_nanoseconds: provider_decode_nanoseconds,
+                    parse_nanoseconds: provider_parse_nanoseconds,
+                    queue_nanoseconds: provider_queue_nanoseconds,
+                },
                 transport_latency_nanoseconds,
-                parse_latency_nanoseconds,
+                strategy_parse_latency_nanoseconds,
             );
             if let MarketData::Bbo(bbo) = data
                 && let Some(exchange_time_nanoseconds) = bbo.exchange_time_nanoseconds
@@ -758,10 +813,8 @@ mod latency_bench {
                 // still makes the window's network measurement untrustworthy, but it is an expected
                 // environment problem rather than a broken local clock, so `record_network_latency`
                 // counts it instead of panicking with `expect`.
-                let network_latency_nanoseconds = latency_metric
-                    .provider_receive_time_nanoseconds
-                    .get()
-                    .checked_sub(exchange_time_nanoseconds.get());
+                let network_latency_nanoseconds =
+                    kernel_receive_time_nanoseconds.checked_sub(exchange_time_nanoseconds.get());
                 samples.record_network_latency(network_latency_nanoseconds);
             }
         }
@@ -847,9 +900,13 @@ mod latency_bench {
                     LatencyPercentiles {
                         sample_count,
                         provider: latency_percentiles(&samples.provider_nanoseconds),
+                        provider_wait: latency_percentiles(&samples.provider_wait_nanoseconds),
+                        provider_decode: latency_percentiles(&samples.provider_decode_nanoseconds),
+                        provider_parse: latency_percentiles(&samples.provider_parse_nanoseconds),
+                        provider_queue: latency_percentiles(&samples.provider_queue_nanoseconds),
                         transport: latency_percentiles(&samples.transport_nanoseconds),
                         internal: latency_percentiles(&samples.internal_nanoseconds),
-                        parse: latency_percentiles(&samples.parse_nanoseconds),
+                        strategy_parse: latency_percentiles(&samples.strategy_parse_nanoseconds),
                         network,
                         negative_network_sample_count,
                     },
@@ -927,14 +984,11 @@ mod latency_bench {
             transport_nanoseconds: u64,
         ) -> LatencyMetric {
             let write_nanoseconds = received_at_nanoseconds - transport_nanoseconds;
-            LatencyMetric {
-                provider_receive_time_nanoseconds: NonZeroU64::new(
-                    write_nanoseconds - provider_nanoseconds,
-                )
-                .expect("not zero"),
-                provider_write_time_nanoseconds: NonZeroU64::new(write_nanoseconds)
-                    .expect("not zero"),
-            }
+            let receive_nanoseconds = write_nanoseconds - provider_nanoseconds;
+            let mut latency_metric =
+                LatencyMetric::new(NonZeroU64::new(receive_nanoseconds).expect("not zero"));
+            latency_metric.record_write(NonZeroU64::new(write_nanoseconds).expect("not zero"));
+            latency_metric
         }
 
         fn bbo(
@@ -1029,13 +1083,49 @@ mod latency_bench {
         }
 
         #[test]
-        fn internal_is_provider_plus_transport_plus_parse() {
+        fn internal_is_provider_plus_transport_plus_strategy_parse() {
             let mut samples = LatencySamples::default();
-            samples.record(1_000, 2_000, 3_000);
+            samples.record(
+                ProviderLatencies {
+                    total_nanoseconds: 1_000,
+                    wait_nanoseconds: 0,
+                    decode_nanoseconds: 0,
+                    parse_nanoseconds: 0,
+                    queue_nanoseconds: 1_000,
+                },
+                2_000,
+                3_000,
+            );
             assert_relative(
                 latency_percentiles(&samples.internal_nanoseconds).p50,
                 6_000.0,
             );
+        }
+
+        #[test]
+        fn provider_phases_split_the_provider_span() {
+            let (reports, mut receiver) = unbounded_channel();
+            let mut bench = LatencyBench::with_manual_window(reports);
+            let now = NonZeroU64::new(5_500).expect("not zero");
+            let mut metric = LatencyMetric::new(NonZeroU64::new(1_000).expect("not zero"));
+            metric.record_user_space_receive(NonZeroU64::new(2_000).expect("not zero"));
+            metric.record_decode_start(NonZeroU64::new(2_500).expect("not zero"));
+            metric.record_tls_decoded(NonZeroU64::new(3_000).expect("not zero"));
+            metric.record_parsed(NonZeroU64::new(4_000).expect("not zero"));
+            metric.record_write(NonZeroU64::new(5_000).expect("not zero"));
+            bench.on_market_data(&bbo(metric, None), now);
+
+            let report = close_and_receive(&mut bench, &mut receiver);
+            let bbo_report = report
+                .latencies
+                .get(&ring_key(MarketDataType::Bbo))
+                .expect("the BBO ring is present");
+            assert_relative(bbo_report.provider.p50, 4_000.0);
+            assert_relative(bbo_report.provider_wait.p50, 1_000.0);
+            assert_relative(bbo_report.provider_decode.p50, 500.0);
+            assert_relative(bbo_report.provider_parse.p50, 1_000.0);
+            assert_relative(bbo_report.provider_queue.p50, 1_500.0);
+            assert_relative(bbo_report.transport.p50, 500.0);
         }
 
         #[test]
@@ -1139,7 +1229,7 @@ mod latency_bench {
             let mut bench = LatencyBench::with_manual_window(records);
             let now = now_nanoseconds();
             let metric = latency_metric(now.get(), 1_000, 2_000);
-            let receive_time = metric.provider_receive_time_nanoseconds.get();
+            let receive_time = metric.kernel_receive_time_nanoseconds.get();
             let exchange_time = NonZeroU64::new(receive_time - 5_000).expect("not zero");
             bench.on_market_data(&bbo(metric, Some(exchange_time)), now);
             // A trade's venue time exists too, but the network metric is BBO-only.
@@ -1169,7 +1259,7 @@ mod latency_bench {
             let mut bench = LatencyBench::with_manual_window(records);
             let now = now_nanoseconds();
             let metric = latency_metric(now.get(), 1_000, 2_000);
-            let receive_time = metric.provider_receive_time_nanoseconds.get();
+            let receive_time = metric.kernel_receive_time_nanoseconds.get();
             // The venue event is later than the local receive time: the clocks disagree.
             let exchange_time = NonZeroU64::new(receive_time + 5_000).expect("not zero");
             bench.on_market_data(&bbo(metric, Some(exchange_time)), now);
@@ -1203,10 +1293,10 @@ mod latency_bench {
             let (reports, _receiver) = unbounded_channel();
             let mut bench = LatencyBench::with_manual_window(reports);
             let now = now_nanoseconds();
-            let backwards_metric = LatencyMetric {
-                provider_receive_time_nanoseconds: NonZeroU64::new(2_000).expect("not zero"),
-                provider_write_time_nanoseconds: NonZeroU64::new(1_000).expect("not zero"),
-            };
+            let mut backwards_metric =
+                LatencyMetric::new(NonZeroU64::new(2_000).expect("not zero"));
+            // Bypass the record methods to exercise the analyzer's defensive check.
+            backwards_metric.write_time_nanoseconds = NonZeroU64::new(1_000).expect("not zero");
             bench.on_market_data(&bbo(backwards_metric, None), now);
         }
 

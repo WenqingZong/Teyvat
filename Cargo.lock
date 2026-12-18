@@ -1920,6 +1920,7 @@ dependencies = [
  "hex",
  "layline",
  "layline-testing",
+ "libc",
  "reqwest",
  "rkyv",
  "rust_decimal",

@@ -61,7 +61,7 @@ impl SyntheticFeed {
             }
             self.ticker.tick().await;
             self.sequence += 1;
-            let latency_metric = LatencyMetric::received(clock.now());
+            let latency_metric = LatencyMetric::new(clock.now());
             for topic in &self.subscriptions {
                 self.pending
                     .push_back(synthetic_data(*topic, latency_metric, self.sequence));
@@ -127,7 +127,7 @@ fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) ->
 
 /// The synthetic stand-in's history: the bars just before the one the live feed calls current.
 pub(super) fn history(instruments: &HashSet<Instrument>) -> HashMap<Instrument, Vec<Kline>> {
-    let latency_metric = LatencyMetric::received(get_current_timestamp_nanoseconds());
+    let latency_metric = LatencyMetric::new(get_current_timestamp_nanoseconds());
     instruments
         .iter()
         .map(|instrument| (*instrument, synthetic_history(*instrument, latency_metric)))
@@ -137,19 +137,19 @@ pub(super) fn history(instruments: &HashSet<Instrument>) -> HashMap<Instrument, 
 /// The current k line bar, completed in this stand-in even though a real venue sends it only after
 /// it closes.
 fn synthetic_kline(instrument: Instrument, latency_metric: LatencyMetric, size: Decimal) -> Kline {
-    let now_nanoseconds = latency_metric.provider_receive_time_nanoseconds.get();
+    let now_nanoseconds = latency_metric.kernel_receive_time_nanoseconds.get();
     let open_time_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     synthetic_kline_at(
         instrument,
         latency_metric,
         size,
         NonZeroU64::new(open_time_nanoseconds).expect("a synthetic bar opens after the epoch"),
-        Some(latency_metric.provider_receive_time_nanoseconds),
+        Some(latency_metric.kernel_receive_time_nanoseconds),
     )
 }
 
 fn synthetic_history(instrument: Instrument, latency_metric: LatencyMetric) -> Vec<Kline> {
-    let now_nanoseconds = latency_metric.provider_receive_time_nanoseconds.get();
+    let now_nanoseconds = latency_metric.kernel_receive_time_nanoseconds.get();
     let current_open_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     (0..SYNTHETIC_KLINE_HISTORY_BARS)
         .rev()
@@ -193,11 +193,11 @@ fn synthetic_kline_at(
     }
 }
 
-/// A synthetic event happens now, so its exchange time is the provider's receive time.
+/// A synthetic event happens now, so its exchange time is the kernel receive time.
 fn synthetic_price(instrument: Instrument, latency_metric: LatencyMetric) -> Price {
     Price {
         instrument,
-        exchange_time_nanoseconds: latency_metric.provider_receive_time_nanoseconds,
+        exchange_time_nanoseconds: latency_metric.kernel_receive_time_nanoseconds,
         latency_metric,
         price: SYNTHETIC_BID_PRICE,
     }
@@ -273,7 +273,7 @@ mod tests {
     fn synthetic_order_book_has_ten_levels_per_side() {
         let MarketData::OrderBook(order_book) = synthetic_data(
             topic(MarketDataType::OrderBook),
-            LatencyMetric::received(get_current_timestamp_nanoseconds()),
+            LatencyMetric::new(get_current_timestamp_nanoseconds()),
             1,
         ) else {
             panic!("an order book topic is expected to produce an order book");
@@ -299,7 +299,7 @@ mod tests {
     fn synthetic_kline_is_a_completed_bar() {
         let MarketData::Kline(kline) = synthetic_data(
             topic(MarketDataType::Kline),
-            LatencyMetric::received(get_current_timestamp_nanoseconds()),
+            LatencyMetric::new(get_current_timestamp_nanoseconds()),
             1,
         ) else {
             panic!("a kline topic is expected to produce a kline");
@@ -343,7 +343,7 @@ mod tests {
     fn synthetic_prices_follow_trading_rule() {
         let MarketData::Bbo(bbo) = synthetic_data(
             topic(MarketDataType::Bbo),
-            LatencyMetric::received(get_current_timestamp_nanoseconds()),
+            LatencyMetric::new(get_current_timestamp_nanoseconds()),
             1,
         ) else {
             panic!("a bbo topic is expected to produce a bbo");

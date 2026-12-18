@@ -106,7 +106,7 @@ fn bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
         ask_price: dec!(101.5),
         ask_size: dec!(2),
         bid_price: dec!(101.4),
@@ -119,7 +119,7 @@ fn price(instrument: Instrument) -> Price {
     Price {
         instrument,
         exchange_time_nanoseconds: get_current_timestamp_nanoseconds(),
-        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
         price: dec!(101.5),
     }
 }
@@ -128,7 +128,7 @@ fn trade(instrument: Instrument, sequence: u64) -> Trade {
     Trade {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
         price: dec!(101.5),
         size: dec!(0.25),
         taker_side: Side::Buy,
@@ -312,9 +312,9 @@ fn deliver(writer: &MarketDataWriter, subscription: &Subscription, iterations: u
             while acknowledged.load(Ordering::Acquire) < iterations {
                 reader
                     .poll(|data, received_at_nanoseconds| {
-                        let latency_nanoseconds = received_at_nanoseconds.get().saturating_sub(
-                            data.latency_metric().provider_write_time_nanoseconds.get(),
-                        );
+                        let latency_nanoseconds = received_at_nanoseconds
+                            .get()
+                            .saturating_sub(data.latency_metric().write_time_nanoseconds.get());
                         total_latency_nanoseconds.fetch_add(latency_nanoseconds, Ordering::Relaxed);
                         acknowledged.fetch_add(1, Ordering::Release);
                     })

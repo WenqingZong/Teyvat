@@ -33,7 +33,7 @@ pub(crate) struct OrderBookUpdate {
     pub(crate) first_sequence: u64,
     pub(crate) last_sequence: u64,
     pub(crate) exchange_time_nanoseconds: Option<NonZeroU64>,
-    pub(crate) received_time_nanoseconds: NonZeroU64,
+    pub(crate) latency_metric: LatencyMetric,
     pub(crate) bids: Vec<PriceLevel>,
     pub(crate) asks: Vec<PriceLevel>,
 }
@@ -54,7 +54,7 @@ pub(crate) enum OrderBookError {
 pub(crate) enum OrderBookUpdateOutcome {
     Published {
         exchange_time_nanoseconds: Option<NonZeroU64>,
-        received_time_nanoseconds: NonZeroU64,
+        latency_metric: LatencyMetric,
     },
     Buffered,
     /// The book has a gap or its buffer overflowed; fetch a fresh snapshot.
@@ -136,13 +136,12 @@ impl OrderBookState {
 
         self.synced = true;
         Ok(match last_update_option {
-            Some(update) => self.order_book(
-                update.exchange_time_nanoseconds,
-                LatencyMetric::received(update.received_time_nanoseconds),
-            ),
+            Some(update) => {
+                self.order_book(update.exchange_time_nanoseconds, update.latency_metric)
+            }
             None => self.order_book(
                 snapshot.exchange_time_nanoseconds,
-                LatencyMetric::received(snapshot.received_time_nanoseconds),
+                LatencyMetric::new(snapshot.received_time_nanoseconds),
             ),
         })
     }
@@ -171,7 +170,7 @@ impl OrderBookState {
         self.last_sequence = update.last_sequence;
         OrderBookUpdateOutcome::Published {
             exchange_time_nanoseconds: update.exchange_time_nanoseconds,
-            received_time_nanoseconds: update.received_time_nanoseconds,
+            latency_metric: update.latency_metric,
         }
     }
 
@@ -274,7 +273,7 @@ mod tests {
             first_sequence,
             last_sequence,
             exchange_time_nanoseconds: Some(NonZeroU64::new(2).expect("not zero")),
-            received_time_nanoseconds: NonZeroU64::new(3).expect("not zero"),
+            latency_metric: LatencyMetric::new(NonZeroU64::new(3).expect("not zero")),
             bids: levels(bids),
             asks: levels(asks),
         }
@@ -348,15 +347,12 @@ mod tests {
         let outcome = state.apply_update(update(2, 2, &[(dec!(100), dec!(0))], &[]));
         let OrderBookUpdateOutcome::Published {
             exchange_time_nanoseconds,
-            received_time_nanoseconds,
+            latency_metric,
         } = outcome
         else {
             panic!("the update is expected to publish");
         };
-        let order_book = state.order_book(
-            exchange_time_nanoseconds,
-            LatencyMetric::received(received_time_nanoseconds),
-        );
+        let order_book = state.order_book(exchange_time_nanoseconds, latency_metric);
         assert!(order_book.bids().is_empty());
     }
 

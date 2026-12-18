@@ -82,7 +82,7 @@ ORDER BY time
 --     FROM Celestia.latency_reports FINAL ORDER BY ring
 --   percentile: Custom, single-select, options p90 / p99 / p99.9 / max
 
--- Latency p50 lines: provider, transport, parse and internal in microseconds.
+-- Latency p50 lines: provider phases, transport, internal and strategy_parse in microseconds.
 SELECT
     window_start AS time,
     server,
@@ -92,33 +92,50 @@ SELECT
     value / 1000.0 AS microseconds
 FROM Celestia.latency_reports FINAL
 ARRAY JOIN
-    ['provider', 'transport', 'parse', 'internal'] AS metric,
-    [provider_p50_nanoseconds, transport_p50_nanoseconds, parse_p50_nanoseconds, internal_p50_nanoseconds] AS value
+    ['provider', 'provider_wait', 'provider_decode', 'provider_parse', 'provider_queue', 'transport', 'internal', 'strategy_parse'] AS metric,
+    [
+        provider_p50_nanoseconds,
+        provider_wait_p50_nanoseconds,
+        provider_decode_p50_nanoseconds,
+        provider_parse_p50_nanoseconds,
+        provider_queue_p50_nanoseconds,
+        transport_p50_nanoseconds,
+        internal_p50_nanoseconds,
+        strategy_parse_p50_nanoseconds
+    ] AS value
 WHERE $__timeFilter(window_start)
   AND $__conditionalAll(server IN (${server:singlequote}), $server)
   AND $__conditionalAll(process IN (${process:singlequote}), $process)
   AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
 ORDER BY time, server, process, ring, metric
 
--- Latency selected percentile shares: the same three component shares for the percentile chosen
--- in the dashboard variable.
+-- Latency selected percentile shares: the provider phases, transport and strategy parse for the
+-- percentile chosen in the dashboard variable, normalized by their own sum. Percentiles are not
+-- additive, so use the shares only for their relative sizes, not to reconcile with internal.
 WITH
     ['p90', 'p99', 'p99.9', 'max'] AS percentile_names,
     indexOf(percentile_names, '${percentile}') AS percentile_index,
-    tupleElement((provider_p90_nanoseconds, provider_p99_nanoseconds, provider_p999_nanoseconds, provider_max_nanoseconds), percentile_index) AS provider_value,
+    tupleElement((provider_wait_p90_nanoseconds, provider_wait_p99_nanoseconds, provider_wait_p999_nanoseconds, provider_wait_max_nanoseconds), percentile_index) AS provider_wait_value,
+    tupleElement((provider_decode_p90_nanoseconds, provider_decode_p99_nanoseconds, provider_decode_p999_nanoseconds, provider_decode_max_nanoseconds), percentile_index) AS provider_decode_value,
+    tupleElement((provider_parse_p90_nanoseconds, provider_parse_p99_nanoseconds, provider_parse_p999_nanoseconds, provider_parse_max_nanoseconds), percentile_index) AS provider_parse_value,
+    tupleElement((provider_queue_p90_nanoseconds, provider_queue_p99_nanoseconds, provider_queue_p999_nanoseconds, provider_queue_max_nanoseconds), percentile_index) AS provider_queue_value,
     tupleElement((transport_p90_nanoseconds, transport_p99_nanoseconds, transport_p999_nanoseconds, transport_max_nanoseconds), percentile_index) AS transport_value,
-    tupleElement((parse_p90_nanoseconds, parse_p99_nanoseconds, parse_p999_nanoseconds, parse_max_nanoseconds), percentile_index) AS parse_value
+    tupleElement((strategy_parse_p90_nanoseconds, strategy_parse_p99_nanoseconds, strategy_parse_p999_nanoseconds, strategy_parse_max_nanoseconds), percentile_index) AS strategy_parse_value
 SELECT
     window_start AS time,
     server,
     process,
     concat(exchange, '/', underlying_type, '/', market_data_type) AS ring,
     concat(metric, ' share') AS metric,
-    value * 100.0 / nullIf(provider_value + transport_value + parse_value, 0) AS percent
+    value * 100.0 / nullIf(
+        provider_wait_value + provider_decode_value + provider_parse_value
+            + provider_queue_value + transport_value + strategy_parse_value,
+        0
+    ) AS percent
 FROM Celestia.latency_reports FINAL
 ARRAY JOIN
-    ['provider', 'transport', 'parse'] AS metric,
-    [provider_value, transport_value, parse_value] AS value
+    ['provider_wait', 'provider_decode', 'provider_parse', 'provider_queue', 'transport', 'strategy_parse'] AS metric,
+    [provider_wait_value, provider_decode_value, provider_parse_value, provider_queue_value, transport_value, strategy_parse_value] AS value
 WHERE $__timeFilter(window_start)
   AND $__conditionalAll(server IN (${server:singlequote}), $server)
   AND $__conditionalAll(process IN (${process:singlequote}), $process)

@@ -3,9 +3,10 @@
 mod client;
 mod connection;
 mod endpoint_set;
+mod transport;
 
 pub(super) use client::{Header, TungsteniteClient, WebSocketClient};
-pub(super) use connection::{Heartbeat, Keepalive};
+pub(super) use connection::{Heartbeat, Keepalive, ReceivedMessage};
 pub(super) use endpoint_set::{EndpointId, EndpointSet, EndpointState, TopicsByKey};
 
 /// A mock venue: each connection a client opens is a pair of channels the test drives by hand.
@@ -21,6 +22,9 @@ pub(crate) mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
+    use crate::exchanges::websocket::client::ReceivedFrame;
+    use crate::utils::Clock;
+    use crate::utils::tests::MockClock;
 
     /// The venue's automatic answer to a frame the client sends, if any.
     pub(crate) type Responder = Arc<dyn Fn(&Message) -> Option<Message> + Send + Sync>;
@@ -41,6 +45,7 @@ pub(crate) mod tests {
     /// The code under test's side.
     pub(crate) struct MockWebSocketClient {
         state: Arc<Mutex<VenueState>>,
+        clock: MockClock,
         /// Set while connected.
         connection: Option<MockConnection>,
     }
@@ -53,10 +58,11 @@ pub(crate) mod tests {
         answers: VecDeque<Message>,
     }
 
-    pub(crate) fn mock_websocket() -> (MockWebSocketClient, MockVenue) {
+    pub(crate) fn mock_websocket(clock: MockClock) -> (MockWebSocketClient, MockVenue) {
         let state = Arc::new(Mutex::new(VenueState::default()));
         let client = MockWebSocketClient {
             state: state.clone(),
+            clock,
             connection: None,
         };
         (client, MockVenue { state })
@@ -186,12 +192,23 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> Option<Result<Message>> {
+        async fn next(&mut self) -> Option<Result<ReceivedFrame>> {
+            let clock = self.clock.clone();
             let connection = self.connection.as_mut()?;
-            if let Some(answer) = connection.answers.pop_front() {
-                return Some(Ok(answer));
+            let frame_option = if let Some(answer) = connection.answers.pop_front() {
+                Some(Ok(answer))
+            } else {
+                connection.from_venue.recv().await
+            };
+            match frame_option {
+                Some(Ok(message)) => Some(Ok(ReceivedFrame {
+                    message,
+                    kernel_receive_time_nanoseconds: clock.now(),
+                    user_space_receive_time_nanoseconds: clock.now(),
+                })),
+                Some(Err(error)) => Some(Err(error)),
+                None => None,
             }
-            connection.from_venue.recv().await
         }
 
         fn disconnect(&mut self) {

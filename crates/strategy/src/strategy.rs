@@ -62,7 +62,7 @@ mod tests {
         let bbo = MarketData::Bbo(Bbo {
             instrument: instrument(),
             exchange_time_nanoseconds: None,
-            latency_metric: LatencyMetric::received(now_nanoseconds),
+            latency_metric: LatencyMetric::new(now_nanoseconds),
             ask_price: Decimal::ONE,
             ask_size: Decimal::ONE,
             bid_price: Decimal::ONE,
@@ -72,7 +72,7 @@ mod tests {
         let trade = MarketData::Trade(Trade {
             instrument: instrument(),
             exchange_time_nanoseconds: None,
-            latency_metric: LatencyMetric::received(now_nanoseconds),
+            latency_metric: LatencyMetric::new(now_nanoseconds),
             price: Decimal::ONE,
             size: Decimal::ONE,
             taker_side: Side::Sell,
