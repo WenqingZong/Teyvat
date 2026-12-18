@@ -22,7 +22,7 @@ pub struct FixedWindow {
     capacity: RequestWeight,
     window: Duration,
     // One host's bucket is consulted by the HTTP server's multi-threaded runtime (instrument
-    // rules, and later kline backfills) and by that exchange's worker thread (depth snapshots) at
+    // rules and kline history requests) and by that exchange's worker thread (depth snapshots) at
     // the same time. A
     // reservation checks `used` and the window's end before it updates both, so the state cannot be
     // two independent atomics; the lock is held for a few integer operations, far below the cost of

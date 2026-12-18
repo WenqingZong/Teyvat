@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::take;
 use std::num::NonZeroU64;
 use std::panic::set_hook;
@@ -30,6 +30,7 @@ use layline::types::{Instrument, Kline, MarketData, MarketDataType, OrderBook};
 use strategy::Strategy;
 use strategy::client::ProviderSession;
 use strategy::config::StrategyConfig;
+use strategy::kline_history::{KlineHistories, KlineHistoryClient};
 
 const SUCCESS_EXIT_CODE: i32 = 0;
 const FAILURE_EXIT_CODE: i32 = 1;
@@ -138,6 +139,11 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         flush_logs_and_exit(SUCCESS_EXIT_CODE);
     });
     let row_sender = start_writer(background.handle(), IrminsulClient::new(&irminsul_config));
+    let kline_instruments: HashSet<Instrument> = topics
+        .iter()
+        .filter(|topic| topic.market_data_type == MarketDataType::Kline)
+        .map(|topic| topic.instrument)
+        .collect();
     let provider_session =
         ProviderSession::new(provider_address, strategy_name, demo, topics.into())?;
     let instrument_rules = provider_session.instrument_rules();
@@ -145,9 +151,28 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     let instrument_count = instrument_rules.borrow().len();
     info!("received instrument rules for {instrument_count} instruments");
     background.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
+    // Open the reader before requesting history: this positions it before the history request, so
+    // a bar that closes before the reader opens is still in the REST answer, and one that closes
+    // afterwards is either in the ring or in both and gets deduplicated.
     let reader = MarketDataReader::open(&subscriptions)?;
+    let (kline_history_sender, mut kline_history_receiver) = unbounded_channel::<KlineHistories>();
+    if !kline_instruments.is_empty() {
+        let kline_history_client = KlineHistoryClient::new(provider_address, demo)?;
+        let kline_history_instrument_count = kline_instruments.len();
+        info!("fetching k line history for {kline_history_instrument_count} instruments");
+        background.spawn(async move {
+            let histories = kline_history_client
+                .fetch(&kline_instruments)
+                .await
+                .expect("fetching k line history is expected to succeed");
+            let _ = kline_history_sender.send(histories);
+        });
+    }
     let mut recorder = Recorder::new(row_sender);
     loop {
+        while let Ok(histories) = kline_history_receiver.try_recv() {
+            recorder.on_kline_history(histories);
+        }
         reader.poll(&mut |data, received_at_nanoseconds| {
             recorder.on_market_data(&data, received_at_nanoseconds);
         })?;
@@ -157,6 +182,7 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
 struct Recorder {
     rows: UnboundedSender<RecorderRow>,
     windows: HashMap<Instrument, OrderBookWindow>,
+    kline_merge: KlineMerge,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +201,7 @@ impl Recorder {
         Self {
             rows,
             windows: HashMap::new(),
+            kline_merge: KlineMerge::default(),
         }
     }
 
@@ -185,10 +212,8 @@ impl Recorder {
     }
 
     fn on_kline(&mut self, kline: &Kline) {
-        self.send(RecorderRow::Kline(KlineRow::from_kline(kline)));
-        // A backfilled k line has no live order books to attach a window to.
-        if kline.exchange_time_nanoseconds.is_none() {
-            return;
+        if self.kline_merge.accept_live(kline) {
+            self.send_kline(kline);
         }
         let start_nanoseconds = kline.close_time_nanoseconds.get();
         let end_nanoseconds = start_nanoseconds
@@ -201,6 +226,22 @@ impl Recorder {
                 end_nanoseconds,
             },
         );
+    }
+
+    fn on_kline_history(&mut self, histories: KlineHistories) {
+        let instrument_count = histories.len();
+        let klines = self.kline_merge.finish_history(histories);
+        let kline_count = klines.len();
+        info!(
+            "merged {kline_count} k lines for {instrument_count} instruments from history and buffered live data"
+        );
+        for kline in klines {
+            self.send_kline(&kline);
+        }
+    }
+
+    fn send_kline(&self, kline: &Kline) {
+        self.send(RecorderRow::Kline(KlineRow::from_kline(kline)));
     }
 
     fn on_order_book(&mut self, order_book: &OrderBook) {
@@ -224,6 +265,63 @@ impl Recorder {
             order_book,
             exchange_time_nanoseconds,
         )));
+    }
+}
+
+#[derive(Default)]
+struct KlineMerge {
+    history_loaded: bool,
+    buffered_live: HashMap<Instrument, BTreeMap<NonZeroU64, Kline>>,
+}
+
+impl KlineMerge {
+    /// Whether this live bar should be written now. Until history arrives every live bar is held so
+    /// history and live can be merged and deduplicated by open time. A live copy of a history bar
+    /// that arrives after history is loaded is written again; the `klines` table's
+    /// `ReplacingMergeTree` collapses rows that share an open time.
+    fn accept_live(&mut self, kline: &Kline) -> bool {
+        if !self.history_loaded {
+            self.buffered_live
+                .entry(kline.instrument)
+                .or_default()
+                .insert(kline.open_time_nanoseconds, *kline);
+            return false;
+        }
+        true
+    }
+
+    fn finish_history(&mut self, histories: KlineHistories) -> Vec<Kline> {
+        assert!(!self.history_loaded, "k line history is loaded once");
+        let mut rows = Vec::new();
+        for (instrument, result) in histories {
+            let history = match result {
+                Ok(history) => history,
+                Err(reason) => {
+                    warn!("failed to fetch k line history for {instrument}: {reason}");
+                    Vec::new()
+                }
+            };
+            let live = self.buffered_live.remove(&instrument).unwrap_or_default();
+            rows.extend(Self::merge_history_and_live(history, live));
+        }
+        // An instrument absent from the response has no history; its buffered live bars still count.
+        for (_, live) in self.buffered_live.drain() {
+            rows.extend(live.into_values());
+        }
+        self.history_loaded = true;
+        rows
+    }
+
+    fn merge_history_and_live(
+        history: Vec<Kline>,
+        live: BTreeMap<NonZeroU64, Kline>,
+    ) -> Vec<Kline> {
+        let mut merged: BTreeMap<NonZeroU64, Kline> = history
+            .into_iter()
+            .map(|kline| (kline.open_time_nanoseconds, kline))
+            .collect();
+        merged.extend(live);
+        merged.into_values().collect()
     }
 }
 
@@ -485,6 +583,7 @@ mod tests {
     fn order_books_are_kept_only_inside_the_ten_seconds_after_a_live_kline() {
         let (rows, mut receiver) = unbounded_channel();
         let mut recorder = Recorder::new(rows);
+        recorder.on_kline_history(HashMap::from([(instrument(), Ok(Vec::new()))]));
         let close_time = timestamp(1_800_000_300);
         let kline = live_kline(timestamp(1_800_000_000));
         recorder.on_kline(&kline);
@@ -502,13 +601,53 @@ mod tests {
     }
 
     #[test]
-    fn backfilled_klines_do_not_open_an_order_book_window() {
+    fn history_klines_are_recorded_without_opening_an_order_book_window() {
         let (rows, mut receiver) = unbounded_channel();
         let mut recorder = Recorder::new(rows);
         let kline = test_kline(instrument(), timestamp(1_800_000_000));
-        recorder.on_kline(&kline);
+        recorder.on_kline_history(HashMap::from([(instrument(), Ok(vec![kline]))]));
         assert!(matches!(receiver.try_recv(), Ok(RecorderRow::Kline(_))));
         recorder.on_order_book(&order_book(timestamp(1_800_000_000)));
         assert!(receiver.try_recv().is_err());
+    }
+
+    fn recorded_kline_open_times(receiver: &mut UnboundedReceiver<RecorderRow>) -> Vec<i64> {
+        let mut open_times = Vec::new();
+        while let Ok(row) = receiver.try_recv() {
+            if let RecorderRow::Kline(row) = row {
+                open_times.push(row.open_time);
+            }
+        }
+        open_times
+    }
+
+    #[test]
+    fn history_and_buffered_live_klines_merge_without_duplicates() {
+        let (rows, mut receiver) = unbounded_channel();
+        let mut recorder = Recorder::new(rows);
+        let history_old = test_kline(instrument(), timestamp(1_799_999_700));
+        let history_duplicate = test_kline(instrument(), timestamp(1_800_000_000));
+        recorder.on_kline(&live_kline(timestamp(1_800_000_000)));
+        recorder.on_kline(&live_kline(timestamp(1_800_000_300)));
+        assert!(recorded_kline_open_times(&mut receiver).is_empty());
+
+        recorder.on_kline_history(HashMap::from([(
+            instrument(),
+            Ok(vec![history_old, history_duplicate]),
+        )]));
+        assert_eq!(
+            vec![
+                timestamp(1_799_999_700).get() as i64,
+                timestamp(1_800_000_000).get() as i64,
+                timestamp(1_800_000_300).get() as i64,
+            ],
+            recorded_kline_open_times(&mut receiver)
+        );
+
+        recorder.on_kline(&live_kline(timestamp(1_800_000_600)));
+        assert_eq!(
+            vec![timestamp(1_800_000_600).get() as i64],
+            recorded_kline_open_times(&mut receiver)
+        );
     }
 }

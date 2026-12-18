@@ -1,12 +1,13 @@
 //! TEMPORARY, development only: synthetic data standing in for venue feeds.
 //! Never human-reviewed; the whole module will be deleted once real connectors land.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
 use rust_decimal::{Decimal, dec};
 use tokio::time::{Duration, Interval, MissedTickBehavior, interval};
 
 use crate::utils::Clock;
+use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{
     Bbo, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric, MarketData, MarketDataType,
     ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, Topic, Trade,
@@ -17,6 +18,7 @@ const TICK_SIZE: Decimal = dec!(0.01);
 const LOT_SIZE: Decimal = dec!(0.001);
 const SYNTHETIC_BID_PRICE: Decimal = dec!(99.99);
 const SYNTHETIC_LOTS: Decimal = dec!(1000);
+const SYNTHETIC_KLINE_HISTORY_BARS: usize = 1_000;
 
 /// Stand-in for a venue stream: emits one message per subscription every tick.
 pub(super) struct SyntheticFeed {
@@ -123,19 +125,65 @@ fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) ->
     }
 }
 
+/// The synthetic stand-in's history: the bars just before the one the live feed calls current.
+pub(super) fn history(instruments: &HashSet<Instrument>) -> HashMap<Instrument, Vec<Kline>> {
+    let latency_metric = LatencyMetric::received(get_current_timestamp_nanoseconds());
+    instruments
+        .iter()
+        .map(|instrument| (*instrument, synthetic_history(*instrument, latency_metric)))
+        .collect()
+}
+
 /// The current k line bar, completed in this stand-in even though a real venue sends it only after
 /// it closes.
 fn synthetic_kline(instrument: Instrument, latency_metric: LatencyMetric, size: Decimal) -> Kline {
     let now_nanoseconds = latency_metric.provider_receive_time_nanoseconds.get();
     let open_time_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
+    synthetic_kline_at(
+        instrument,
+        latency_metric,
+        size,
+        NonZeroU64::new(open_time_nanoseconds).expect("a synthetic bar opens after the epoch"),
+        Some(latency_metric.provider_receive_time_nanoseconds),
+    )
+}
+
+fn synthetic_history(instrument: Instrument, latency_metric: LatencyMetric) -> Vec<Kline> {
+    let now_nanoseconds = latency_metric.provider_receive_time_nanoseconds.get();
+    let current_open_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
+    (0..SYNTHETIC_KLINE_HISTORY_BARS)
+        .rev()
+        .map(|bars_ago| {
+            let open_time_nanoseconds =
+                current_open_nanoseconds - (bars_ago as u64 + 1) * KLINE_INTERVAL_NANOSECONDS;
+            synthetic_kline_at(
+                instrument,
+                latency_metric,
+                SYNTHETIC_LOTS * LOT_SIZE,
+                NonZeroU64::new(open_time_nanoseconds)
+                    .expect("a synthetic history bar opens after the epoch"),
+                None,
+            )
+        })
+        .collect()
+}
+
+fn synthetic_kline_at(
+    instrument: Instrument,
+    latency_metric: LatencyMetric,
+    size: Decimal,
+    open_time_nanoseconds: NonZeroU64,
+    exchange_time_nanoseconds: Option<NonZeroU64>,
+) -> Kline {
     Kline {
         instrument,
-        exchange_time_nanoseconds: Some(latency_metric.provider_receive_time_nanoseconds),
+        exchange_time_nanoseconds,
         latency_metric,
-        open_time_nanoseconds: NonZeroU64::new(open_time_nanoseconds)
-            .expect("a synthetic bar opens after the epoch"),
-        close_time_nanoseconds: NonZeroU64::new(open_time_nanoseconds + KLINE_INTERVAL_NANOSECONDS)
-            .expect("a synthetic bar closes after it opens"),
+        open_time_nanoseconds,
+        close_time_nanoseconds: NonZeroU64::new(
+            open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
+        )
+        .expect("a synthetic bar closes after it opens"),
         open_price: SYNTHETIC_BID_PRICE,
         high_price: SYNTHETIC_BID_PRICE + TICK_SIZE,
         low_price: SYNTHETIC_BID_PRICE,
@@ -268,6 +316,27 @@ mod tests {
         assert!(kline.low_price <= kline.close_price);
         assert!(kline.base_volume > Decimal::ZERO);
         assert!(kline.quote_volume > Decimal::ZERO);
+    }
+
+    #[test]
+    fn synthetic_history_is_oldest_first_and_ends_before_the_live_bar() {
+        let histories = history(&HashSet::from([instrument()]));
+        let klines = histories
+            .get(&instrument())
+            .expect("the requested instrument has history");
+        assert_eq!(SYNTHETIC_KLINE_HISTORY_BARS, klines.len());
+        assert!(
+            klines
+                .windows(2)
+                .all(|pair| pair[0].close_time_nanoseconds == pair[1].open_time_nanoseconds)
+        );
+        let last = klines.last().expect("history is not empty");
+        assert_eq!(None, last.exchange_time_nanoseconds);
+        assert_eq!(
+            0,
+            last.close_time_nanoseconds.get() % KLINE_INTERVAL_NANOSECONDS
+        );
+        assert!(last.close_time_nanoseconds.get() <= get_current_timestamp_nanoseconds().get());
     }
 
     #[test]

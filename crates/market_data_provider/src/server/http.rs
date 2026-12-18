@@ -18,13 +18,14 @@ use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::provider_api::{
     CONNECTED_APIS_PATH, ConnectedApis, HEALTH_PATH, INFO_PATH, InstrumentSubscription,
-    ProviderInfo, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH, SubscribedResponse,
-    SubscriptionRequest, SubscriptionResponse, SubscriptionResult, UNSUBSCRIBE_PATH,
+    KLINE_HISTORY_PATH, KlineHistoryBar, KlineHistoryRequest, KlineHistoryResponse, ProviderInfo,
+    RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH, SubscribedResponse, SubscriptionRequest,
+    SubscriptionResponse, SubscriptionResult, UNSUBSCRIBE_PATH,
 };
-use layline::rate_limit::FixedWindow;
+use layline::rate_limit::RateLimiter;
 use layline::rest::RestClient;
 use layline::time::server_time;
-use layline::types::{Instrument, InstrumentRules, Kline, MarketDataType, Topic};
+use layline::types::{Instrument, InstrumentRules, Topic};
 
 /// How long a fetched rule is trusted. Every strategy resubscribes every ten seconds, so the first
 /// request after this period refreshes every rule the provider holds; the requests in between fetch
@@ -94,15 +95,25 @@ impl RulesCache {
     }
 }
 
-#[derive(Clone)]
-struct ServerState {
+struct ServerState<R: RateLimiter> {
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
     rules: Arc<RwLock<RulesCache>>,
-    rest_client: RestClient<FixedWindow>,
+    rest_client: RestClient<R>,
 }
 
-impl ServerState {
+impl<R: RateLimiter> Clone for ServerState<R> {
+    fn clone(&self) -> Self {
+        Self {
+            coordinator: Arc::clone(&self.coordinator),
+            demo: self.demo,
+            rules: Arc::clone(&self.rules),
+            rest_client: self.rest_client.clone(),
+        }
+    }
+}
+
+impl<R: RateLimiter> ServerState<R> {
     /// The rules cache; no code panics while holding its lock.
     fn cached_rules(&self) -> RwLockReadGuard<'_, RulesCache> {
         self.rules
@@ -117,11 +128,11 @@ impl ServerState {
     }
 }
 
-pub(crate) async fn serve(
+pub(crate) async fn serve<R: RateLimiter + 'static>(
     listener: TcpListener,
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
-    rest_client: RestClient<FixedWindow>,
+    rest_client: RestClient<R>,
 ) -> Result<()> {
     let state = ServerState {
         coordinator,
@@ -136,6 +147,7 @@ pub(crate) async fn serve(
         .route(RESUBSCRIBE_PATH, post(resubscribe))
         .route(UNSUBSCRIBE_PATH, post(unsubscribe))
         .route(SUBSCRIBED_PATH, get(subscribed))
+        .route(KLINE_HISTORY_PATH, post(kline_history))
         .route(CONNECTED_APIS_PATH, get(list_connected_apis))
         .with_state(state);
     info!("accepting strategies on http://{}", listener.local_addr()?);
@@ -148,7 +160,9 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn provider_info(State(state): State<ServerState>) -> Json<ProviderInfo> {
+async fn provider_info<R: RateLimiter + 'static>(
+    State(state): State<ServerState<R>>,
+) -> Json<ProviderInfo> {
     let lease_duration = state.coordinator.lock().await.lease_duration();
     Json(ProviderInfo {
         server_time: server_time(),
@@ -159,8 +173,8 @@ async fn provider_info(State(state): State<ServerState>) -> Json<ProviderInfo> {
     })
 }
 
-async fn subscribe(
-    State(state): State<ServerState>,
+async fn subscribe<R: RateLimiter + 'static>(
+    State(state): State<ServerState<R>>,
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<Json<SubscriptionResponse>, Rejection> {
     info!(
@@ -171,28 +185,17 @@ async fn subscribe(
     );
     validate(&request, state.demo)?;
     fetch_needed_instrument_rules(&state, &request.topics).await?;
-    let kline_history = fetch_kline_history(&state, &request.topics).await?;
-    let mut coordinator = state.coordinator.lock().await;
-    let backfill_failures = coordinator
-        .backfill_klines(&request.strategy_name, kline_history)
-        .await;
-    if !backfill_failures.is_empty() {
-        let reason = backfill_failures
-            .into_values()
-            .next()
-            .expect("a nonempty failure map has a reason");
-        let reason = format!("failed to prepare the k line history: {reason}");
-        warn!("{reason}");
-        return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
-    }
-    let results = coordinator
+    let results = state
+        .coordinator
+        .lock()
+        .await
         .subscribe(&request.strategy_name, &request.topics, Instant::now())
         .await;
     Ok(respond(&state, results))
 }
 
-async fn resubscribe(
-    State(state): State<ServerState>,
+async fn resubscribe<R: RateLimiter + 'static>(
+    State(state): State<ServerState<R>>,
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<Json<SubscriptionResponse>, Rejection> {
     validate(&request, state.demo)?;
@@ -207,8 +210,8 @@ async fn resubscribe(
 }
 
 /// Attaches each instrument's rule to its outcomes.
-fn respond(
-    state: &ServerState,
+fn respond<R: RateLimiter + 'static>(
+    state: &ServerState<R>,
     results: HashMap<Topic, SubscriptionResult>,
 ) -> Json<SubscriptionResponse> {
     Json(SubscriptionResponse {
@@ -216,8 +219,8 @@ fn respond(
     })
 }
 
-async fn unsubscribe(
-    State(state): State<ServerState>,
+async fn unsubscribe<R: RateLimiter + 'static>(
+    State(state): State<ServerState<R>>,
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<StatusCode, Rejection> {
     info!(
@@ -235,10 +238,29 @@ async fn unsubscribe(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn subscribed(State(state): State<ServerState>) -> Json<SubscribedResponse> {
+async fn subscribed<R: RateLimiter + 'static>(
+    State(state): State<ServerState<R>>,
+) -> Json<SubscribedResponse> {
     Json(SubscribedResponse {
         topics: state.coordinator.lock().await.subscribed_topics(),
     })
+}
+
+async fn kline_history<R: RateLimiter + 'static>(
+    State(state): State<ServerState<R>>,
+    Json(request): Json<KlineHistoryRequest>,
+) -> Result<Json<KlineHistoryResponse>, Rejection> {
+    validate_demo(request.demo, state.demo)?;
+    let results = fetch_klines(&state.rest_client, state.demo, &request.instruments)
+        .await
+        .into_iter()
+        .map(|(instrument, result)| {
+            let bars =
+                result.map(|klines| klines.iter().map(KlineHistoryBar::from).collect::<Vec<_>>());
+            (instrument, bars)
+        })
+        .collect();
+    Ok(Json(KlineHistoryResponse { results }))
 }
 
 async fn list_connected_apis() -> Json<ConnectedApis> {
@@ -251,8 +273,8 @@ async fn list_connected_apis() -> Json<ConnectedApis> {
 /// request, and waits for its retry instead of asking the exchange on every resubscription. A
 /// missing or non-trading instrument panics inside the venue's fetch, because it is a configuration
 /// error.
-async fn fetch_needed_instrument_rules(
-    state: &ServerState,
+async fn fetch_needed_instrument_rules<R: RateLimiter + 'static>(
+    state: &ServerState<R>,
     topics: &HashSet<Topic>,
 ) -> Result<(), Rejection> {
     let requested_instruments = rule_instruments(topics);
@@ -285,43 +307,6 @@ async fn fetch_needed_instrument_rules(
     Ok(())
 }
 
-/// Fetches the history of every kline topic in the request, before any state changes, so a failed
-/// backfill answers 503 and the strategy retries instead of reading a half-written ring. The REST
-/// calls stay on this task, never in a worker's hot loop.
-async fn fetch_kline_history(
-    state: &ServerState,
-    topics: &HashSet<Topic>,
-) -> Result<HashMap<Topic, Vec<Kline>>, Rejection> {
-    let kline_topics: Vec<Topic> = topics
-        .iter()
-        .filter(|topic| topic.market_data_type == MarketDataType::Kline)
-        .copied()
-        .collect();
-    if kline_topics.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let instruments: HashSet<Instrument> =
-        kline_topics.iter().map(|topic| topic.instrument).collect();
-    let klines = match fetch_klines(&state.rest_client, state.demo, &instruments).await {
-        Ok(klines) => klines,
-        Err(error) => {
-            let reason = format!("failed to fetch the kline history: {error:#}");
-            warn!("{reason}");
-            return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
-        }
-    };
-    let mut klines_by_instrument = klines;
-    Ok(kline_topics
-        .into_iter()
-        .map(|topic| {
-            let klines = klines_by_instrument
-                .remove(&topic.instrument)
-                .unwrap_or_default();
-            (topic, klines)
-        })
-        .collect())
-}
-
 /// Keys the outcomes by instrument, next to the instrument's rule, which the response carries once
 /// per instrument instead of once per topic. A venue without rules, such as the synthetic OKX feed,
 /// contributes no entry to `instrument_rules`, so its instruments keep `None`.
@@ -350,13 +335,29 @@ fn validate(request: &SubscriptionRequest, demo: bool) -> Result<(), Rejection> 
             "strategy_name must not be empty".to_owned(),
         ));
     }
-    if request.demo != demo {
+    if request
+        .strategy_name
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '/' | '\\' | '.'))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "strategy_name must not contain path separators, dots, or control characters"
+                .to_owned(),
+        ));
+    }
+    validate_demo(request.demo, demo)
+}
+
+/// Shared by subscription requests and `/k_line_history`, which has no strategy name.
+fn validate_demo(request_demo: bool, demo: bool) -> Result<(), Rejection> {
+    if request_demo != demo {
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
                 "provider serves {} data, not {}",
                 environment_name(demo),
-                environment_name(request.demo)
+                environment_name(request_demo)
             ),
         ));
     }

@@ -13,19 +13,17 @@ use tracing::{debug, error, warn};
 use url::Url;
 
 use layline::backoff::exponential_backoff;
-use layline::http::REQUEST_TIMEOUT;
+use layline::http::{INITIAL_RETRY_DELAY, MAX_RETRY_DELAY, REQUEST_TIMEOUT};
 use layline::provider_api::{
     InstrumentSubscription, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, Subscription, SubscriptionRequest,
     SubscriptionResponse, group_by_reason,
 };
 use layline::types::{Instrument, InstrumentRules, StrategyName, Topic};
 
-const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 // Far below the provider's lease; a restarted provider gets the topics back within this interval.
 const RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(10);
-/// `/subscribe` can backfill k line history for many instruments before it answers, so it gets longer than
-/// the shared HTTP timeout. Resubscribe has no k line history and keeps that shorter timeout.
+/// `/subscribe` can fetch instrument rules and start workers before it answers, so it gets longer
+/// than the shared HTTP timeout. Resubscribe keeps that shorter timeout.
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One strategy's subscription to the provider: the same request, first to subscribe, then to

@@ -16,9 +16,9 @@ use ureq::{Body, Error};
 
 use layline::build::GIT_COMMIT_HASH;
 use layline::provider_api::{
-    CONNECTED_APIS_PATH, HEALTH_PATH, INFO_PATH, ProviderInfo, RESUBSCRIBE_PATH, SUBSCRIBE_PATH,
-    SUBSCRIBED_PATH, SubscribedResponse, Subscription, SubscriptionRequest, SubscriptionResponse,
-    UNSUBSCRIBE_PATH,
+    CONNECTED_APIS_PATH, HEALTH_PATH, INFO_PATH, KLINE_HISTORY_PATH, KlineHistoryRequest,
+    KlineHistoryResponse, ProviderInfo, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH,
+    SubscribedResponse, Subscription, SubscriptionRequest, SubscriptionResponse, UNSUBSCRIBE_PATH,
 };
 use layline::shared_memory::{MarketDataReader, MarketDataWriter, SerializedMarketData};
 use layline::testing::{test_kline, write_secret_file};
@@ -250,10 +250,10 @@ async fn strategy_receives_every_subscribed_topic_from_each_exchange() {
     assert_eq!(topics(), received);
 }
 
-/// A subscribe always resets a kline ring and backfills it, so a bar left by an earlier producer
-/// must not reach the new reader; OKX's synthetic live feed provides the bar that does.
+/// K line history does not travel through the ring, so subscribing to K lines must not replay a
+/// bar left by an earlier producer; OKX's synthetic live feed provides the bar that does.
 #[tokio::test(flavor = "multi_thread")]
-async fn subscribing_to_klines_resets_the_ring_before_live_data() {
+async fn subscribing_to_klines_does_not_replay_an_earlier_bar() {
     let strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
     let directory = tempdir().expect("temp dir creation is expected to not fail");
     let topic = okx_bitcoin_spot_kline();
@@ -295,6 +295,37 @@ async fn subscribing_to_klines_resets_the_ring_before_live_data() {
     })
     .await
     .expect("strategy task is expected to not panic");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kline_history_endpoint_answers_without_a_subscription() {
+    let directory = tempdir().expect("temp dir creation is expected to not fail");
+    let address = start_provider(directory.path(), LONG_LEASE).await;
+    let instrument = instrument(Exchange::Okx, Currency::Btc, UnderlyingType::Spot);
+    let request = KlineHistoryRequest {
+        demo: false,
+        instruments: HashSet::from([instrument]),
+    };
+    let mut response = ureq::post(&url(address, KLINE_HISTORY_PATH))
+        .send_json(&request)
+        .expect("request is expected to not fail");
+    let response: KlineHistoryResponse = response
+        .body_mut()
+        .read_json()
+        .expect("response is expected to be json");
+    let history = response
+        .results
+        .get(&instrument)
+        .expect("the requested instrument is present")
+        .as_ref()
+        .expect("the synthetic history succeeds");
+    assert!(!history.is_empty());
+    assert!(
+        history
+            .windows(2)
+            .all(|pair| pair[0].close_time_nanoseconds == pair[1].open_time_nanoseconds)
+    );
+    assert!(subscribed_topics(address).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -411,13 +442,15 @@ async fn health_info_and_validation_endpoints_respond() {
         assert_eq!(LONG_LEASE.as_secs(), info.lease_duration_seconds);
         assert_server_time_is_utc_milliseconds(&info.server_time);
 
-        let rejection_result =
-            ureq::post(&url(address, SUBSCRIBE_PATH)).send_json(SubscriptionRequest {
-                strategy_name: " ".to_owned(),
-                demo: false,
-                topics: topics(),
-            });
-        assert!(matches!(rejection_result, Err(Error::StatusCode(400))));
+        for strategy_name in [" ", "a.b", "a/b", "a\\b"] {
+            let rejection_result =
+                ureq::post(&url(address, SUBSCRIBE_PATH)).send_json(SubscriptionRequest {
+                    strategy_name: strategy_name.to_owned(),
+                    demo: false,
+                    topics: topics(),
+                });
+            assert!(matches!(rejection_result, Err(Error::StatusCode(400))));
+        }
     })
     .await
     .expect("strategy task is expected to not panic");

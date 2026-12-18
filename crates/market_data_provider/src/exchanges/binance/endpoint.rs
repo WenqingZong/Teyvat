@@ -160,7 +160,7 @@ pub(super) fn kline(demo: bool, underlying_type: UnderlyingType) -> &'static Res
     }
 }
 
-/// The venue's whole batch limit: the backfill takes what one request returns rather than paginating.
+/// The venue's whole batch limit: a history request takes what one call returns rather than paginating.
 pub(super) fn kline_limit(underlying_type: UnderlyingType) -> u32 {
     match underlying_type {
         UnderlyingType::Spot => 1000,

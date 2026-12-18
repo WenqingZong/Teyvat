@@ -1,10 +1,10 @@
-//! Binance's `klines` REST call: the completed bars a subscribing strategy starts with.
+//! Binance's `klines` REST call: the completed bars a strategy can request as history.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 
 use anyhow::{Context, Result};
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{self, StreamExt};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -13,7 +13,7 @@ use url::Url;
 
 use super::endpoint::{kline as kline_endpoint, kline_limit};
 use super::venue_stream::venue_symbol;
-use layline::rate_limit::FixedWindow;
+use layline::rate_limit::RateLimiter;
 use layline::rest::RestClient;
 use layline::time::{get_current_timestamp_nanoseconds, milliseconds_to_nanoseconds};
 use layline::types::{
@@ -139,26 +139,34 @@ impl KlinePayload {
 }
 
 /// Fetches the latest 1000 k lines for spot and 1500 for perpetual, the largest batch Binance
-/// allows, oldest first per instrument. The bar still forming is dropped from every answer.
-pub(crate) async fn fetch_klines(
-    rest_client: &RestClient<FixedWindow>,
+/// allows, oldest first per instrument. The bar still forming is dropped from every answer. One
+/// instrument's failure is reported in its own entry so the other instruments of the request still
+/// answer with history.
+///
+/// `R` is generic only because `exchanges/mod.rs` dispatches over `R: RateLimiter` and Rust
+/// requires the whole call chain to take the same type; Binance calls always arrive with
+/// `RestClient<FixedWindow>`.
+pub(crate) async fn fetch_klines<R: RateLimiter>(
+    rest_client: &RestClient<R>,
     demo: bool,
     instruments: &HashSet<Instrument>,
-) -> Result<HashMap<Instrument, Vec<Kline>>> {
+) -> HashMap<Instrument, Result<Vec<Kline>, String>> {
     let mut instruments: Vec<Instrument> = instruments.iter().copied().collect();
     instruments.sort_by_cached_key(|instrument| venue_symbol(*instrument));
     stream::iter(instruments)
         .map(|instrument| async move {
-            let klines = fetch_instrument_klines(rest_client, demo, instrument).await?;
-            Ok::<_, anyhow::Error>((instrument, klines))
+            let result = fetch_instrument_klines(rest_client, demo, instrument)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            (instrument, result)
         })
         .buffer_unordered(HISTORY_FETCH_CONCURRENCY)
-        .try_collect()
+        .collect()
         .await
 }
 
-async fn fetch_instrument_klines(
-    rest_client: &RestClient<FixedWindow>,
+async fn fetch_instrument_klines<R: RateLimiter>(
+    rest_client: &RestClient<R>,
     demo: bool,
     instrument: Instrument,
 ) -> Result<Vec<Kline>> {
@@ -199,24 +207,26 @@ async fn fetch_instrument_klines(
     Ok(klines)
 }
 
-/// The finished bars of a REST answer. The venue's last array is the bar still forming, which the
-/// websocket publishes when it closes, so it is dropped instead of being judged by this machine's
-/// clock.
-pub(super) fn history_klines(
+/// The finished bars of a REST answer. The venue normally ends with the bar still forming, which is
+/// dropped; when the instrument has not traded in the current interval, the venue may have no
+/// forming bar and the last array is already closed, so it is kept. The response arrival time is
+/// the boundary: a bar whose close is still in the future is forming.
+fn history_klines(
     instrument: Instrument,
     kline_payloads: Vec<KlinePayload>,
     received_at_nanoseconds: NonZeroU64,
 ) -> Vec<Kline> {
-    let finished_count = kline_payloads.len().saturating_sub(1);
-    if let Some(last) = kline_payloads.get(finished_count) {
-        let open_time_nanoseconds = milliseconds_to_nanoseconds(last.open_time_milliseconds).get();
-        let close_time_nanoseconds =
-            milliseconds_to_nanoseconds(last.close_time_milliseconds).get();
-        assert!(
-            close_time_nanoseconds < open_time_nanoseconds + KLINE_INTERVAL_NANOSECONDS,
-            "the venue's last bar does not end before the next interval starts"
-        );
-    }
+    let last_kline = kline_payloads
+        .last()
+        .expect("Binance klines always returns at least one bar");
+    let expected_close_time_nanoseconds =
+        milliseconds_to_nanoseconds(last_kline.open_time_milliseconds).get()
+            + KLINE_INTERVAL_NANOSECONDS;
+    let finished_count = if expected_close_time_nanoseconds > received_at_nanoseconds.get() {
+        kline_payloads.len() - 1
+    } else {
+        kline_payloads.len()
+    };
     kline_payloads
         .into_iter()
         .take(finished_count)
@@ -271,9 +281,12 @@ mod tests {
     /// Long after both captured bars closed.
     const NOW_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_796_204_000_000_000_000).expect("not zero");
+    /// Inside the second captured bar, before it closes.
+    const FORMING_NOW_NANOSECONDS: NonZeroU64 =
+        NonZeroU64::new(1_796_203_600_000_000_000).expect("not zero");
 
     fn history() -> Vec<Kline> {
-        history_klines(instrument(), parsed(), NOW_NANOSECONDS)
+        history_klines(instrument(), parsed(), FORMING_NOW_NANOSECONDS)
     }
 
     #[test]
@@ -291,12 +304,22 @@ mod tests {
     }
 
     #[test]
-    fn the_unfinished_last_bar_is_dropped() {
+    fn the_forming_last_bar_is_dropped() {
         let klines = history();
         assert_eq!(1, klines.len());
         assert_eq!(
             NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
             klines[0].open_time_nanoseconds
+        );
+    }
+
+    #[test]
+    fn a_completed_last_bar_is_kept_when_the_venue_has_no_forming_bar() {
+        let klines = history_klines(instrument(), parsed(), NOW_NANOSECONDS);
+        assert_eq!(2, klines.len());
+        assert_eq!(
+            NonZeroU64::new(1_796_203_500_000_000_000).expect("not zero"),
+            klines[1].open_time_nanoseconds
         );
     }
 
@@ -343,11 +366,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "does not end before the next interval")]
-    fn a_last_bar_ending_at_the_boundary_is_refused() {
-        let mut payloads = parsed();
-        payloads[1].close_time_milliseconds = 1_796_203_800_000;
-        history_klines(instrument(), payloads, NOW_NANOSECONDS);
+    #[should_panic(expected = "always returns at least one bar")]
+    fn an_empty_klines_answer_is_a_bug() {
+        history_klines(instrument(), Vec::new(), NOW_NANOSECONDS);
     }
 
     #[test]
