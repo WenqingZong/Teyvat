@@ -109,6 +109,69 @@ WHERE $__timeFilter(window_start)
   AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
 ORDER BY time, server, process, ring, metric
 
+-- Latency p50 shares: provider phases, transport and strategy parse at p50, normalized by their
+-- own sum. Percentiles are not additive, so use the shares only for their relative sizes, not to
+-- reconcile with internal.
+SELECT
+    window_start AS time,
+    server,
+    process,
+    concat(exchange, '/', underlying_type, '/', market_data_type) AS ring,
+    concat(metric, ' share') AS metric,
+    value * 100.0 / nullIf(
+        provider_wait_p50_nanoseconds + provider_decode_p50_nanoseconds
+            + provider_parse_p50_nanoseconds + provider_queue_p50_nanoseconds
+            + transport_p50_nanoseconds + strategy_parse_p50_nanoseconds,
+        0
+    ) AS percent
+FROM Celestia.latency_reports FINAL
+ARRAY JOIN
+    ['provider_wait', 'provider_decode', 'provider_parse', 'provider_queue', 'transport', 'strategy_parse'] AS metric,
+    [
+        provider_wait_p50_nanoseconds,
+        provider_decode_p50_nanoseconds,
+        provider_parse_p50_nanoseconds,
+        provider_queue_p50_nanoseconds,
+        transport_p50_nanoseconds,
+        strategy_parse_p50_nanoseconds
+    ] AS value
+WHERE $__timeFilter(window_start)
+  AND $__conditionalAll(server IN (${server:singlequote}), $server)
+  AND $__conditionalAll(process IN (${process:singlequote}), $process)
+  AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
+ORDER BY time, server, process, ring, metric
+
+-- Latency selected percentile lines: provider phases, transport, internal and strategy_parse in
+-- microseconds.
+WITH
+    ['p90', 'p99', 'p99.9', 'max'] AS percentile_names,
+    indexOf(percentile_names, '${percentile}') AS percentile_index
+SELECT
+    window_start AS time,
+    server,
+    process,
+    concat(exchange, '/', underlying_type, '/', market_data_type) AS ring,
+    metric,
+    value / 1000.0 AS microseconds
+FROM Celestia.latency_reports FINAL
+ARRAY JOIN
+    ['provider', 'provider_wait', 'provider_decode', 'provider_parse', 'provider_queue', 'transport', 'internal', 'strategy_parse'] AS metric,
+    [
+        tupleElement((provider_p90_nanoseconds, provider_p99_nanoseconds, provider_p999_nanoseconds, provider_max_nanoseconds), percentile_index),
+        tupleElement((provider_wait_p90_nanoseconds, provider_wait_p99_nanoseconds, provider_wait_p999_nanoseconds, provider_wait_max_nanoseconds), percentile_index),
+        tupleElement((provider_decode_p90_nanoseconds, provider_decode_p99_nanoseconds, provider_decode_p999_nanoseconds, provider_decode_max_nanoseconds), percentile_index),
+        tupleElement((provider_parse_p90_nanoseconds, provider_parse_p99_nanoseconds, provider_parse_p999_nanoseconds, provider_parse_max_nanoseconds), percentile_index),
+        tupleElement((provider_queue_p90_nanoseconds, provider_queue_p99_nanoseconds, provider_queue_p999_nanoseconds, provider_queue_max_nanoseconds), percentile_index),
+        tupleElement((transport_p90_nanoseconds, transport_p99_nanoseconds, transport_p999_nanoseconds, transport_max_nanoseconds), percentile_index),
+        tupleElement((internal_p90_nanoseconds, internal_p99_nanoseconds, internal_p999_nanoseconds, internal_max_nanoseconds), percentile_index),
+        tupleElement((strategy_parse_p90_nanoseconds, strategy_parse_p99_nanoseconds, strategy_parse_p999_nanoseconds, strategy_parse_max_nanoseconds), percentile_index)
+    ] AS value
+WHERE $__timeFilter(window_start)
+  AND $__conditionalAll(server IN (${server:singlequote}), $server)
+  AND $__conditionalAll(process IN (${process:singlequote}), $process)
+  AND $__conditionalAll(concat(exchange, '/', underlying_type, '/', market_data_type) IN (${ring:singlequote}), $ring)
+ORDER BY time, server, process, ring, metric
+
 -- Latency selected percentile shares: the provider phases, transport and strategy parse for the
 -- percentile chosen in the dashboard variable, normalized by their own sum. Percentiles are not
 -- additive, so use the shares only for their relative sizes, not to reconcile with internal.

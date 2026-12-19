@@ -31,6 +31,8 @@ Grafana 运行在 RedmiBook 的 `127.0.0.1:3000`，由 systemd 的 `grafana-serv
 - `Latency p50 lines` / `Latency selected percentile lines`：provider、provider_wait、provider_decode、provider_parse、provider_queue、transport、internal、strategy_parse 八条折线，单位 µs。provider 是 provider_wait + provider_decode + provider_parse + provider_queue；internal 是 provider + transport + strategy_parse。
 - `Latency p50 shares` / `Latency selected percentile shares`：provider_wait、provider_decode、provider_parse、provider_queue、transport、strategy_parse 六个百分比系列，单位 percent。每个窗口它们堆叠成一根柱子，显示六个分量的相对占比。
 
+`lines` 查询的数值列是 `microseconds`，`shares` 查询的数值列是 `percent`；两者是面板里 A/B 两个独立的查询，不要互相替代。
+
 每张面板的配置：
 
 - 面板类型 **Time series**；两个查询的 Query type 都选 **Time series**，lines 查询放 A，shares 查询放 B。
