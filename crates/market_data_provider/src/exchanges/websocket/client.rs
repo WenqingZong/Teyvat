@@ -1,12 +1,25 @@
-use anyhow::{Context, Result};
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 use tracing::info;
+
+use super::transport::{TimestampedTcpStream, TransportTimes};
+
+/// A decoded WebSocket message and the timestamps of the socket read that delivered it.
+#[derive(Debug)]
+pub(crate) struct ReceivedFrame {
+    pub(crate) message: Message,
+    pub(crate) kernel_receive_time_nanoseconds: NonZeroU64,
+    pub(crate) user_space_receive_time_nanoseconds: NonZeroU64,
+}
 
 /// An optional request header, such as an API key.
 pub(crate) struct Header {
@@ -24,20 +37,25 @@ pub(crate) trait WebSocketClient {
     /// Writes what an interrupted `send` left buffered.
     async fn flush(&mut self) -> Result<()>;
     /// `None` once the peer has gone, or while not connected.
-    async fn next(&mut self) -> Option<Result<Message>>;
+    async fn next(&mut self) -> Option<Result<ReceivedFrame>>;
     /// Drops the connection without a closing handshake.
     fn disconnect(&mut self);
+}
+
+struct ActiveConnection {
+    stream: WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>,
+    times: Arc<TransportTimes>,
 }
 
 #[derive(Default)]
 pub(crate) struct TungsteniteClient {
     /// Set while connected.
-    stream: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    connection: Option<ActiveConnection>,
 }
 
 impl TungsteniteClient {
-    fn stream(&mut self) -> Result<&mut WebSocketStream<MaybeTlsStream<TcpStream>>> {
-        self.stream.as_mut().context("not connected")
+    fn connection(&mut self) -> Result<&mut ActiveConnection> {
+        self.connection.as_mut().context("not connected")
     }
 }
 
@@ -52,30 +70,63 @@ impl WebSocketClient for TungsteniteClient {
             value.set_sensitive(true);
             request.headers_mut().insert(header.name, value);
         }
-        let (stream, response) = connect_async(request)
+        let host = request
+            .uri()
+            .host()
+            .with_context(|| format!("websocket url {url} has no host"))?
+            .to_owned();
+        let port = match request.uri().port_u16() {
+            Some(port) => port,
+            None => match request.uri().scheme_str() {
+                Some("wss") => 443,
+                Some("ws") => 80,
+                _ => bail!("unsupported websocket url {url}"),
+            },
+        };
+        let tcp_stream = TcpStream::connect((host.as_str(), port))
+            .await
+            .with_context(|| format!("failed to connect to {url}"))?;
+        let times = Arc::new(TransportTimes::default());
+        let transport: TimestampedTcpStream =
+            TimestampedTcpStream::new(tcp_stream, Arc::clone(&times))
+                .with_context(|| format!("failed to enable kernel receive timestamps on {url}"))?;
+        let (stream, response) = client_async_tls_with_config(request, transport, None, None)
             .await
             .with_context(|| format!("failed to connect to {url}"))?;
         let status = response.status();
         info!("connected to {url}, status {status}");
-        self.stream = Some(stream);
+        self.connection = Some(ActiveConnection { stream, times });
         Ok(())
     }
 
     async fn send(&mut self, message: Message) -> Result<()> {
-        Ok(self.stream()?.send(message).await?)
+        Ok(self.connection()?.stream.send(message).await?)
     }
 
     async fn flush(&mut self) -> Result<()> {
-        Ok(self.stream()?.flush().await?)
+        Ok(self.connection()?.stream.flush().await?)
     }
 
-    async fn next(&mut self) -> Option<Result<Message>> {
-        let frame_option = self.stream.as_mut()?.next().await;
-        frame_option.map(|frame_result| frame_result.map_err(Into::into))
+    async fn next(&mut self) -> Option<Result<ReceivedFrame>> {
+        let ActiveConnection { stream, times } = self.connection.as_mut()?;
+        let frame_option = stream.next().await;
+        match frame_option {
+            Some(Ok(message)) => {
+                let (kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds) =
+                    times.latest();
+                Some(Ok(ReceivedFrame {
+                    message,
+                    kernel_receive_time_nanoseconds,
+                    user_space_receive_time_nanoseconds,
+                }))
+            }
+            Some(Err(error)) => Some(Err(error.into())),
+            None => None,
+        }
     }
 
     fn disconnect(&mut self) {
-        self.stream = None;
+        self.connection = None;
     }
 }
 
@@ -162,7 +213,10 @@ mod tests {
             .await
             .expect("the server is expected to echo")
             .expect("the echo is expected to be readable");
-        assert_eq!(text, echoed);
+        assert_eq!(text, echoed.message);
+        assert!(
+            echoed.kernel_receive_time_nanoseconds <= echoed.user_space_receive_time_nanoseconds
+        );
 
         client
             .send(Message::Close(None))
@@ -177,7 +231,7 @@ mod tests {
             .await
             .expect("the server is expected to answer Close")
             .expect("the answer is expected to be readable");
-        assert!(reply.is_close());
+        assert!(reply.message.is_close());
 
         client.disconnect();
         assert!(client.next().await.is_none());

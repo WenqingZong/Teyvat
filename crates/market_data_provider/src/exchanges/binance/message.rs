@@ -382,9 +382,8 @@ fn parse_with_serde(text: &str) -> Result<TextFrame<'_>> {
 pub(super) fn event_to_market_data(
     topic: Topic,
     data: &EventData,
-    received_time_nanoseconds: NonZeroU64,
+    latency_metric: LatencyMetric,
 ) -> Result<Option<MarketData>> {
-    let latency_metric = LatencyMetric::received(received_time_nanoseconds);
     let market_data = match topic.market_data_type {
         MarketDataType::Bbo => MarketData::Bbo(Bbo {
             instrument: topic.instrument,
@@ -463,7 +462,7 @@ pub(super) fn event_to_market_data(
 pub(super) fn kline_event_to_market_data(
     topic: Topic,
     data: &KlineEventData,
-    received_time_nanoseconds: NonZeroU64,
+    latency_metric: LatencyMetric,
 ) -> Option<MarketData> {
     if !data.kline.is_closed {
         return None;
@@ -473,7 +472,7 @@ pub(super) fn kline_event_to_market_data(
         Some(milliseconds_to_nanoseconds(
             data.event_time_milliseconds.get(),
         )),
-        LatencyMetric::received(received_time_nanoseconds),
+        latency_metric,
     )))
 }
 
@@ -481,7 +480,7 @@ pub(super) fn kline_event_to_market_data(
 pub(super) fn depth_event_to_order_book(
     topic: Topic,
     data: &DepthEventData,
-    received_time_nanoseconds: NonZeroU64,
+    latency_metric: LatencyMetric,
 ) -> OrderBook {
     let exchange_time_nanoseconds = Some(milliseconds_to_nanoseconds(
         data.transaction_time_milliseconds.get(),
@@ -491,7 +490,7 @@ pub(super) fn depth_event_to_order_book(
     OrderBook {
         instrument: topic.instrument,
         exchange_time_nanoseconds,
-        latency_metric: LatencyMetric::received(received_time_nanoseconds),
+        latency_metric,
         bid_levels,
         ask_levels,
         bid_count,
@@ -536,6 +535,10 @@ mod tests {
 
     const RECEIVED_TIME_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_792_881_786_600_000_000).expect("not zero");
+
+    fn latency_metric() -> LatencyMetric {
+        LatencyMetric::new(RECEIVED_TIME_NANOSECONDS)
+    }
     /// Captured on the demo endpoints.
     const SPOT_BOOK_TICKER: &str = r#"{"stream":"btcusdt@bookTicker","data":{"u":6230799530,"s":"BTCUSDT","b":"80586.30000000","B":"3.17369000","a":"80586.31000000","A":"10.52077000"}}"#;
     const FUTURES_BOOK_TICKER: &str = r#"{"stream":"btcusdt@bookTicker","data":{"e":"bookTicker","u":462733955406,"s":"BTCUSDT","ps":"BTCUSDT","b":"80570.70","B":"2.6914","a":"80570.80","A":"187.5753","T":1792881786559,"E":1792881786571,"st":1}}"#;
@@ -568,7 +571,7 @@ mod tests {
             panic!("a kline event is expected");
         };
         assert_eq!("btcusdt", stream.split('@').next().expect("named stream"));
-        kline_event_to_market_data(topic, &data, RECEIVED_TIME_NANOSECONDS)
+        kline_event_to_market_data(topic, &data, latency_metric())
     }
 
     fn parse_event(text: &str, topic: Topic) -> Result<Option<MarketData>> {
@@ -578,7 +581,7 @@ mod tests {
             panic!("an event is expected");
         };
         assert_eq!("btcusdt", stream.split('@').next().expect("named stream"));
-        event_to_market_data(topic, &data, RECEIVED_TIME_NANOSECONDS)
+        event_to_market_data(topic, &data, latency_metric())
     }
 
     #[test]
@@ -593,7 +596,7 @@ mod tests {
         assert_eq!(None, bbo.exchange_time_nanoseconds);
         assert_eq!(
             RECEIVED_TIME_NANOSECONDS,
-            bbo.latency_metric.provider_receive_time_nanoseconds
+            bbo.latency_metric.kernel_receive_time_nanoseconds
         );
         assert_eq!(dec!(80586.30000000), bbo.bid_price);
         assert_eq!(dec!(3.17369), bbo.bid_size);
@@ -730,7 +733,7 @@ mod tests {
         assert_eq!(dec!(9131.72), price.price);
         assert_eq!(
             RECEIVED_TIME_NANOSECONDS,
-            price.latency_metric.provider_receive_time_nanoseconds
+            price.latency_metric.kernel_receive_time_nanoseconds
         );
     }
 
@@ -812,7 +815,7 @@ mod tests {
         depth_event_to_order_book(
             topic(UnderlyingType::Perpetual, MarketDataType::OrderBook),
             &data,
-            RECEIVED_TIME_NANOSECONDS,
+            latency_metric(),
         )
     }
 
@@ -837,7 +840,7 @@ mod tests {
         assert_eq!(7, order_book.sequence);
         assert_eq!(
             RECEIVED_TIME_NANOSECONDS,
-            order_book.latency_metric.provider_receive_time_nanoseconds
+            order_book.latency_metric.kernel_receive_time_nanoseconds
         );
     }
 
@@ -877,7 +880,7 @@ mod tests {
         let error = event_to_market_data(
             topic(UnderlyingType::Perpetual, MarketDataType::OrderBook),
             &EventData::default(),
-            RECEIVED_TIME_NANOSECONDS,
+            latency_metric(),
         )
         .expect_err("an order book topic has no trade event");
         assert!(error.to_string().contains("depth event"), "{error}");
@@ -921,7 +924,7 @@ mod tests {
                 stream.to_owned(),
                 format!(
                     "{:?}",
-                    event_to_market_data(topic, &data, RECEIVED_TIME_NANOSECONDS).ok()
+                    event_to_market_data(topic, &data, latency_metric()).ok()
                 ),
             )
         });
@@ -936,7 +939,7 @@ mod tests {
             stream.into_owned(),
             format!(
                 "{:?}",
-                event_to_market_data(topic, &data, RECEIVED_TIME_NANOSECONDS).ok()
+                event_to_market_data(topic, &data, latency_metric()).ok()
             ),
         );
         if let Some(fast) = fast_option {
@@ -962,7 +965,7 @@ mod tests {
         let (_, data) =
             parse_compact_event(reordered).expect("reordered keys stay on the fast path");
         let Some(MarketData::Trade(parsed)) =
-            event_to_market_data(trade, &data, RECEIVED_TIME_NANOSECONDS).expect("a valid trade")
+            event_to_market_data(trade, &data, latency_metric()).expect("a valid trade")
         else {
             panic!("a trade is expected");
         };

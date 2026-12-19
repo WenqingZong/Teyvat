@@ -21,31 +21,28 @@ impl SerializedMarketData {
     /// Stamps the provider write time first, so serialization and every ring copy count as transport.
     /// Panics if serialization fails: a `Bbo`, `Trade` or `OrderBook` always fits, so a failure is a bug.
     pub fn new(data: &MarketData) -> Self {
-        let provider_write_time_nanoseconds = get_current_timestamp_nanoseconds();
+        let write_time_nanoseconds = get_current_timestamp_nanoseconds();
         let bytes = match *data {
             MarketData::Bbo(mut bbo) => {
-                bbo.latency_metric.provider_write_time_nanoseconds =
-                    provider_write_time_nanoseconds;
+                bbo.latency_metric.record_write(write_time_nanoseconds);
                 rkyv::to_bytes::<RkyvError>(&bbo).expect("a Bbo always serializes")
             }
             MarketData::Trade(mut trade) | MarketData::AggregateTrade(mut trade) => {
-                trade.latency_metric.provider_write_time_nanoseconds =
-                    provider_write_time_nanoseconds;
+                trade.latency_metric.record_write(write_time_nanoseconds);
                 rkyv::to_bytes::<RkyvError>(&trade).expect("a Trade always serializes")
             }
             MarketData::OrderBook(mut order_book) => {
-                order_book.latency_metric.provider_write_time_nanoseconds =
-                    provider_write_time_nanoseconds;
+                order_book
+                    .latency_metric
+                    .record_write(write_time_nanoseconds);
                 rkyv::to_bytes::<RkyvError>(&order_book).expect("an OrderBook always serializes")
             }
             MarketData::MarkPrice(mut price) | MarketData::IndexPrice(mut price) => {
-                price.latency_metric.provider_write_time_nanoseconds =
-                    provider_write_time_nanoseconds;
+                price.latency_metric.record_write(write_time_nanoseconds);
                 rkyv::to_bytes::<RkyvError>(&price).expect("a Price always serializes")
             }
             MarketData::Kline(mut kline) => {
-                kline.latency_metric.provider_write_time_nanoseconds =
-                    provider_write_time_nanoseconds;
+                kline.latency_metric.record_write(write_time_nanoseconds);
                 rkyv::to_bytes::<RkyvError>(&kline).expect("a Kline always serializes")
             }
         };
@@ -432,7 +429,7 @@ mod tests {
         let MarketData::Trade(mut sent) = trade(1) else {
             panic!("trade() is expected to build a trade");
         };
-        sent.latency_metric = LatencyMetric::received(NonZeroU64::MIN);
+        sent.latency_metric = LatencyMetric::new(NonZeroU64::MIN);
         publish(&writer, MarketData::Trade(sent));
 
         let mut received = Vec::new();
@@ -444,11 +441,8 @@ mod tests {
             })
             .expect("poll is expected to not fail");
         assert_eq!(1, received.len());
-        assert_eq!(
-            NonZeroU64::MIN,
-            received[0].provider_receive_time_nanoseconds
-        );
-        assert!(received[0].provider_write_time_nanoseconds > NonZeroU64::MIN);
+        assert_eq!(NonZeroU64::MIN, received[0].kernel_receive_time_nanoseconds);
+        assert!(received[0].write_time_nanoseconds > NonZeroU64::MIN);
     }
 
     #[test]

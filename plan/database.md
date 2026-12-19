@@ -10,7 +10,7 @@
 | 2 | Osaka 业务延迟数据：名字 + 数值，名字统一规划 | Osaka Celestia | 每秒十几个点 | 50 GB |
 | 3 | Osaka 交易记录 | Osaka 业务程序 | 很小（小时–天级别持仓） | 不设 |
 | 4 | 研究行情：K 线和每根 K 线收盘后连续 10 秒的前 10 档 orderbook；生产机采集后手工同步到 RedmiBook | market_data_recorder | 待实测校准 | 300 GB |
-| 5 | 各机器策略的延迟报告：每个窗口按 ring 的分位数（provider/transport/internal/parse/network）和窗口级 steal | Celestia | 每策略每窗口每 ring 一行 | 每年几十 MB |
+| 5 | 各机器策略的延迟报告：每个窗口按 ring 的分位数（provider 及其 wait/decode/parse/queue、transport、internal、strategy_parse、network）和窗口级 steal | Celestia | 每策略每窗口每 ring 一行 | 每年几十 MB |
 
 容量由人工监控，超限前扩容硬盘或上 NAS；程序不自动删除数据。
 
@@ -29,7 +29,7 @@
 | 3 | 成交流水 | `ReplacingMergeTree`，按 (交易所, 成交 id) 去重 |
 | 4 | 研究行情的 K 线和 orderbook 表已实现，表结构见 `deploy/clickhouse/market_data_schema.sql`，不再在这里重复 | — |
 | 4 | 缺口表：记录采集断线区间（尚未实现） | `MergeTree`，`ORDER BY (symbol, start)` |
-| 5 | `latency_reports`：每个窗口每个有样本的 ring 一行；窗口起止、`received_at`、`server`、`process`、`commit_hash`、`exchange`/`underlying_type`/`market_data_type`、`sample_count`、provider/transport/internal/parse/network 各自的 p50/p90/p99/p99.9/max（纳秒；network 是 `Nullable`）、`negative_network_sample_count`、`steal_percent`；不存原始消息 | `ReplacingMergeTree(received_at)`，`ORDER BY (server, process, window_start, exchange, underlying_type, market_data_type)`，补发按窗口和 ring 去重 |
+| 5 | `latency_reports`：每个窗口每个有样本的 ring 一行；窗口起止、`received_at`、`server`、`process`、`commit_hash`、`exchange`/`underlying_type`/`market_data_type`、`sample_count`、provider 及其 wait/decode/parse/queue、transport、internal、strategy_parse、network 各自的 p50/p90/p99/p99.9/max（纳秒；network 是 `Nullable`）、`negative_network_sample_count`、`steal_percent`；不存原始消息 | `ReplacingMergeTree(received_at)`，`ORDER BY (server, process, window_start, exchange, underlying_type, market_data_type)`，补发按窗口和 ring 去重 |
 
 不设 TTL；容量人工监控，和开头的约定一致。
 

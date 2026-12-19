@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -9,7 +10,18 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 use tracing::{debug, info, trace, warn};
 
-use super::client::{Header, WebSocketClient};
+use super::client::{Header, ReceivedFrame, WebSocketClient};
+use crate::utils::Clock;
+
+/// A decoded venue message with the provider timestamps up to decoding.
+#[derive(Debug)]
+pub(crate) struct ReceivedMessage {
+    pub(crate) message: Message,
+    pub(crate) kernel_receive_time_nanoseconds: NonZeroU64,
+    pub(crate) user_space_receive_time_nanoseconds: NonZeroU64,
+    pub(crate) decode_start_time_nanoseconds: NonZeroU64,
+    pub(crate) tls_decoded_time_nanoseconds: NonZeroU64,
+}
 
 /// How an idle connection is kept alive: a websocket control frame, or venue-level text.
 #[derive(Clone, Copy, Debug)]
@@ -100,15 +112,15 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
     /// The next Text or Binary frame. An error means the connection is gone, and it is disconnected by then:
     /// the peer closed it, it failed, or nothing arrived for `dead_after_silence`.
     /// Cancel-safe: reads are, deadlines are absolute, and an interrupted send is flushed on the next call.
-    pub(crate) async fn next_message(&mut self) -> Result<Message> {
-        let message_result = self.receive().await;
+    pub(crate) async fn next_message(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
+        let message_result = self.receive(clock).await;
         if message_result.is_err() {
             self.disconnect();
         }
         message_result
     }
 
-    async fn receive(&mut self) -> Result<Message> {
+    async fn receive(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
         if !self.connected {
             bail!("not connected");
         }
@@ -117,11 +129,24 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
             self.flush_pending = false;
         }
         loop {
+            // A control frame and the following data frame can arrive in the same socket read.
+            // Sampling the receive-call start per iteration keeps the control-frame handling in
+            // the queue rather than in decode.
+            let receive_call_start_time_nanoseconds = clock.now();
             select! {
                 frame_option = self.client.next() => {
                     self.last_received = Instant::now();
-                    let reply = match frame_option {
-                        Some(Ok(Message::Text(text))) => {
+                    let ReceivedFrame { message, kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds } = match frame_option {
+                        Some(Ok(received)) => received,
+                        Some(Err(error)) => return Err(error.context("read failed")),
+                        None => bail!("stream ended"),
+                    };
+                    // Decoding cannot start before the bytes are in userspace; the effective start
+                    // is what the phase ordering checks expect.
+                    let decode_start_time_nanoseconds =
+                        receive_call_start_time_nanoseconds.max(user_space_receive_time_nanoseconds);
+                    match message {
+                        Message::Text(text) => {
                             if let Keepalive::Text { ping, pong } = self.heartbeat.keepalive {
                                 if text.as_str() == pong {
                                     continue;
@@ -131,16 +156,34 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
                                     continue;
                                 }
                             }
-                            return Ok(Message::Text(text));
+                            let tls_decoded_time_nanoseconds = clock.now();
+                            return Ok(ReceivedMessage {
+                                message: Message::Text(text),
+                                kernel_receive_time_nanoseconds,
+                                user_space_receive_time_nanoseconds,
+                                decode_start_time_nanoseconds,
+                                tls_decoded_time_nanoseconds,
+                            });
                         }
-                        Some(Ok(message @ Message::Binary(_))) => return Ok(message),
-                        Some(Ok(Message::Ping(payload))) => Message::Pong(payload),
-                        Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
-                        Some(Ok(Message::Close(close_frame_option))) => return Err(self.closed_by_peer(close_frame_option).await),
-                        Some(Err(error)) => return Err(error.context("read failed")),
-                        None => bail!("stream ended"),
-                    };
-                    self.send(reply).await.context("pong failed")?;
+                        Message::Binary(bytes) => {
+                            let tls_decoded_time_nanoseconds = clock.now();
+                            return Ok(ReceivedMessage {
+                                message: Message::Binary(bytes),
+                                kernel_receive_time_nanoseconds,
+                                user_space_receive_time_nanoseconds,
+                                decode_start_time_nanoseconds,
+                                tls_decoded_time_nanoseconds,
+                            });
+                        }
+                        Message::Ping(payload) => {
+                            self.send(Message::Pong(payload)).await.context("pong failed")?;
+                            continue;
+                        }
+                        Message::Pong(_) | Message::Frame(_) => continue,
+                        Message::Close(close_frame_option) => {
+                            return Err(self.closed_by_peer(close_frame_option).await);
+                        }
+                    }
                 }
                 () = &mut self.heartbeat_timer => {
                     let now = Instant::now();
@@ -244,7 +287,8 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
 
     /// Stops at the peer's Close rather than at the end of the stream, since a peer may keep TCP open after it.
     async fn wait_for_close(&mut self) {
-        while let Some(Ok(frame)) = self.client.next().await {
+        while let Some(Ok(received)) = self.client.next().await {
+            let frame = received.message;
             if frame.is_close() {
                 return;
             }
@@ -261,12 +305,16 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::future::pending;
+
+    use tokio::task::yield_now;
 
     use super::*;
     use crate::exchanges::websocket::tests::{
         MockVenue, MockVenueConnection, MockWebSocketClient, mock_websocket,
     };
+    use crate::utils::tests::MockClock;
 
     const URL: &str = "wss://venue.example/stream";
     const HEARTBEAT: Heartbeat = Heartbeat {
@@ -276,23 +324,39 @@ mod tests {
         connect_timeout: Duration::from_secs(2),
         keepalive: Keepalive::PingFrame,
     };
+    /// Simulated time spent handling a control frame that shares a socket read with the data.
+    const CONTROL_FRAME_PROCESSING_NANOSECONDS: u64 = 100;
     /// Steps just before or past a deadline, since a deadline equal to the test's timeout may fire either way.
     const MILLISECOND: Duration = Duration::from_millis(1);
+
+    fn mock_clock() -> MockClock {
+        MockClock::new(NonZeroU64::new(1_800_000_000_000_000_000).expect("not zero"))
+    }
 
     /// A connection to a mock venue; tokio time is paused, so every duration below is exact.
     struct ConnectionFixture {
         venue: MockVenue,
         venue_connection: MockVenueConnection,
         connection: WebSocketConnection<MockWebSocketClient>,
+        clock: MockClock,
     }
 
     impl ConnectionFixture {
         async fn new() -> Self {
-            let (client, venue) = mock_websocket();
-            Self::connect(client, venue).await
+            let clock = mock_clock();
+            let (client, venue) = mock_websocket(clock.clone());
+            Self::connect_with_clock(client, venue, clock).await
         }
 
         async fn connect(client: MockWebSocketClient, venue: MockVenue) -> Self {
+            Self::connect_with_clock(client, venue, mock_clock()).await
+        }
+
+        async fn connect_with_clock(
+            client: MockWebSocketClient,
+            venue: MockVenue,
+            clock: MockClock,
+        ) -> Self {
             let mut connection = WebSocketConnection::new(client, HEARTBEAT);
             connection
                 .connect(URL, None)
@@ -303,24 +367,31 @@ mod tests {
                 venue,
                 venue_connection,
                 connection,
+                clock,
             }
         }
 
         /// Fails if the connection hands back nothing within `duration`.
         async fn expect_message_within(&mut self, duration: Duration) -> Result<Message> {
-            timeout(duration, self.connection.next_message())
+            timeout(duration, self.connection.next_message(&self.clock))
                 .await
                 .expect("the connection is expected to hand back a message in time")
+                .map(|received| received.message)
         }
 
         async fn expect_no_message_for(&mut self, duration: Duration) {
-            let message_result = timeout(duration, self.connection.next_message()).await;
+            let message_result = timeout(duration, self.connection.next_message(&self.clock)).await;
             assert!(message_result.is_err(), "unexpected {message_result:?}");
         }
 
         /// The venue drops its end; returns the connection under test.
         fn hang_up(self) -> WebSocketConnection<MockWebSocketClient> {
             self.connection
+        }
+
+        /// The venue drops its end; returns the connection under test and the timestamp clock.
+        fn hang_up_with_clock(self) -> (WebSocketConnection<MockWebSocketClient>, MockClock) {
+            (self.connection, self.clock)
         }
 
         /// The connection is expected to fail at once, with `expected_reason`, and be disconnected.
@@ -350,8 +421,39 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> Option<Result<Message>> {
+        async fn next(&mut self) -> Option<Result<ReceivedFrame>> {
             pending().await
+        }
+
+        fn disconnect(&mut self) {}
+    }
+
+    /// Returns a Ping and a data frame with the same read timestamps, and advances the connection's
+    /// clock while the Pong is sent.
+    struct ControlFrameThenDataClient {
+        frames: VecDeque<ReceivedFrame>,
+        clock: MockClock,
+    }
+
+    impl WebSocketClient for ControlFrameThenDataClient {
+        async fn connect(&mut self, _url: &str, _header: Option<Header>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send(&mut self, message: Message) -> Result<()> {
+            if matches!(message, Message::Pong(_)) {
+                self.clock
+                    .advance(Duration::from_nanos(CONTROL_FRAME_PROCESSING_NANOSECONDS));
+            }
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn next(&mut self) -> Option<Result<ReceivedFrame>> {
+            self.frames.pop_front().map(Ok)
         }
 
         fn disconnect(&mut self) {}
@@ -373,7 +475,8 @@ mod tests {
             },
             ..HEARTBEAT
         };
-        let (client, venue) = mock_websocket();
+        let clock = mock_clock();
+        let (client, venue) = mock_websocket(clock.clone());
         let mut connection = WebSocketConnection::new(client, heartbeat);
         connection
             .connect(URL, None)
@@ -383,24 +486,24 @@ mod tests {
 
         venue_connection.send(Message::text("pong"));
         assert!(
-            timeout(Duration::from_millis(1), connection.next_message())
+            timeout(Duration::from_millis(1), connection.next_message(&clock))
                 .await
                 .is_err()
         );
         venue_connection.send(Message::text("ping"));
         assert!(
-            timeout(Duration::from_millis(1), connection.next_message())
+            timeout(Duration::from_millis(1), connection.next_message(&clock))
                 .await
                 .is_err()
         );
         assert_eq!(Message::text("pong"), venue_connection.expect_received());
 
         venue_connection.send(Message::text("data"));
-        let message = timeout(Duration::from_millis(1), connection.next_message())
+        let message = timeout(Duration::from_millis(1), connection.next_message(&clock))
             .await
             .expect("the connection is expected to hand data back")
             .expect("the data frame is expected to be readable");
-        assert_eq!(Message::text("data"), message);
+        assert_eq!(Message::text("data"), message.message);
     }
 
     #[tokio::test(start_paused = true)]
@@ -432,6 +535,68 @@ mod tests {
                 .expect("a data frame is expected");
             assert_eq!(expected, message);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_start_is_the_later_of_the_read_and_the_call_start() {
+        let mut fixture = ConnectionFixture::new().await;
+        let clock = fixture.clock.clone();
+        let call_start = clock.now();
+        let (message_result, ()) = tokio::join!(fixture.connection.next_message(&clock), async {
+            yield_now().await;
+            clock.advance(Duration::from_nanos(10));
+            fixture
+                .venue_connection
+                .send(Message::Text(Utf8Bytes::from_static("text")));
+        });
+
+        let received = message_result.expect("the data frame is expected");
+        assert_eq!(
+            received.decode_start_time_nanoseconds,
+            received.user_space_receive_time_nanoseconds
+        );
+        assert!(received.decode_start_time_nanoseconds > call_start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_frame_handling_in_the_same_read_is_not_part_of_decode() {
+        let clock = mock_clock();
+        let read_time = clock.now();
+        let frames = VecDeque::from([
+            ReceivedFrame {
+                message: Message::Ping(Bytes::new()),
+                kernel_receive_time_nanoseconds: read_time,
+                user_space_receive_time_nanoseconds: read_time,
+            },
+            ReceivedFrame {
+                message: Message::Text(Utf8Bytes::from_static("data")),
+                kernel_receive_time_nanoseconds: read_time,
+                user_space_receive_time_nanoseconds: read_time,
+            },
+        ]);
+        let client = ControlFrameThenDataClient {
+            frames,
+            clock: clock.clone(),
+        };
+        let mut connection = WebSocketConnection::new(client, HEARTBEAT);
+        connection
+            .connect(URL, None)
+            .await
+            .expect("the mock connection is expected to connect");
+
+        let received = connection
+            .next_message(&clock)
+            .await
+            .expect("the data frame is expected");
+        assert_eq!(received.user_space_receive_time_nanoseconds, read_time);
+        assert_eq!(
+            received.decode_start_time_nanoseconds.get(),
+            read_time.get() + CONTROL_FRAME_PROCESSING_NANOSECONDS
+        );
+        assert_eq!(
+            received.tls_decoded_time_nanoseconds,
+            received.decode_start_time_nanoseconds
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -540,9 +705,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn hang_up_ends_the_stream() {
-        let mut connection = ConnectionFixture::new().await.hang_up();
+        let (mut connection, clock) = ConnectionFixture::new().await.hang_up_with_clock();
         let error = connection
-            .next_message()
+            .next_message(&clock)
             .await
             .expect_err("a hang-up is expected to lose the connection");
         assert_eq!("stream ended", error.to_string());
@@ -553,9 +718,9 @@ mod tests {
     async fn hang_up_fails_the_pong() {
         let fixture = ConnectionFixture::new().await;
         fixture.venue_connection.send(Message::Ping(Bytes::new()));
-        let mut connection = fixture.hang_up();
+        let (mut connection, clock) = fixture.hang_up_with_clock();
         let error = connection
-            .next_message()
+            .next_message(&clock)
             .await
             .expect_err("a hang-up is expected to lose the connection");
         assert!(format!("{error:#}").contains("pong failed"), "{error:#}");
@@ -602,7 +767,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn close_gives_up_on_a_venue_that_never_answers() {
-        let (client, venue) = mock_websocket();
+        let (client, venue) = mock_websocket(mock_clock());
         venue.ignore_close();
         let mut fixture = ConnectionFixture::connect(client, venue).await;
         fixture

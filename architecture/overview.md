@@ -42,6 +42,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 | bin `phanes` | `src/bin/phanes.rs` | RedmiBook |
 | bin `market_data_provider` | `src/bin/market_data_provider.rs` | Osaka |
 | bin `latency_analyzer` | `src/bin/latency_analyzer.rs` | Osaka |
+| bin `latency_baseline` | `src/bin/latency_baseline.rs` | 不部署；开发机/基准机运行 |
 | bin `market_data_recorder` | `src/bin/market_data_recorder.rs` | Tokyo |
 | example `bark_push` / `celestia` | `examples/`：发一条 Bark 推送、Celestia 上报的冒烟测试 | 在 RedmiBook 编译，按需拷贝 |
 

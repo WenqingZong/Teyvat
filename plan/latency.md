@@ -1,6 +1,6 @@
 # 延迟计划
 
-状态：本文的提速方向均未实现，各项动手前需要先讨论，标 **【待定】** 的需要先确认。这些方向原本依据 2026-11-10 在本地开发机、旧 Tokyo（Oracle 免费 ARM 机）和 Osaka 的实测得出；Tokyo 已换成 Contabo 的 AMD VPS，旧机的数字不再适用，动手前要先在**新的 Tokyo 上重新实测**。测量方式见 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)；口径：**provider** = 行情服务读到交易所消息到序列化之前，**transport** = 序列化、写进 ring 到策略读到，**parse** = 策略读到到开始记录延迟，internal = provider + transport + parse（详见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「时间戳」）。
+状态：本文的提速方向均未实现，各项动手前需要先讨论，标 **【待定】** 的需要先确认。这些方向原本依据 2026-11-10 在本地开发机、旧 Tokyo（Oracle 免费 ARM 机）和 Osaka 的实测得出；Tokyo 已换成 Contabo 的 AMD VPS，旧机的数字不再适用，动手前要先在**新的 Tokyo 上重新实测**。测量方式见 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)；口径：**provider** = 行情服务从内核收到数据到序列化之前，分解为 provider_wait / provider_decode / provider_parse / provider_queue；**transport** = 序列化、写进 ring 到策略读到；**strategy_parse** = 策略读到到开始记录延迟；internal = provider + transport + strategy_parse（详见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「时间戳」）。
 
 ## 1. 提速方向（按预期收益和代价排序，每项先在 Tokyo 实测再决定是否保留）
 
@@ -19,7 +19,7 @@
 
 - **第一步只测量：** 先统计 SBE trades 帧每帧有多少笔成交，以及每笔从出 `pending` 到写完 ring 的耗时。**做法：** 如果一笔一笔处理确实是尾部变长的原因，就降低每笔的成本，例如同一帧的成交在一次循环里连续发布，不再每笔都回到 `select!`；具体形状和 `ExchangeConnector::next_event` 的接口一起讨论（见 [`market_data_provider.md`](market_data_provider.md)「代码里的 TODO」）。**预期：** 现货 Trade 的 provider p99 降到其他 topic 的水平。
 
-> **背景（代码事实）：** SBE 的一个 trades 帧带多笔成交，每笔都用同一个接收时间（`LatencyMetric::received`），之后它们逐笔进入 `pending`，各自经过一次 worker 的 `select!` 和 `publish`，所以帧里越靠后的成交等得越久，这是真实延迟而不是测量误差。每帧有多少笔成交、每笔的处理成本是多少，都还没测。
+> **背景（代码事实）：** SBE 的一个 trades 帧带多笔成交，它们共享同一帧的 kernel_receive、user_space_receive、decode_start 和 tls_decoded 时间，之后逐笔进入 `pending`，各自的 parsed 和 write 时间不同，所以帧里越靠后的成交等得越久，这是真实延迟而不是测量误差。每帧有多少笔成交、每笔的处理成本是多少，都还没测。
 
 ### 1.4 自研定长槽 ring（长远）
 

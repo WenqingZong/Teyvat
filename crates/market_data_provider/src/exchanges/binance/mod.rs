@@ -8,7 +8,6 @@ mod venue_stream;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::pending;
-use std::num::NonZeroU64;
 use std::time::Duration;
 
 use anyhow::{Context, Error, Result, anyhow, bail};
@@ -26,8 +25,8 @@ use tracing::{debug, error, info, warn};
 
 use super::ExchangeConnector;
 use super::websocket::{
-    EndpointId, EndpointSet, EndpointState, Header, Heartbeat, Keepalive, TopicsByKey,
-    TungsteniteClient, WebSocketClient,
+    EndpointId, EndpointSet, EndpointState, Header, Heartbeat, Keepalive, ReceivedMessage,
+    TopicsByKey, TungsteniteClient, WebSocketClient,
 };
 use crate::aggregation::VolumeWeightedAveragePrice;
 use crate::alert::{SendAlert, alert_and_panic, repeated_failure_alert};
@@ -223,39 +222,37 @@ where
             let spot_json_connected = spot_json.connection.is_connected();
             let futures_public_connected = futures_public.connection.is_connected();
             let futures_market_connected = futures_market.connection.is_connected();
-            let (endpoint, message_result, received_time_nanoseconds) = select! {
+            let (endpoint, message_result) = select! {
                 snapshot_option = self.snapshot_results.recv() => {
                     if let Some((instrument, snapshot)) = snapshot_option {
                         self.handle_snapshot_result(instrument, snapshot);
                     }
                     continue;
                 }
-                (message_result, received_time_nanoseconds) = read(spot_sbe, clock), if spot_sbe_connected => {
-                    (BinanceEndpoint::SpotSbe, message_result, received_time_nanoseconds)
+                message_result = spot_sbe.connection.next_message(clock), if spot_sbe_connected => {
+                    (BinanceEndpoint::SpotSbe, message_result)
                 }
-                (message_result, received_time_nanoseconds) = read(spot_json, clock), if spot_json_connected => {
-                    (BinanceEndpoint::SpotJson, message_result, received_time_nanoseconds)
+                message_result = spot_json.connection.next_message(clock), if spot_json_connected => {
+                    (BinanceEndpoint::SpotJson, message_result)
                 }
-                (message_result, received_time_nanoseconds) = read(futures_public, clock), if futures_public_connected => {
-                    (BinanceEndpoint::FuturesPublic, message_result, received_time_nanoseconds)
+                message_result = futures_public.connection.next_message(clock), if futures_public_connected => {
+                    (BinanceEndpoint::FuturesPublic, message_result)
                 }
-                (message_result, received_time_nanoseconds) = read(futures_market, clock), if futures_market_connected => {
-                    (BinanceEndpoint::FuturesMarket, message_result, received_time_nanoseconds)
+                message_result = futures_market.connection.next_message(clock), if futures_market_connected => {
+                    (BinanceEndpoint::FuturesMarket, message_result)
                 }
                 Some(()) = OptionFuture::from(next_restore_at_option.map(sleep_until)) => continue,
                 else => pending().await,
             };
             match message_result {
-                Ok(message) => {
-                    match self.handle_frame(endpoint, received_time_nanoseconds, message) {
-                        FrameOutcome::Response(response) => log_stray_response(endpoint, &response),
-                        FrameOutcome::Reconnect => {
-                            self.endpoint_state_mut(endpoint).connection.close().await;
-                            self.lost(endpoint, &anyhow!("venue asked to reconnect"));
-                        }
-                        FrameOutcome::None => {}
+                Ok(received) => match self.handle_frame(endpoint, received) {
+                    FrameOutcome::Response(response) => log_stray_response(endpoint, &response),
+                    FrameOutcome::Reconnect => {
+                        self.endpoint_state_mut(endpoint).connection.close().await;
+                        self.lost(endpoint, &anyhow!("venue asked to reconnect"));
                     }
-                }
+                    FrameOutcome::None => {}
+                },
                 Err(error) => self.lost(endpoint, &error),
             }
         }
@@ -376,16 +373,15 @@ where
         match outcome {
             OrderBookUpdateOutcome::Published {
                 exchange_time_nanoseconds,
-                received_time_nanoseconds,
+                latency_metric,
             } => {
                 let Some(book) = self.spot_books.get(&instrument) else {
                     return;
                 };
-                self.pending
-                    .push_back(MarketData::OrderBook(book.state.order_book(
-                        exchange_time_nanoseconds,
-                        LatencyMetric::received(received_time_nanoseconds),
-                    )));
+                self.pending.push_back(MarketData::OrderBook(
+                    book.state
+                        .order_book(exchange_time_nanoseconds, latency_metric),
+                ));
             }
             OrderBookUpdateOutcome::Buffered | OrderBookUpdateOutcome::Ignored => {}
             OrderBookUpdateOutcome::NeedsSnapshot => {
@@ -633,13 +629,12 @@ where
 
     async fn await_response(&mut self, endpoint: BinanceEndpoint, id: u64) -> Result<()> {
         loop {
-            let message = self
-                .endpoint_state_mut(endpoint)
-                .connection
-                .next_message()
-                .await?;
-            let received_time_nanoseconds = self.clock.now();
-            match self.handle_frame(endpoint, received_time_nanoseconds, message) {
+            let received = {
+                let clock = &self.clock;
+                let state = self.endpoint_set.state_mut(endpoint);
+                state.connection.next_message(clock).await?
+            };
+            match self.handle_frame(endpoint, received) {
                 FrameOutcome::Response(Response {
                     id: Some(response_id),
                     error: error_option,
@@ -661,9 +656,19 @@ where
     fn handle_frame(
         &mut self,
         endpoint: BinanceEndpoint,
-        received_time_nanoseconds: NonZeroU64,
-        message: Message,
+        received: ReceivedMessage,
     ) -> FrameOutcome {
+        let ReceivedMessage {
+            message,
+            kernel_receive_time_nanoseconds,
+            user_space_receive_time_nanoseconds,
+            decode_start_time_nanoseconds,
+            tls_decoded_time_nanoseconds,
+        } = received;
+        let mut latency_metric = LatencyMetric::new(kernel_receive_time_nanoseconds);
+        latency_metric.record_user_space_receive(user_space_receive_time_nanoseconds);
+        latency_metric.record_decode_start(decode_start_time_nanoseconds);
+        latency_metric.record_tls_decoded(tls_decoded_time_nanoseconds);
         match message {
             Message::Text(text) => match classify_text_frame(&text) {
                 Ok(TextFrame::Response(response)) => return FrameOutcome::Response(response),
@@ -673,8 +678,12 @@ where
                 }
                 Ok(TextFrame::Event { stream, data }) => {
                     for topic in json_topics(&self.endpoint_set, endpoint, &stream) {
-                        match event_to_market_data(*topic, &data, received_time_nanoseconds) {
-                            Ok(Some(market_data)) => self.pending.push_back(market_data),
+                        match event_to_market_data(*topic, &data, latency_metric) {
+                            Ok(Some(mut market_data)) => {
+                                let parse_time = self.clock.now();
+                                market_data.record_parsed_time(parse_time);
+                                self.pending.push_back(market_data);
+                            }
                             Ok(None) => {
                                 debug!("skipping a fill that is not a market trade: {text}")
                             }
@@ -686,21 +695,22 @@ where
                 }
                 Ok(TextFrame::Kline { stream, data }) => {
                     for topic in json_topics(&self.endpoint_set, endpoint, &stream) {
-                        if let Some(market_data) =
-                            kline_event_to_market_data(*topic, &data, received_time_nanoseconds)
+                        if let Some(mut market_data) =
+                            kline_event_to_market_data(*topic, &data, latency_metric)
                         {
+                            let parse_time = self.clock.now();
+                            market_data.record_parsed_time(parse_time);
                             self.pending.push_back(market_data);
                         }
                     }
                 }
                 Ok(TextFrame::Depth { stream, data }) => {
                     for topic in json_topics(&self.endpoint_set, endpoint, &stream) {
-                        self.pending
-                            .push_back(MarketData::OrderBook(depth_event_to_order_book(
-                                *topic,
-                                &data,
-                                received_time_nanoseconds,
-                            )));
+                        let mut order_book =
+                            depth_event_to_order_book(*topic, &data, latency_metric);
+                        let parse_time = self.clock.now();
+                        order_book.latency_metric.record_parsed(parse_time);
+                        self.pending.push_back(MarketData::OrderBook(order_book));
                     }
                 }
                 Err(error) => {
@@ -708,9 +718,7 @@ where
                     panic!("unexpected text from {endpoint}: {error:#}");
                 }
             },
-            Message::Binary(frame) => {
-                self.handle_sbe_frame(endpoint, received_time_nanoseconds, &frame)
-            }
+            Message::Binary(frame) => self.handle_sbe_frame(endpoint, latency_metric, &frame),
             other => debug!("ignoring {other:?} from {endpoint}"),
         }
         FrameOutcome::None
@@ -719,7 +727,7 @@ where
     fn handle_sbe_frame(
         &mut self,
         endpoint: BinanceEndpoint,
-        received_time_nanoseconds: NonZeroU64,
+        latency_metric: LatencyMetric,
         frame: &[u8],
     ) {
         match sbe::decode(frame) {
@@ -733,24 +741,32 @@ where
                 .first() else {
                     return;
                 };
-                self.pending.push_back(MarketData::Bbo(Bbo {
+                let mut market_data = MarketData::Bbo(Bbo {
                     instrument: topic.instrument,
                     exchange_time_nanoseconds: Some(best_bid_ask.event_time_nanoseconds),
-                    latency_metric: LatencyMetric::received(received_time_nanoseconds),
+                    latency_metric,
                     ask_price: best_bid_ask.ask_price,
                     ask_size: best_bid_ask.ask_size,
                     bid_price: best_bid_ask.bid_price,
                     bid_size: best_bid_ask.bid_size,
                     sequence: best_bid_ask.update_id,
-                }));
+                });
+                let parse_time = self.clock.now();
+                market_data.record_parsed_time(parse_time);
+                self.pending.push_back(market_data);
             }
             Ok(SbeFrame::Trades(trades)) => {
                 let exchange_time_nanoseconds_option = Some(trades.transaction_time_nanoseconds);
                 for topic in sbe_topics(&self.endpoint_set, endpoint, trades.symbol, TRADE_CHANNEL)
                 {
                     if topic.market_data_type == MarketDataType::AggregateTrade {
-                        match merge_trades(topic.instrument, &trades, received_time_nanoseconds) {
-                            Ok(trade) => self.pending.push_back(MarketData::AggregateTrade(trade)),
+                        match merge_trades(topic.instrument, &trades, latency_metric) {
+                            Ok(trade) => {
+                                let mut market_data = MarketData::AggregateTrade(trade);
+                                let parse_time = self.clock.now();
+                                market_data.record_parsed_time(parse_time);
+                                self.pending.push_back(market_data);
+                            }
                             Err(error) => {
                                 let symbol = trades.symbol;
                                 warn!(
@@ -762,15 +778,20 @@ where
                     }
                     for trade_result in trades.trades() {
                         match trade_result {
-                            Ok(trade) => self.pending.push_back(MarketData::Trade(Trade {
-                                instrument: topic.instrument,
-                                exchange_time_nanoseconds: exchange_time_nanoseconds_option,
-                                latency_metric: LatencyMetric::received(received_time_nanoseconds),
-                                price: trade.price,
-                                size: trade.size,
-                                taker_side: taker_side(trade.buyer_is_maker),
-                                sequence: trade.id,
-                            })),
+                            Ok(trade) => {
+                                let mut market_data = MarketData::Trade(Trade {
+                                    instrument: topic.instrument,
+                                    exchange_time_nanoseconds: exchange_time_nanoseconds_option,
+                                    latency_metric,
+                                    price: trade.price,
+                                    size: trade.size,
+                                    taker_side: taker_side(trade.buyer_is_maker),
+                                    sequence: trade.id,
+                                });
+                                let parse_time = self.clock.now();
+                                market_data.record_parsed_time(parse_time);
+                                self.pending.push_back(market_data);
+                            }
                             Err(error) => {
                                 let symbol = trades.symbol;
                                 warn!("dropping a {symbol} trade from {endpoint}: {error:#}");
@@ -787,8 +808,12 @@ where
                     return;
                 };
                 let instrument = topic.instrument;
-                match depth_update_from_sbe(&diff, received_time_nanoseconds) {
-                    Ok(update) => self.apply_spot_depth_update(instrument, update),
+                match depth_update_from_sbe(&diff, latency_metric) {
+                    Ok(mut update) => {
+                        let parse_time = self.clock.now();
+                        update.latency_metric.record_parsed(parse_time);
+                        self.apply_spot_depth_update(instrument, update);
+                    }
                     Err(error) => {
                         let symbol = diff.symbol;
                         warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
@@ -852,13 +877,13 @@ fn is_spot_order_book(topic: &Topic) -> bool {
 
 fn depth_update_from_sbe(
     diff: &SbeDepthDiff<'_>,
-    received_time_nanoseconds: NonZeroU64,
+    latency_metric: LatencyMetric,
 ) -> Result<OrderBookUpdate> {
     Ok(OrderBookUpdate {
         first_sequence: diff.first_update_id,
         last_sequence: diff.last_update_id,
         exchange_time_nanoseconds: Some(diff.event_time_nanoseconds),
-        received_time_nanoseconds,
+        latency_metric,
         bids: sbe_price_levels(diff.bids())?,
         asks: sbe_price_levels(diff.asks())?,
     })
@@ -914,7 +939,7 @@ fn sbe_topics<'a, WebSocket: WebSocketClient>(
 fn merge_trades(
     instrument: Instrument,
     trades: &SbeTrades,
-    received_time_nanoseconds: NonZeroU64,
+    latency_metric: LatencyMetric,
 ) -> Result<Trade> {
     let mut average = VolumeWeightedAveragePrice::default();
     let mut taker_side_option = None;
@@ -934,21 +959,12 @@ fn merge_trades(
     Ok(Trade {
         instrument,
         exchange_time_nanoseconds: Some(trades.transaction_time_nanoseconds),
-        latency_metric: LatencyMetric::received(received_time_nanoseconds),
+        latency_metric,
         price: average.price().context("no fill of nonzero size")?,
         size: average.size(),
         taker_side: taker_side_option.context("no fills")?,
         sequence: last_trade_id_option.context("no fills")?,
     })
-}
-
-/// The next frame of one endpoint, stamped as soon as it is read.
-async fn read<WebSocket: WebSocketClient>(
-    endpoint_state: &mut EndpointState<WebSocket>,
-    clock: &impl Clock,
-) -> (Result<Message>, NonZeroU64) {
-    let message_result = endpoint_state.connection.next_message().await;
-    (message_result, clock.now())
 }
 
 fn log_stray_response(endpoint: BinanceEndpoint, response: &Response) {
@@ -996,6 +1012,7 @@ fn describe_streams(streams_by_endpoint: &BTreeMap<BinanceEndpoint, TopicsByKey>
 mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::future::Future;
+    use std::num::NonZeroU64;
     use std::sync::{Arc, Mutex};
 
     use rust_decimal::{Decimal, dec};
@@ -1099,17 +1116,19 @@ mod tests {
             };
             let alert = RecordingAlert::default();
             let snapshots = MockDepthSnapshots::default();
+            let clock = MockClock::new(NOW_NANOSECONDS);
+            let time_source = clock.clone();
             let connector = BinanceConnector::new(
                 demo,
                 |endpoint| {
-                    let (websocket, venue) = mock_websocket();
+                    let (websocket, venue) = mock_websocket(clock.clone());
                     venue.respond_with(answer(json!(null)));
                     venues.insert(endpoint, venue);
                     websocket
                 },
                 key_source,
                 alert.clone(),
-                MockClock::new(NOW_NANOSECONDS),
+                time_source,
                 snapshots.clone(),
             );
             Self {
@@ -1802,7 +1821,7 @@ mod tests {
         assert_eq!(7, bbo.sequence);
         assert_eq!(
             NOW_NANOSECONDS,
-            bbo.latency_metric.provider_receive_time_nanoseconds
+            bbo.latency_metric.kernel_receive_time_nanoseconds
         );
         assert_eq!(
             NonZeroU64::new(1_792_881_786_559_000_000),
@@ -1858,7 +1877,7 @@ mod tests {
         );
         assert_eq!(
             NOW_NANOSECONDS,
-            bbo.latency_metric.provider_receive_time_nanoseconds
+            bbo.latency_metric.kernel_receive_time_nanoseconds
         );
         for (market_data, sequence) in produced[1..].iter().zip([1, 2]) {
             let trade = expect_trade(market_data);
@@ -1872,7 +1891,7 @@ mod tests {
             );
             assert_eq!(
                 NOW_NANOSECONDS,
-                trade.latency_metric.provider_receive_time_nanoseconds
+                trade.latency_metric.kernel_receive_time_nanoseconds
             );
         }
     }
@@ -1915,7 +1934,7 @@ mod tests {
         );
         assert_eq!(
             NOW_NANOSECONDS,
-            aggregate.latency_metric.provider_receive_time_nanoseconds
+            aggregate.latency_metric.kernel_receive_time_nanoseconds
         );
 
         fixture.unsubscribe(&[spot_trade()]).await;

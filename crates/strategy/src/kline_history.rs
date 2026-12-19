@@ -58,7 +58,7 @@ impl KlineHistoryClient {
         for batch in instruments.chunks(KLINE_HISTORY_BATCH_SIZE) {
             let batch: HashSet<Instrument> = batch.iter().copied().collect();
             let response = self.post_with_retry(&batch).await?;
-            let latency_metric = LatencyMetric::received(get_current_timestamp_nanoseconds());
+            let latency_metric = LatencyMetric::new(get_current_timestamp_nanoseconds());
             for (instrument, result) in response.results {
                 let klines = result.map(|bars| {
                     bars.into_iter()

@@ -234,7 +234,7 @@ fn history_klines(
             payload.into_kline(
                 instrument,
                 None,
-                LatencyMetric::received(received_at_nanoseconds),
+                LatencyMetric::new(received_at_nanoseconds),
             )
         })
         .collect()
@@ -376,7 +376,7 @@ mod tests {
     fn a_bar_whose_times_are_not_one_interval_apart_is_refused() {
         let mut payload = parsed()[0];
         payload.close_time_milliseconds += 250_000;
-        payload.into_kline(instrument(), None, LatencyMetric::received(NOW_NANOSECONDS));
+        payload.into_kline(instrument(), None, LatencyMetric::new(NOW_NANOSECONDS));
     }
 
     #[test]

@@ -22,12 +22,16 @@ strategy.workspace = true
 
 anyhow.workspace = true
 clap.workspace = true
+futures.workspace = true
 hdrhistogram.workspace = true
+libc.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 
@@ -38,6 +42,10 @@ url.workspace = true
 [[bin]]
 name = "latency_analyzer"
 path = "src/bin/latency_analyzer.rs"
+
+[[bin]]
+name = "latency_baseline"
+path = "src/bin/latency_baseline.rs"
 
 [[bin]]
 name = "market_data_recorder"
@@ -90,6 +98,7 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 futures = "0.3.32"
 hex = "0.4.3"
 hdrhistogram = "7.5.4"
+libc = "0.2.190"
 memmap2 = "0.9.9"
 netlink-packet-core = "0.9.0"
 netlink-packet-sock-diag = { version = "0.5.0", features = ["rich_nlas"] }

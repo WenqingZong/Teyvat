@@ -114,9 +114,13 @@ pub fn test_latency_report() -> LatencyReport {
             LatencyPercentiles {
                 sample_count: 10,
                 provider: percentiles,
+                provider_wait: percentiles,
+                provider_decode: percentiles,
+                provider_parse: percentiles,
+                provider_queue: percentiles,
                 transport: percentiles,
                 internal: percentiles,
-                parse: percentiles,
+                strategy_parse: percentiles,
                 network: Some(percentiles),
                 negative_network_sample_count: 0,
             },
@@ -128,7 +132,7 @@ pub fn test_bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
         ask_price: dec!(101.5),
         ask_size: dec!(2),
         bid_price: dec!(101.4),
@@ -141,7 +145,7 @@ pub fn test_trade(instrument: Instrument, sequence: u64) -> Trade {
     Trade {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
         price: dec!(101.5),
         size: dec!(0.25),
         taker_side: Side::Buy,
@@ -154,7 +158,7 @@ pub fn test_price(instrument: Instrument) -> Price {
     Price {
         instrument,
         exchange_time_nanoseconds: now_nanoseconds,
-        latency_metric: LatencyMetric::received(now_nanoseconds),
+        latency_metric: LatencyMetric::new(now_nanoseconds),
         price: dec!(101.5),
     }
 }
@@ -163,7 +167,7 @@ pub fn test_kline(instrument: Instrument, open_time_nanoseconds: NonZeroU64) -> 
     Kline {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
         open_time_nanoseconds,
         close_time_nanoseconds: NonZeroU64::new(
             open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
@@ -192,7 +196,7 @@ pub fn test_order_book(instrument: Instrument, sequence: u64) -> OrderBook {
     OrderBook {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::received(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
         bid_levels,
         ask_levels,
         bid_count: ORDER_BOOK_DEPTH,

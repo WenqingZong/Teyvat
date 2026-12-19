@@ -30,4 +30,4 @@
 | `src/exchanges/worker.rs` | 现在每个交易所一个 worker 线程；Tokyo 已是 6 核机器，可考虑按（交易所，行情类型）拆分 worker，便于给每个 worker 绑独立核（配合 [`latency.md`](latency.md)「绑核」） |
 | `src/exchanges/mod.rs` | `ExchangeConnector::next_event` 的接口形状是临时的，需要详细讨论 |
 
-另有一个已知优化，不在上表（代码在 layline）：`layline/src/types/market_data.rs` 的 `OrderBook` 变体让 `MarketData` 从约 100 字节涨到约 700 字节，BBO/trade 的 move 也跟着变大。当前按“先正确、后优化”保留内联、不加堆分配；以后用 latency bench 决定是否装箱或拆分传输。
+另有一个已知优化，不在上表（代码在 layline）：`layline/src/types/market_data.rs` 的 `OrderBook` 变体让 `MarketData` 从约 100 字节涨到约 730 字节，BBO/trade 的 move 也跟着变大。当前按“先正确、后优化”保留内联、不加堆分配；以后用 latency bench 决定是否装箱或拆分传输。

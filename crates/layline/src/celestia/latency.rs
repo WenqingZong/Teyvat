@@ -58,7 +58,7 @@ impl LatencyReport {
         let steal = self.steal_percent;
         let commit_hash = &self.commit_hash;
         let mut lines = vec![format!(
-            "latency over {duration_seconds:.0} s in µs, p50/p90/p99/p99.9/max; internal = provider + transport + parse; network (BBO only) is venue event -> provider receive; steal {steal:.1}%; commit {commit_hash}"
+            "latency over {duration_seconds:.0} s in µs, p50/p90/p99/p99.9/max; provider = wait + decode + parse + queue; internal = provider + transport + strategy_parse; network (BBO only) is venue event -> kernel receive; steal {steal:.1}%; commit {commit_hash}"
         )];
         let mut rows: Vec<(&RingKey, &LatencyPercentiles)> = self.latencies.iter().collect();
         rows.sort_by_key(|(ring_key, _)| ring_key.to_string());
@@ -66,12 +66,16 @@ impl LatencyReport {
             let ring_key = ring_key.to_string();
             let sample_count = report.sample_count;
             let provider = format_percentiles(&report.provider);
+            let provider_wait = format_percentiles(&report.provider_wait);
+            let provider_decode = format_percentiles(&report.provider_decode);
+            let provider_parse = format_percentiles(&report.provider_parse);
+            let provider_queue = format_percentiles(&report.provider_queue);
             let transport = format_percentiles(&report.transport);
             let internal = format_percentiles(&report.internal);
-            let parse = format_percentiles(&report.parse);
+            let strategy_parse = format_percentiles(&report.strategy_parse);
             let network = format_network(report);
             lines.push(format!(
-                "{ring_key} n={sample_count} | provider {provider} | transport {transport} | internal {internal} | parse {parse} | network {network}"
+                "{ring_key} n={sample_count} | provider {provider} | wait {provider_wait} | decode {provider_decode} | parse {provider_parse} | queue {provider_queue} | transport {transport} | internal {internal} | strategy_parse {strategy_parse} | network {network}"
             ));
         }
         if self.latencies.is_empty() {
@@ -93,21 +97,30 @@ fn format_network(report: &LatencyPercentiles) -> String {
     }
 }
 
-/// One ring's latency percentiles for one window. `provider`, `transport` and `parse` are measured
-/// once per message; `internal` is their sum.
+/// One ring's latency percentiles for one window. `provider_wait`, `provider_decode`,
+/// `provider_parse` and `provider_queue` are the phases of `provider`; `internal` is the sum of
+/// `provider`, `transport` and `strategy_parse`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LatencyPercentiles {
     pub sample_count: u64,
     pub provider: Percentiles,
+    /// From the kernel receive timestamp to the userspace socket read.
+    pub provider_wait: Percentiles,
+    /// The TLS/WebSocket layer: from the effective decode start (the later of the socket read and the receive call start) to the decoded message.
+    pub provider_decode: Percentiles,
+    /// The exchange payload decode, from the decoded WebSocket message to the parsed message.
+    pub provider_parse: Percentiles,
+    /// Waiting behind earlier messages and in the publish queue.
+    pub provider_queue: Percentiles,
     pub transport: Percentiles,
     pub internal: Percentiles,
-    pub parse: Percentiles,
-    /// How long after the venue's event time the provider read the message, for BBO only. The
+    pub strategy_parse: Percentiles,
+    /// How long after the venue's event time the kernel received the message, for BBO only. The
     /// difference includes the clock offset between the venue and the machine, so it is an
     /// observed value, not a pure network round trip. `None` when there were no usable BBO exchange
     /// times, or when any of them was negative.
     pub network: Option<Percentiles>,
-    /// How many BBO samples of this ring had a venue time later than the provider's receive time.
+    /// How many BBO samples of this ring had a venue time later than the kernel receive time.
     /// Such a sample is not recorded in `network`; a non-zero count is why `network` is `None`.
     pub negative_network_sample_count: u64,
 }
@@ -172,9 +185,13 @@ mod tests {
         LatencyPercentiles {
             sample_count,
             provider: percentiles(1_000),
+            provider_wait: percentiles(1_000),
+            provider_decode: percentiles(1_000),
+            provider_parse: percentiles(1_000),
+            provider_queue: percentiles(1_000),
             transport: percentiles(2_000),
             internal: percentiles(3_000),
-            parse: percentiles(4_000),
+            strategy_parse: percentiles(4_000),
             network,
             negative_network_sample_count,
         }
@@ -227,7 +244,15 @@ mod tests {
             lines[1]
         );
         assert!(
-            lines[1].contains("| parse 4.00/") && lines[1].contains("| network 5.00/"),
+            lines[1].contains("| wait 1.00/")
+                && lines[1].contains("| decode 1.00/")
+                && lines[1].contains("| parse 1.00/")
+                && lines[1].contains("| queue 1.00/"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[1].contains("| strategy_parse 4.00/") && lines[1].contains("| network 5.00/"),
             "{}",
             lines[1]
         );
