@@ -230,7 +230,7 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
     // The main thread polls the rings; the background runtime does everything else. It lives as
     // long as `run`, which returns only on a fatal error.
-    let background = RuntimeBuilder::new_multi_thread()
+    let background_runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(BACKGROUND_WORKER_THREADS)
         .thread_name(BACKGROUND_THREAD_NAME)
         .enable_all()
@@ -240,11 +240,14 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     // are the ones compared across machines. A debug build reports nothing, because its numbers
     // must never reach the data being compared; it prints instead.
     let sample_sender_option = if RELEASE_BUILD {
-        let (sample_sender, reporter) =
-            spawn_reporting(background.handle(), reporter_config, reporting_interval);
+        let (sample_sender, reporter) = spawn_reporting(
+            background_runtime.handle(),
+            reporter_config,
+            reporting_interval,
+        );
         // The reporter stops on SIGINT or SIGTERM after telling Phanes why; the strategy stops with
         // it, from here because the main thread never leaves the ring loop.
-        background.spawn(async {
+        background_runtime.spawn(async {
             reporter.await.expect("a panic exits through the hook");
             info!("shutting down");
             flush_logs_and_exit(SUCCESS_EXIT_CODE);
@@ -252,13 +255,13 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         Some(sample_sender)
     } else {
         let process_metrics_sender_option: Option<Sender<ProcessMetrics>> = None;
-        background.spawn(run_process_monitor(
+        background_runtime.spawn(run_process_monitor(
             reporting_interval,
             process_metrics_sender_option,
         ));
         // Nothing else would stop a debug run, and a signal ending it must flush the log lines it
         // buffered until now.
-        background.spawn(async {
+        background_runtime.spawn(async {
             let signal = shutdown_signal().await;
             info!("received {signal}, shutting down");
             flush_logs_and_exit(SUCCESS_EXIT_CODE);
@@ -268,16 +271,16 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     let provider_session =
         ProviderSession::new(provider_address, strategy_name, demo, topics.into())?;
     let instrument_rules = provider_session.instrument_rules();
-    let subscriptions = background.block_on(provider_session.subscribe())?;
+    let subscriptions = background_runtime.block_on(provider_session.subscribe())?;
     let initial_instrument_count = instrument_rules.borrow().len();
     info!("received instrument rules for {initial_instrument_count} instruments");
-    background.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
+    background_runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
     let mut strategy = LatencyBench::new(
         reporting_interval,
-        background.handle(),
+        background_runtime.handle(),
         sample_sender_option,
     );
-    let mut snapshots = DataSnapshots::new(background.handle(), data_print_mode);
+    let mut snapshots = DataSnapshots::new(background_runtime.handle(), data_print_mode);
     let reader = MarketDataReader::open(&subscriptions)?;
     if let Some(cpu) = poller_cpu {
         pin_current_thread(cpu)?;

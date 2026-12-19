@@ -51,16 +51,16 @@ struct ActiveConnection {
 pub(crate) struct TungsteniteClient {
     /// Set while connected.
     connection: Option<ActiveConnection>,
-    /// The provider's main runtime. Hostnames are resolved there so the blocking DNS lookup and
-    /// its thread stay off the pinned exchange worker thread.
-    background: Handle,
+    /// The provider's background runtime. Hostnames are resolved there so the blocking DNS lookup
+    /// and its thread stay off the pinned exchange worker thread.
+    background_runtime: Handle,
 }
 
 impl TungsteniteClient {
-    pub(crate) fn with_background(background: Handle) -> Self {
+    pub(crate) fn with_background_runtime(background_runtime: Handle) -> Self {
         Self {
             connection: None,
-            background,
+            background_runtime,
         }
     }
 
@@ -93,8 +93,9 @@ impl WebSocketClient for TungsteniteClient {
                 _ => bail!("unsupported websocket url {url}"),
             },
         };
-        // AI TODO: 这里为什么要改成这样? 原先的let tcp_stream = TcpStream::connect((host.as_str(), port))有什么问题? 在我看来, 这个改动莫名其妙的.
-        let lookup_task = self.background.spawn(async move {
+        // Resolve on the background runtime: Tokio creates the blocking DNS thread from this caller,
+        // so doing it on the pinned worker would give that thread the worker's hot CPU.
+        let lookup_task = self.background_runtime.spawn(async move {
             lookup_host((host, port))
                 .await
                 .map(|addresses| addresses.collect::<Vec<_>>())
@@ -213,7 +214,7 @@ mod tests {
             name: HEADER_NAME,
             value: SecretString::from("dummy-api-key"),
         };
-        let mut client = TungsteniteClient::with_background(Handle::current());
+        let mut client = TungsteniteClient::with_background_runtime(Handle::current());
         client
             .connect(&url, Some(api_key))
             .await
@@ -268,7 +269,7 @@ mod tests {
             .local_addr()
             .expect("a bound listener has an address");
         drop(listener);
-        let mut client = TungsteniteClient::with_background(Handle::current());
+        let mut client = TungsteniteClient::with_background_runtime(Handle::current());
         assert!(
             client
                 .connect(&format!("ws://{address}"), None)

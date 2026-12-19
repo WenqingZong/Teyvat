@@ -51,7 +51,7 @@ cargo run --release --bin affinity_validator -- \
   --strategy /etc/market_data_recorder/strategy.toml
 ```
 
-- 读的是真实的服务 TOML（权限 600，和使用它们的服务一样），因此配置里的 URL、key 等也会被正常解析；`--market-data-provider` 和 `--strategy` 都至少给一个。它检查的在线 CPU 和允许 CPU 集合来自运行校验器的这个进程；服务以更窄的 cpuset 启动时，应以那个 cpuset 运行校验器，或让校验器至少和服务看到同一个集合。
+- 读的是真实的服务 TOML（权限 600，和使用它们的服务一样），因此配置里的 URL、key 等也会被正常解析；`--market-data-provider` 必填，`--strategy` 至少给一个。它检查的在线 CPU 和允许 CPU 集合来自运行校验器的这个进程；服务以更窄的 cpuset 启动时，应以那个 cpuset 运行校验器，或让校验器至少和服务看到同一个集合。
 - 没有 `[affinity]` 的配置只打一条 warn、不参与校验；如果所有输入都没有 `[affinity]`，warn 后返回成功。组合校验通过后打印每个服务的 node、housekeeping 和热角色，以及 `affinity is valid on this host`。
 - 校验的规则与启动时相同，外加跨进程检查。它不能发现没有传进来的进程仍可能在热核上运行；宿主机层面的隔离不在它的范围里。
 

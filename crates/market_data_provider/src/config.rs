@@ -5,11 +5,11 @@ use std::num::NonZeroU64;
 use std::path::Path;
 
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tracing::info;
 
 use layline::affinity::{
-    AffinityLayout, CpuId, CpuSet, HotRole, Topology, apply_housekeeping, validate_layout,
+    AffinityLayout, CoreId, CpuSet, HotRole, NumaId, Topology, apply_housekeeping, validate_layout,
 };
 use layline::bark::BarkConfig;
 use layline::celestia::client::CelestiaClientConfig;
@@ -43,10 +43,24 @@ pub struct MarketDataProviderConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderAffinity {
-    pub numa_node: u32,
+    pub numa_node: NumaId,
     pub housekeeping: CpuSet,
-    #[serde(default)]
-    pub exchange_workers: BTreeMap<Exchange, CpuId>,
+    #[serde(default, deserialize_with = "deserialize_exchange_workers")]
+    pub exchange_workers: BTreeMap<Exchange, CoreId>,
+}
+
+/// `CoreId` is not serde-aware, so TOML integers are converted here.
+fn deserialize_exchange_workers<'de, DeserializerType>(
+    deserializer: DeserializerType,
+) -> Result<BTreeMap<Exchange, CoreId>, DeserializerType::Error>
+where
+    DeserializerType: Deserializer<'de>,
+{
+    let workers = BTreeMap::<Exchange, usize>::deserialize(deserializer)?;
+    Ok(workers
+        .into_iter()
+        .map(|(exchange, cpu)| (exchange, CoreId { id: cpu }))
+        .collect())
 }
 
 impl ProviderAffinity {
@@ -221,12 +235,12 @@ mod tests {
             affinity
                 .exchange_workers
                 .get(&Exchange::Binance)
-                .map(|cpu| cpu.get())
+                .map(|cpu| cpu.id)
         );
         let layout = affinity.layout();
         assert_eq!(1, layout.hot_roles.len());
         assert_eq!("Binance worker", layout.hot_roles[0].name);
-        assert_eq!(0, layout.hot_roles[0].cpu.get());
+        assert_eq!(0, layout.hot_roles[0].cpu.id);
         assert!(
             fixture
                 .load(&format!(

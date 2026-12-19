@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use super::ExchangeConnector;
-use layline::affinity::{CpuId, pin_current_thread};
+use layline::affinity::{CoreId, pin_current_thread};
 use layline::shared_memory::{MarketDataWriter, SerializedMarketData};
 use layline::types::{Exchange, MarketData, RingKey, StrategyName, Topic};
 
@@ -107,7 +107,7 @@ impl WorkerHandle {
 pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     root_directory: &Path,
     demo: bool,
-    pinned_cpu: Option<CpuId>,
+    pinned_cpu: Option<CoreId>,
     new_connector: impl FnOnce() -> Connector + Send + 'static,
 ) -> Result<WorkerHandle> {
     let busy_poll = pinned_cpu.is_some();

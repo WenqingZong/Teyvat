@@ -64,7 +64,7 @@ pub async fn serve(
         gnosis_client: GnosisClient::new(config.gnosis_client_config)?,
         notifier: Notifier::new(RELEASE_BUILD, config.bark)?,
         rest_client: rest.clone(),
-        background: Handle::current(),
+        background_runtime: Handle::current(),
     };
     create_dir_all(&root_directory)
         .with_context(|| format!("failed to create {}", root_directory.display()))?;

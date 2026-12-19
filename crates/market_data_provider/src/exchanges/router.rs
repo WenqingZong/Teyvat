@@ -9,7 +9,7 @@ use super::websocket::TungsteniteClient;
 use super::worker::{WorkerHandle, failed_reply, spawn_worker};
 use super::{BinanceConnector, ConnectorContext, OkxConnector};
 use crate::utils::RealClock;
-use layline::affinity::CpuId;
+use layline::affinity::CoreId;
 use layline::types::{Exchange, StrategyName, Topic};
 
 /// Routes each topic to the worker of its exchange. A worker starts with its first topic and stops with its last.
@@ -18,7 +18,7 @@ pub(crate) struct ExchangeRouter {
     demo: bool,
     context: ConnectorContext,
     /// Exchange -> the CPU its worker is pinned to; workers without an entry are not pinned.
-    worker_cpus: BTreeMap<Exchange, CpuId>,
+    worker_cpus: BTreeMap<Exchange, CoreId>,
     workers: HashMap<Exchange, WorkerHandle>,
 }
 
@@ -28,7 +28,7 @@ impl ExchangeRouter {
         root_directory: &Path,
         demo: bool,
         context: ConnectorContext,
-        worker_cpus: BTreeMap<Exchange, CpuId>,
+        worker_cpus: BTreeMap<Exchange, CoreId>,
     ) -> Self {
         Self {
             root_directory: root_directory.to_owned(),
@@ -112,21 +112,25 @@ fn spawn_exchange_worker(
     root_directory: &Path,
     demo: bool,
     context: &ConnectorContext,
-    pinned_cpu: Option<CpuId>,
+    pinned_cpu: Option<CoreId>,
 ) -> Result<WorkerHandle> {
     match exchange {
         Exchange::Binance => {
             let context = context.clone();
             spawn_worker(root_directory, demo, pinned_cpu, move || {
-                let background = context.background.clone();
+                let background_runtime = context.background_runtime.clone();
                 BinanceConnector::new(
                     demo,
-                    |_| TungsteniteClient::with_background(context.background.clone()),
+                    |_| {
+                        TungsteniteClient::with_background_runtime(
+                            context.background_runtime.clone(),
+                        )
+                    },
                     context.gnosis_client,
                     context.notifier,
                     RealClock,
                     HttpDepthSnapshots::new(demo, context.rest_client),
-                    background,
+                    background_runtime,
                 )
             })
         }

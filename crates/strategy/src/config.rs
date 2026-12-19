@@ -6,11 +6,11 @@ use std::num::NonZeroU64;
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tracing::info;
 
 use layline::affinity::{
-    AffinityLayout, CpuId, CpuSet, HotRole, Topology, apply_housekeeping, validate_layout,
+    AffinityLayout, CoreId, CpuSet, HotRole, NumaId, Topology, apply_housekeeping, validate_layout,
 };
 use layline::celestia::client::CelestiaClientConfig;
 use layline::provider_api::SortedTopics;
@@ -44,9 +44,21 @@ pub struct StrategyConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StrategyAffinity {
-    pub numa_node: u32,
+    pub numa_node: NumaId,
     pub housekeeping: CpuSet,
-    pub poller: Option<CpuId>,
+    #[serde(default, deserialize_with = "deserialize_poller")]
+    pub poller: Option<CoreId>,
+}
+
+/// `CoreId` is not serde-aware, so TOML integers are converted here.
+fn deserialize_poller<'de, DeserializerType>(
+    deserializer: DeserializerType,
+) -> Result<Option<CoreId>, DeserializerType::Error>
+where
+    DeserializerType: Deserializer<'de>,
+{
+    let poller = Option::<usize>::deserialize(deserializer)?;
+    Ok(poller.map(|cpu| CoreId { id: cpu }))
 }
 
 impl StrategyAffinity {
@@ -101,7 +113,7 @@ impl StrategyConfig {
     }
 
     /// The CPU for the ring-polling main thread, when the config pins it.
-    pub fn poller_cpu(&self) -> Option<CpuId> {
+    pub fn poller_cpu(&self) -> Option<CoreId> {
         self.affinity.as_ref().and_then(|affinity| affinity.poller)
     }
 }
@@ -196,14 +208,14 @@ ETH-USDC-PERP = ["TRADE"]
             "{MINIMAL_CONFIG}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3,10-11\"\npoller = 1\n"
         ))
         .expect("the affinity config is valid");
-        assert_eq!(Some(1), config.poller_cpu().map(|cpu| cpu.get()));
+        assert_eq!(Some(1), config.poller_cpu().map(|cpu| cpu.id));
         let affinity = config.affinity.expect("the affinity table is parsed");
         assert_eq!(0, affinity.numa_node);
         assert_eq!("2-3,10-11", affinity.housekeeping.to_string());
         let layout = affinity.layout("test_strategy");
         assert_eq!(1, layout.hot_roles.len());
         assert_eq!("poller", layout.hot_roles[0].name);
-        assert_eq!(1, layout.hot_roles[0].cpu.get());
+        assert_eq!(1, layout.hot_roles[0].cpu.id);
     }
 
     #[test]

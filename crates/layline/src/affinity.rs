@@ -17,40 +17,28 @@ use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
+pub use core_affinity::CoreId;
+#[cfg(target_os = "linux")]
+use core_affinity::{get_core_ids, set_for_current};
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::Error as DeserializationError;
 
 /// Linux `cpu_set_t` has this many CPUs. Rejecting longer ranges also keeps a bad configuration
 /// from allocating an unbounded set before the topology check rejects it.
-const MAX_CPU_RANGE_LENGTH: u32 = 1024;
+const MAX_CPU_RANGE_LENGTH: usize = 1024;
 
-/// A logical CPU number, as used by `sched_setaffinity` and sysfs.
-// AI TODO: 看到你没有使用core_affinity crates, 而是自己写, 我挺惊讶的, core_affinity是个下载量很大的开源库, 完全可以使用它, 来减少我们需要维护的代码量.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[serde(transparent)]
-pub struct CpuId(u32);
-
-impl CpuId {
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-impl Display for CpuId {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
+/// A NUMA node number, as used by sysfs.
+pub type NumaId = u32;
 
 /// A set of logical CPUs, written like `taskset`'s list: `0-3,8,10-12`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct CpuSet {
-    cpus: BTreeSet<CpuId>,
+    cpus: BTreeSet<CoreId>,
 }
 
 impl CpuSet {
-    pub fn contains(&self, cpu: CpuId) -> bool {
+    pub fn contains(&self, cpu: CoreId) -> bool {
         self.cpus.contains(&cpu)
     }
 
@@ -58,13 +46,13 @@ impl CpuSet {
         self.cpus.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = CpuId> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = CoreId> + '_ {
         self.cpus.iter().copied()
     }
 }
 
-impl FromIterator<CpuId> for CpuSet {
-    fn from_iter<T: IntoIterator<Item = CpuId>>(iter: T) -> Self {
+impl FromIterator<CoreId> for CpuSet {
+    fn from_iter<T: IntoIterator<Item = CoreId>>(iter: T) -> Self {
         Self {
             cpus: iter.into_iter().collect(),
         }
@@ -76,10 +64,12 @@ impl FromStr for CpuSet {
 
     fn from_str(text: &str) -> Result<Self> {
         let text = text.trim();
+        // A CPU list must name at least one CPU.
         ensure!(!text.is_empty(), "the CPU list is empty");
         let mut cpus = BTreeSet::new();
         for part in text.split(',') {
             let part = part.trim();
+            // Empty items such as "0,,1" are configuration mistakes.
             ensure!(!part.is_empty(), "the CPU list has an empty entry");
             let (start, end) = match part.split_once('-') {
                 Some((start, end)) => (parse_cpu(start)?, parse_cpu(end)?),
@@ -88,18 +78,21 @@ impl FromStr for CpuSet {
                     (cpu, cpu)
                 }
             };
+            // Ranges are written low-to-high.
             ensure!(start <= end, "the CPU range {part} runs backwards");
             let range_length = end
                 .checked_sub(start)
                 .and_then(|difference| difference.checked_add(1))
                 .expect("an ordered inclusive range has a length");
+            // Bound one range so a typo cannot allocate an unbounded set.
             ensure!(
                 range_length <= MAX_CPU_RANGE_LENGTH,
                 "the CPU range {part} is longer than {MAX_CPU_RANGE_LENGTH} CPUs"
             );
             for cpu in start..=end {
+                // Listing a CPU twice is a configuration mistake.
                 ensure!(
-                    cpus.insert(CpuId(cpu)),
+                    cpus.insert(CoreId { id: cpu }),
                     "CPU {cpu} is listed more than once"
                 );
             }
@@ -108,10 +101,10 @@ impl FromStr for CpuSet {
     }
 }
 
-fn parse_cpu(text: &str) -> Result<u32> {
+fn parse_cpu(text: &str) -> Result<usize> {
     let cpu = text
         .trim()
-        .parse::<u32>()
+        .parse::<usize>()
         .with_context(|| format!("{text:?} is not a CPU number"))?;
     Ok(cpu)
 }
@@ -130,22 +123,22 @@ impl Display for CpuSet {
         let mut cpus = self.cpus.iter().peekable();
         let mut first_range = true;
         while let Some(start) = cpus.next().copied() {
-            let mut end = start;
+            let mut end = start.id;
             while let Some(next) = cpus.peek() {
-                if next.get() != end.get().wrapping_add(1) {
+                if next.id != end.wrapping_add(1) {
                     break;
                 }
-                end = **next;
+                end = next.id;
                 cpus.next();
             }
             if !first_range {
                 write!(formatter, ",")?;
             }
             first_range = false;
-            if start == end {
-                write!(formatter, "{start}")?;
+            if start.id == end {
+                write!(formatter, "{}", start.id)?;
             } else {
-                write!(formatter, "{start}-{end}")?;
+                write!(formatter, "{}-{}", start.id, end)?;
             }
         }
         Ok(())
@@ -165,10 +158,9 @@ impl Debug for CpuSet {
 #[derive(Clone, Debug)]
 pub struct Topology {
     /// NUMA node number -> the online logical CPUs on that node.
-    // AI TODO: 最好定义个alias, NumaId = u32, 这样读起来才通顺. 单独看一个u32, 没有人知道它代表什么意思.
-    nodes: BTreeMap<u32, CpuSet>,
+    nodes: BTreeMap<NumaId, CpuSet>,
     /// Logical CPU -> the logical CPUs sharing its physical core, including itself.
-    siblings: BTreeMap<CpuId, CpuSet>,
+    siblings: BTreeMap<CoreId, CpuSet>,
     /// CPUs this thread is currently allowed to run on.
     allowed: CpuSet,
 }
@@ -179,11 +171,11 @@ impl Topology {
         read_host_topology(Path::new("/sys"))
     }
 
-    fn node_cpus(&self, node: u32) -> Option<&CpuSet> {
+    fn node_cpus(&self, node: NumaId) -> Option<&CpuSet> {
         self.nodes.get(&node)
     }
 
-    fn siblings(&self, cpu: CpuId) -> Option<&CpuSet> {
+    fn siblings(&self, cpu: CoreId) -> Option<&CpuSet> {
         self.siblings.get(&cpu)
     }
 }
@@ -210,7 +202,7 @@ fn read_host_topology(sysfs_root: &Path) -> Result<Topology> {
         };
         let Some(node) = name
             .strip_prefix("node")
-            .and_then(|number| number.parse::<u32>().ok())
+            .and_then(|number| number.parse::<NumaId>().ok())
         else {
             continue;
         };
@@ -230,7 +222,7 @@ fn read_host_topology(sysfs_root: &Path) -> Result<Topology> {
         for cpu in cpus.iter() {
             let sibling_path = sysfs_root
                 .join("devices/system/cpu")
-                .join(format!("cpu{}", cpu.get()))
+                .join(format!("cpu{}", cpu.id))
                 .join("topology/thread_siblings_list");
             let sibling_text = fs::read_to_string(&sibling_path)
                 .with_context(|| format!("failed to read {}", sibling_path.display()))?;
@@ -238,14 +230,17 @@ fn read_host_topology(sysfs_root: &Path) -> Result<Topology> {
                 .parse::<CpuSet>()
                 .with_context(|| format!("invalid sibling list in {}", sibling_path.display()))?;
             let sibling_path = sibling_path.display();
+            let cpu_id = cpu.id;
+            // A sibling list must include the CPU it describes.
             ensure!(
                 sibling_set.contains(cpu),
-                "{sibling_path} does not contain CPU {cpu} itself"
+                "{sibling_path} does not contain CPU {cpu_id} itself"
             );
             siblings.insert(cpu, sibling_set);
         }
         nodes.insert(node, cpus);
     }
+    // A host without any node cannot provide a topology to validate against.
     ensure!(
         !nodes.is_empty(),
         "no NUMA node with CPUs found under {}",
@@ -267,11 +262,11 @@ fn read_host_topology(_sysfs_root: &Path) -> Result<Topology> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HotRole {
     pub name: String,
-    pub cpu: CpuId,
+    pub cpu: CoreId,
 }
 
 impl HotRole {
-    pub fn new(name: &str, cpu: CpuId) -> Self {
+    pub fn new(name: &str, cpu: CoreId) -> Self {
         Self {
             name: name.to_owned(),
             cpu,
@@ -283,7 +278,7 @@ impl HotRole {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AffinityLayout {
     pub service: String,
-    pub numa_node: u32,
+    pub numa_node: NumaId,
     pub housekeeping: CpuSet,
     pub hot_roles: Vec<HotRole>,
 }
@@ -291,7 +286,7 @@ pub struct AffinityLayout {
 impl AffinityLayout {
     pub fn new(
         service: &str,
-        numa_node: u32,
+        numa_node: NumaId,
         housekeeping: CpuSet,
         hot_roles: Vec<HotRole>,
     ) -> Self {
@@ -306,13 +301,14 @@ impl AffinityLayout {
 
 /// Checks one process's layout against the host topology.
 pub fn validate_layout(topology: &Topology, layout: &AffinityLayout) -> Result<()> {
+    // The declared NUMA node must exist on this host.
     let node_cpus = topology.node_cpus(layout.numa_node).with_context(|| {
         format!(
             "{} uses NUMA node {}, which this host does not have",
             layout.service, layout.numa_node
         )
     })?;
-    // AI TODO: 这里应该为每一条ensure要求添加一行comment, 简要说下这是在查什么.
+    // Housekeeping must leave at least one CPU for non-hot threads.
     ensure!(
         !layout.housekeeping.is_empty(),
         "{} has an empty housekeeping CPU set",
@@ -321,69 +317,73 @@ pub fn validate_layout(topology: &Topology, layout: &AffinityLayout) -> Result<(
     let service = &layout.service;
     let numa_node = layout.numa_node;
     for cpu in layout.housekeeping.iter() {
+        let cpu_id = cpu.id;
+        // The process must be allowed to run on its housekeeping CPUs.
         ensure!(
             topology.allowed.contains(cpu),
-            "{service}: housekeeping CPU {cpu} is outside the current process's allowed CPU set"
+            "{service}: housekeeping CPU {cpu_id} is outside the current process's allowed CPU set"
         );
+        // Housekeeping CPUs must be on the declared node.
         ensure!(
             node_cpus.contains(cpu),
-            "{service}: housekeeping CPU {cpu} is not on NUMA node {numa_node}"
+            "{service}: housekeeping CPU {cpu_id} is not on NUMA node {numa_node}"
         );
     }
-    let mut role_by_cpu: BTreeMap<CpuId, &HotRole> = BTreeMap::new();
+    let mut role_by_cpu: BTreeMap<CoreId, &HotRole> = BTreeMap::new();
     for role in &layout.hot_roles {
+        let role_cpu = role.cpu.id;
+        // The process must be allowed to run the hot thread there.
         ensure!(
             topology.allowed.contains(role.cpu),
             "{}: {} CPU {} is outside the current process's allowed CPU set",
             layout.service,
             role.name,
-            role.cpu
+            role_cpu
         );
+        // Hot CPUs must also be on the declared node.
         ensure!(
             node_cpus.contains(role.cpu),
             "{}: {} is on CPU {}, which is not on NUMA node {}",
             layout.service,
             role.name,
-            role.cpu,
+            role_cpu,
             layout.numa_node
         );
+        // A hot CPU cannot also be used by the housekeeping threads.
         ensure!(
             !layout.housekeeping.contains(role.cpu),
             "{}: {} is on CPU {}, which is also in housekeeping",
             layout.service,
             role.name,
-            role.cpu
+            role_cpu
         );
         let siblings = topology.siblings(role.cpu).with_context(|| {
             format!(
                 "{}: no sibling topology for {} CPU {}",
-                layout.service, role.name, role.cpu
+                layout.service, role.name, role_cpu
             )
         })?;
         for sibling in siblings.iter() {
+            // Housekeeping must not take the hot CPU's SMT sibling either.
             ensure!(
                 !layout.housekeeping.contains(sibling),
-                "{service}: {role_name} is on CPU {role_cpu}, whose SMT sibling {sibling} is in housekeeping",
+                "{service}: {role_name} is on CPU {role_cpu}, whose SMT sibling {sibling_id} is in housekeeping",
                 role_name = role.name,
-                role_cpu = role.cpu
+                sibling_id = sibling.id
             );
+            // Two hot roles sharing a physical core would compete for it.
             if let Some(other) = role_by_cpu.get(&sibling) {
                 bail!(
                     "{}: {} is on CPU {}, which shares a physical core with {} CPU {}",
                     layout.service,
                     role.name,
-                    role.cpu,
+                    role_cpu,
                     other.name,
-                    other.cpu
+                    other.cpu.id
                 );
             }
         }
-        ensure!(
-            role_by_cpu.insert(role.cpu, role).is_none(),
-            "{}: CPU {} is assigned to more than one hot role",
-            layout.service,
-            role.cpu
-        );
+        role_by_cpu.insert(role.cpu, role);
     }
     Ok(())
 }
@@ -397,6 +397,7 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
     }
     if let Some(first) = layouts.first() {
         for layout in layouts.iter().skip(1) {
+            // Processes that share rings must live on the same NUMA node.
             ensure!(
                 layout.numa_node == first.numa_node,
                 "{} uses NUMA node {} but {} uses NUMA node {}; processes sharing rings must use the same node",
@@ -407,13 +408,14 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
             );
         }
     }
-    let mut owners: BTreeMap<CpuId, (&AffinityLayout, &HotRole)> = BTreeMap::new();
+    let mut owners: BTreeMap<CoreId, (&AffinityLayout, &HotRole)> = BTreeMap::new();
     for layout in layouts {
         for role in &layout.hot_roles {
+            let role_cpu = role.cpu.id;
             let siblings = topology.siblings(role.cpu).with_context(|| {
                 format!(
                     "{}: no sibling topology for {} CPU {}",
-                    layout.service, role.name, role.cpu
+                    layout.service, role.name, role_cpu
                 )
             })?;
             for sibling in siblings.iter() {
@@ -422,10 +424,10 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
                         "{}: {} is on CPU {}, which shares a physical core with {}: {} CPU {}",
                         layout.service,
                         role.name,
-                        role.cpu,
+                        role_cpu,
                         other_layout.service,
                         other_role.name,
-                        other_role.cpu
+                        other_role.cpu.id
                     );
                 }
             }
@@ -436,19 +438,22 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
         let service = &layout.service;
         for owner_layout in layouts {
             for role in &owner_layout.hot_roles {
+                let role_cpu = role.cpu.id;
                 let siblings = topology.siblings(role.cpu).with_context(|| {
                     format!(
                         "{}: no sibling topology for {} CPU {}",
-                        owner_layout.service, role.name, role.cpu
+                        owner_layout.service, role.name, role_cpu
                     )
                 })?;
                 for sibling in siblings.iter() {
+                    // Another process's housekeeping must not occupy a hot CPU's sibling.
                     ensure!(
                         !layout.housekeeping.contains(sibling),
-                        "{service}: housekeeping CPU {sibling} is the SMT sibling of {owner_service}'s {owner_role} CPU {owner_cpu}",
+                        "{service}: housekeeping CPU {sibling_id} is the SMT sibling of {owner_service}'s {owner_role} CPU {owner_cpu}",
                         owner_service = owner_layout.service,
                         owner_role = role.name,
-                        owner_cpu = role.cpu
+                        owner_cpu = role_cpu,
+                        sibling_id = sibling.id
                     );
                 }
             }
@@ -457,43 +462,34 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
     Ok(())
 }
 
+// core_affinity pins the current thread to one core and reports its allowed cores; housekeeping
+// needs a multi-CPU mask applied to every existing thread, which it does not expose.
 #[cfg(target_os = "linux")]
 fn cpu_set_of(cpus: &CpuSet) -> Result<libc::cpu_set_t> {
     let mut set = unsafe { zeroed::<libc::cpu_set_t>() };
     let cpu_count_limit = usize::try_from(libc::CPU_SETSIZE).expect("CPU_SETSIZE is positive");
     for cpu in cpus.iter() {
-        let cpu_index =
-            usize::try_from(cpu.get()).with_context(|| format!("CPU {cpu} is too large"))?;
+        let cpu_id = cpu.id;
+        // libc's CPU_SET has a fixed CPU_SETSIZE capacity.
         ensure!(
-            cpu_index < cpu_count_limit,
-            "CPU {cpu} is at or beyond CPU_SETSIZE ({cpu_count_limit})"
+            cpu_id < cpu_count_limit,
+            "CPU {cpu_id} is at or beyond CPU_SETSIZE ({cpu_count_limit})"
         );
-        unsafe { libc::CPU_SET(cpu_index, &mut set) };
+        unsafe { libc::CPU_SET(cpu_id, &mut set) };
     }
     Ok(set)
 }
 
 #[cfg(target_os = "linux")]
 fn current_thread_cpus() -> Result<CpuSet> {
-    let mut set = unsafe { zeroed::<libc::cpu_set_t>() };
-    let result = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) };
-    if result != 0 {
-        return Err(IoError::last_os_error())
-            .context("failed to read the current thread's CPU affinity");
-    }
-    let cpu_count_limit = usize::try_from(libc::CPU_SETSIZE).expect("CPU_SETSIZE is positive");
-    let mut cpus = BTreeSet::new();
-    for cpu_index in 0..cpu_count_limit {
-        if unsafe { libc::CPU_ISSET(cpu_index, &set) } {
-            let cpu = u32::try_from(cpu_index).expect("a CPU index below CPU_SETSIZE fits u32");
-            cpus.insert(CpuId(cpu));
-        }
-    }
-    Ok(cpus.into_iter().collect())
+    let core_ids =
+        get_core_ids().context("failed to read the current thread's allowed CPU cores")?;
+    Ok(core_ids.into_iter().collect())
 }
 
 #[cfg(target_os = "linux")]
 pub fn apply_housekeeping(cpus: &CpuSet) -> Result<()> {
+    // An empty set would make every thread unschedulable.
     ensure!(!cpus.is_empty(), "the housekeeping CPU set is empty");
     let set = cpu_set_of(cpus)?;
     let task_directory = Path::new("/proc/self/task");
@@ -529,19 +525,16 @@ pub fn apply_housekeeping(_cpus: &CpuSet) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-// AI TODO: 我觉得, 你完全没必要什么都手写, 这个方法, core_affinity crates已经给我们写好了, 为什么不直接调用第三方库的? 那样还省了unsafe
-pub fn pin_current_thread(cpu: CpuId) -> Result<()> {
-    let set = cpu_set_of(&CpuSet::from_iter([cpu]))?;
-    let result = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) };
-    if result == 0 {
-        return Ok(());
+pub fn pin_current_thread(cpu: CoreId) -> Result<()> {
+    if set_for_current(cpu) {
+        Ok(())
+    } else {
+        bail!("failed to pin the current thread to CPU {}", cpu.id)
     }
-    let error = IoError::last_os_error();
-    Err(error).with_context(|| format!("failed to pin the current thread to CPU {cpu}"))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn pin_current_thread(_cpu: CpuId) -> Result<()> {
+pub fn pin_current_thread(_cpu: CoreId) -> Result<()> {
     bail!("CPU affinity is only supported on Linux")
 }
 
@@ -554,8 +547,8 @@ mod tests {
 
     use super::*;
 
-    fn cpu(cpu: u32) -> CpuId {
-        CpuId(cpu)
+    fn cpu(cpu: usize) -> CoreId {
+        CoreId { id: cpu }
     }
 
     fn cpuset(text: &str) -> CpuSet {
@@ -586,7 +579,7 @@ mod tests {
         }
     }
 
-    fn layout(service: &str, hot_cpu: u32, housekeeping: &str) -> AffinityLayout {
+    fn layout(service: &str, hot_cpu: usize, housekeeping: &str) -> AffinityLayout {
         AffinityLayout::new(
             service,
             0,

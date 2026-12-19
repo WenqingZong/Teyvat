@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::Parser;
 use tracing::{error, info, warn};
 
@@ -18,11 +18,10 @@ use strategy::config::StrategyConfig;
 struct Arguments {
     /// The market_data_provider.toml whose affinity is checked.
     #[arg(long, value_name = "PATH")]
-    // AI TODO: 这里, 你可能对需求理解有误, 为什么mdp的config文件是Option可选项? 它(和策略都)应该是必选的
-    market_data_provider: Option<PathBuf>,
+    market_data_provider: PathBuf,
     /// A strategy.toml (latency_analyzer, market_data_recorder, etc.) whose affinity is checked;
     /// repeat for every strategy on the host.
-    #[arg(long = "strategy", value_name = "PATH")]
+    #[arg(long = "strategy", value_name = "PATH", required = true)]
     strategies: Vec<PathBuf>,
 }
 
@@ -39,20 +38,15 @@ fn main() -> ExitCode {
 }
 
 fn validate(arguments: &Arguments) -> Result<()> {
-    ensure!(
-        arguments.market_data_provider.is_some() || !arguments.strategies.is_empty(),
-        "provide --market-data-provider and/or at least one --strategy config"
-    );
     let mut layouts = Vec::new();
-    if let Some(path) = &arguments.market_data_provider {
-        let config = MarketDataProviderConfig::load(path)?;
-        match &config.affinity {
-            Some(affinity) => layouts.push(affinity.layout()),
-            None => warn!(
-                "{} has no [affinity]; the provider's threads are not confined",
-                path.display()
-            ),
-        }
+    let provider_path = &arguments.market_data_provider;
+    let config = MarketDataProviderConfig::load(provider_path)?;
+    match &config.affinity {
+        Some(affinity) => layouts.push(affinity.layout()),
+        None => warn!(
+            "{} has no [affinity]; the provider's threads are not confined",
+            provider_path.display()
+        ),
     }
     for path in &arguments.strategies {
         let config = StrategyConfig::load(path)?;
@@ -74,7 +68,7 @@ fn validate(arguments: &Arguments) -> Result<()> {
         let roles = layout
             .hot_roles
             .iter()
-            .map(|role| format!("{}@{}", role.name, role.cpu))
+            .map(|role| format!("{}@{}", role.name, role.cpu.id))
             .collect::<Vec<_>>();
         let roles = roles.join(", ");
         info!(
@@ -91,11 +85,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_input_config_is_refused() {
-        let arguments = Arguments {
-            market_data_provider: None,
-            strategies: Vec::new(),
-        };
-        assert!(validate(&arguments).is_err());
+    fn provider_and_strategy_arguments_are_required() {
+        assert!(Arguments::try_parse_from(["affinity_validator"]).is_err());
+        assert!(
+            Arguments::try_parse_from([
+                "affinity_validator",
+                "--market-data-provider",
+                "provider.toml"
+            ])
+            .is_err()
+        );
+        assert!(
+            Arguments::try_parse_from(["affinity_validator", "--strategy", "strategy.toml"])
+                .is_err()
+        );
+        assert!(
+            Arguments::try_parse_from([
+                "affinity_validator",
+                "--market-data-provider",
+                "provider.toml",
+                "--strategy",
+                "strategy.toml"
+            ])
+            .is_ok()
+        );
     }
 }

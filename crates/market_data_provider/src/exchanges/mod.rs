@@ -112,10 +112,9 @@ pub(crate) struct ConnectorContext {
     pub(crate) gnosis_client: GnosisClient,
     pub(crate) notifier: Notifier,
     pub(crate) rest_client: RestClient<FixedWindow>,
-    /// The provider's main runtime; non-hot tasks spawned by the exchange workers run there so
-    /// they never occupy a pinned worker's core.
-    // AI TODO: 这里也改成background runtime吧. 其他地方也是这样, 我不再提醒你了, 请你全改掉.
-    pub(crate) background: Handle,
+    /// The provider's background runtime; non-hot tasks spawned by the exchange workers run there
+    /// so they never occupy a pinned worker's core.
+    pub(crate) background_runtime: Handle,
 }
 
 /// Every exchange's REST budgets; the synthetic OKX feed calls no REST.
@@ -233,7 +232,7 @@ pub(crate) mod tests {
             gnosis_client: unreachable_gnosis_client(),
             notifier: Notifier::Log,
             rest_client: RestClient::new(Vec::new()),
-            background: Handle::current(),
+            background_runtime: Handle::current(),
         }
     }
 }
