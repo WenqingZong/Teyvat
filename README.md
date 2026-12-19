@@ -44,6 +44,7 @@
 | `phanes` | 总控：Gnosis 发 key，Celestia 收进程指标和延迟报告 |
 | `market_data_provider` | 交易所行情 → 共享内存 |
 | `latency_analyzer` | 延迟分析策略，测量并上报行情延迟 |
+| `latency_baseline` | 独立直连 Binance 的 BTCUSDT 永续 BBO 延迟基准 |
 | `market_data_recorder` | 行情采集器：把 K 线和收盘后 10 秒的 orderbook 写入 ClickHouse |
 | `examples/` | 冒烟测试工具：`bark_push`、`celestia`（模拟上报） |
 
