@@ -15,8 +15,8 @@ use futures::future::OptionFuture;
 use rust_decimal::Decimal;
 use secrecy::SecretString;
 use strum::EnumCount;
+use tokio::runtime::Handle;
 use tokio::select;
-use tokio::spawn;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -104,6 +104,10 @@ pub(crate) struct BinanceConnector<
     snapshot_sender: UnboundedSender<(Instrument, OrderBookSnapshot)>,
     snapshot_results: UnboundedReceiver<(Instrument, OrderBookSnapshot)>,
     spot_books: HashMap<Instrument, SpotBook>,
+    /// Non-hot work (depth snapshots and phone alerts) is spawned here, on the provider's main
+    /// runtime, never on the pinned exchange worker thread.
+    // AI TODO: 这里, 改名叫background_runtime吧, 这样读起来更好理解.
+    background: Handle,
 }
 
 const ENDPOINT_COUNT: usize = BinanceEndpoint::COUNT;
@@ -280,6 +284,7 @@ where
         alert: Alerter,
         clock: TimeSource,
         snapshot_source: SnapshotsSource,
+        background: Handle,
     ) -> Self {
         info!("BinanceConnector::new is called, demo: {demo}");
         let endpoints = EndpointSet::new(create_websocket, HEARTBEAT);
@@ -297,6 +302,7 @@ where
             snapshot_sender,
             snapshot_results,
             spot_books: HashMap::new(),
+            background,
         }
     }
 
@@ -319,7 +325,8 @@ where
         let source = self.snapshot_source.clone();
         let sender = self.snapshot_sender.clone();
         let alert = self.alert.clone();
-        book.snapshot_task = Some(spawn(fetch_snapshot_until_success(
+        let background = self.background.clone();
+        book.snapshot_task = Some(background.spawn(fetch_snapshot_until_success(
             source, alert, sender, instrument, delay,
         )));
     }
@@ -354,7 +361,8 @@ where
                     &error.to_string(),
                 ) {
                     let alert = self.alert.clone();
-                    spawn(async move {
+                    let background = self.background.clone();
+                    background.spawn(async move {
                         alert.send_alert(&title, &body).await;
                     });
                 }
@@ -1130,6 +1138,7 @@ mod tests {
                 alert.clone(),
                 time_source,
                 snapshots.clone(),
+                Handle::current(),
             );
             Self {
                 demo,
@@ -2218,11 +2227,12 @@ mod tests {
             let context = test_connector_context();
             let mut connector = BinanceConnector::new(
                 demo,
-                |_| TungsteniteClient::default(),
+                |_| TungsteniteClient::with_background(Handle::current()),
                 context.gnosis_client,
                 context.notifier,
                 RealClock,
                 HttpDepthSnapshots::new(demo, context.rest_client),
+                Handle::current(),
             );
             let topics = HashSet::from([
                 perpetual_bbo(),

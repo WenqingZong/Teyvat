@@ -19,6 +19,7 @@ use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use irminsul::{IrminsulClient, IrminsulConfig};
+use layline::affinity::pin_current_thread;
 use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::celestia::client::{ReporterConfig, spawn_reporting};
@@ -115,6 +116,8 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     irminsul_config.validate()?;
     let irminsul_config_path = irminsul_config_path.display();
     info!("loaded {irminsul_config_path}: {irminsul_config:#?}");
+    strategy_config.apply_affinity()?;
+    let poller_cpu = strategy_config.poller_cpu();
     let StrategyConfig {
         strategy_name,
         provider_address,
@@ -122,6 +125,7 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         topics,
         celestia_report_interval_seconds,
         celestia_client_config,
+        affinity: _,
     } = strategy_config;
     let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
     let background = RuntimeBuilder::new_multi_thread()
@@ -169,6 +173,9 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         });
     }
     let mut recorder = Recorder::new(row_sender);
+    if let Some(cpu) = poller_cpu {
+        pin_current_thread(cpu)?;
+    }
     loop {
         while let Ok(histories) = kline_history_receiver.try_recv() {
             recorder.on_kline_history(histories);

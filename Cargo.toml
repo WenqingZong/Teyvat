@@ -40,6 +40,10 @@ layline-testing.workspace = true
 url.workspace = true
 
 [[bin]]
+name = "affinity_validator"
+path = "src/bin/affinity_validator.rs"
+
+[[bin]]
 name = "latency_analyzer"
 path = "src/bin/latency_analyzer.rs"
 

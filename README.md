@@ -45,6 +45,7 @@
 | `market_data_provider` | 交易所行情 → 共享内存 |
 | `latency_analyzer` | 延迟分析策略，测量并上报行情延迟 |
 | `latency_baseline` | 独立直连 Binance 的 BTCUSDT 永续 BBO 延迟基准 |
+| `affinity_validator` | 在目标机器上检查行情服务和策略的 CPU 亲和性配置 |
 | `market_data_recorder` | 行情采集器：把 K 线和收盘后 10 秒的 orderbook 写入 ClickHouse |
 | `examples/` | 冒烟测试工具：`bark_push`、`celestia`（模拟上报） |
 

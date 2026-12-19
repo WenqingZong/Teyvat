@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::latency_bench::LatencyBench;
+use layline::affinity::pin_current_thread;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
@@ -213,6 +214,9 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         !RELEASE_BUILD || data_print_mode == DataPrintMode::Never,
         "a release build reports latency to Celestia, so it refuses to print market data; run a debug build to check the data"
     );
+    let strategy_config = StrategyConfig::load(config_path)?;
+    strategy_config.apply_affinity()?;
+    let poller_cpu = strategy_config.poller_cpu();
     let StrategyConfig {
         strategy_name,
         provider_address,
@@ -220,7 +224,8 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         topics,
         celestia_report_interval_seconds,
         celestia_client_config,
-    } = StrategyConfig::load(config_path)?;
+        affinity: _,
+    } = strategy_config;
     // Phanes' log names the process after the strategy.
     let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
     // The main thread polls the rings; the background runtime does everything else. It lives as
@@ -274,6 +279,9 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     );
     let mut snapshots = DataSnapshots::new(background.handle(), data_print_mode);
     let reader = MarketDataReader::open(&subscriptions)?;
+    if let Some(cpu) = poller_cpu {
+        pin_current_thread(cpu)?;
+    }
     loop {
         reader.poll(&mut |data, received_at_nanoseconds| {
             // The latency is recorded before the snapshot check, so neither the check nor the

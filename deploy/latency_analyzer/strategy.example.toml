@@ -15,6 +15,16 @@ url = "<copied from /etc/market_data_provider/market_data_provider.toml by the i
 client_celestia_private_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
 phanes_celestia_public_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
 
+
+# Optional CPU placement for bare-metal hosts. Leave it out on a VPS. Every strategy and the
+# provider on one host must use the same numa_node and the same housekeeping set; each process
+# needs its own physical core for its hot thread. Check the combined layout before installing
+# with `affinity_validator`.
+# [affinity]
+# numa_node = 0
+# housekeeping = "3-13,31-41"   # every thread not named below; excludes all hot CPUs and SMT siblings
+# poller = 1                     # the main thread that polls this strategy's rings
+
 [topics.Binance]
 AAOI-USDT-PERP = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "K_LINE", "MARK_PRICE", "ORDER_BOOK", "TRADE"]
 AAOI-USDT-SPOT = ["AGGREGATE_TRADE", "BBO", "INDEX_PRICE", "K_LINE", "ORDER_BOOK", "TRADE"]
