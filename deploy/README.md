@@ -211,3 +211,18 @@ deploy/market_data_recorder/market_data_recorder.sh install
 | 看日志 | `journalctl --namespace=market_data_recorder -u market_data_recorder -f` |
 | 彻底删除 | `deploy/market_data_recorder/market_data_recorder.sh uninstall`（ring 文件属于行情服务，保留） |
 | 从零重装 | `deploy/market_data_recorder/market_data_recorder.sh reinstall`（配置恢复为模板） |
+
+## 7. 裸机 CPU 亲和性（可选）
+
+只在裸机上开启；VPS 不写 `[affinity]`，保持默认的睡眠 worker。每台机器上 provider、latency_analyzer 和 market_data_recorder 的 TOML 各自写 `[affinity]`，但要用同一个 `numa_node` 和同一份 `housekeeping`；每个热线程（provider 的交易所 worker、每个策略的 ring poller）各占一个不同的物理核，不能和 SMT 兄弟或 housekeeping 重叠。模板里已有注释掉的示例。
+
+改完配置后先在同一台机器上运行检查，成功再重启服务：
+
+```bash
+cargo run --release --bin affinity_validator -- \
+  --market-data-provider /etc/market_data_provider/market_data_provider.toml \
+  --strategy /etc/latency_analyzer/strategy.toml \
+  --strategy /etc/market_data_recorder/strategy.toml
+```
+
+检查器读的是实际的服务配置（权限 600，含 key），校验单个服务以及组合后的 node、SMT 兄弟和热核冲突，不会改线程亲和性。配置没有 `[affinity]` 的服务只打印一条 warn。服务的启动日志会再校验一次，配置不合法时拒绝启动。provider 的每个被绑定的交易所 worker 会在存在期间忙轮询并占用一个核；没有策略订阅该交易所、worker 退出后这个占用随之消失。规则见 [`architecture/affinity.md`](../architecture/affinity.md)。

@@ -1,16 +1,21 @@
 //! The provider's TOML config, read once at startup; see `deploy/market_data_provider/market_data_provider.example.toml`.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::path::Path;
 
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tracing::info;
 
+use layline::affinity::{
+    AffinityLayout, CoreId, CpuSet, HotRole, NumaId, Topology, apply_housekeeping, validate_layout,
+};
 use layline::bark::BarkConfig;
 use layline::celestia::client::CelestiaClientConfig;
 use layline::gnosis::client::GnosisClientConfig;
 use layline::secrets::read_secret_toml;
+use layline::types::Exchange;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +34,50 @@ pub struct MarketDataProviderConfig {
     pub celestia_client_config: CelestiaClientConfig,
     /// Required by release builds only; debug builds log alerts instead.
     pub(crate) bark: Option<BarkConfig>,
+    /// Optional CPU placement for the worker threads; only bare-metal hosts use it.
+    pub affinity: Option<ProviderAffinity>,
+}
+
+/// The provider's CPU placement: one NUMA node, the CPUs for every thread that is not a pinned
+/// worker, and one CPU per pinned exchange worker.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderAffinity {
+    pub numa_node: NumaId,
+    pub housekeeping: CpuSet,
+    #[serde(default, deserialize_with = "deserialize_exchange_workers")]
+    pub exchange_workers: BTreeMap<Exchange, CoreId>,
+}
+
+/// `CoreId` is not serde-aware, so TOML integers are converted here.
+fn deserialize_exchange_workers<'de, DeserializerType>(
+    deserializer: DeserializerType,
+) -> Result<BTreeMap<Exchange, CoreId>, DeserializerType::Error>
+where
+    DeserializerType: Deserializer<'de>,
+{
+    let workers = BTreeMap::<Exchange, usize>::deserialize(deserializer)?;
+    Ok(workers
+        .into_iter()
+        .map(|(exchange, cpu)| (exchange, CoreId { id: cpu }))
+        .collect())
+}
+
+impl ProviderAffinity {
+    /// The layout used for validation and for the affinity validator's report.
+    pub fn layout(&self) -> AffinityLayout {
+        let hot_roles = self
+            .exchange_workers
+            .iter()
+            .map(|(exchange, cpu)| HotRole::new(&format!("{exchange} worker"), *cpu))
+            .collect();
+        AffinityLayout::new(
+            "market_data_provider",
+            self.numa_node,
+            self.housekeeping.clone(),
+            hot_roles,
+        )
+    }
 }
 
 impl MarketDataProviderConfig {
@@ -43,6 +92,18 @@ impl MarketDataProviderConfig {
         let path = path.display();
         info!("loaded {path}: {config:#?}");
         Ok(config)
+    }
+
+    /// Validates the configured affinity against this host and confines all existing threads to
+    /// its housekeeping set. Threads created later inherit that set; the exchange workers narrow
+    /// themselves to their pinned CPU.
+    pub fn apply_affinity(&self) -> Result<()> {
+        let Some(affinity) = &self.affinity else {
+            return Ok(());
+        };
+        let topology = Topology::host()?;
+        validate_layout(&topology, &affinity.layout())?;
+        apply_housekeeping(&affinity.housekeeping)
     }
 }
 
@@ -125,6 +186,7 @@ mod tests {
             encryption_key: SecretBox<str>([REDACTED]),
         },
     ),
+    affinity: None,
 }"#;
         assert_eq!(expected, format!("{config:#?}"));
     }
@@ -155,6 +217,38 @@ mod tests {
             "phanes_gnosis_public_key = \"short\"",
         );
         assert!(fixture.load(&text).is_err());
+    }
+
+    #[test]
+    fn affinity_is_parsed_with_typed_exchange_roles() {
+        let fixture = ConfigFixture::new();
+        let text = format!(
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3,10-11\"\n\n[affinity.exchange_workers]\nBinance = 0\n",
+            fixture.valid_text()
+        );
+        let config = fixture.load(&text).expect("the affinity config is valid");
+        let affinity = config.affinity.expect("the affinity table is parsed");
+        assert_eq!(0, affinity.numa_node);
+        assert_eq!("2-3,10-11", affinity.housekeeping.to_string());
+        assert_eq!(
+            Some(0),
+            affinity
+                .exchange_workers
+                .get(&Exchange::Binance)
+                .map(|cpu| cpu.id)
+        );
+        let layout = affinity.layout();
+        assert_eq!(1, layout.hot_roles.len());
+        assert_eq!("Binance worker", layout.hot_roles[0].name);
+        assert_eq!(0, layout.hot_roles[0].cpu.id);
+        assert!(
+            fixture
+                .load(&format!(
+                    "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"0\"\nunknown = 1\n",
+                    fixture.valid_text()
+                ))
+                .is_err()
+        );
     }
 
     #[test]

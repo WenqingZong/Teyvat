@@ -19,6 +19,7 @@ use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use irminsul::{IrminsulClient, IrminsulConfig};
+use layline::affinity::pin_current_thread;
 use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::celestia::client::{ReporterConfig, spawn_reporting};
@@ -115,6 +116,8 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     irminsul_config.validate()?;
     let irminsul_config_path = irminsul_config_path.display();
     info!("loaded {irminsul_config_path}: {irminsul_config:#?}");
+    strategy_config.apply_affinity()?;
+    let poller_cpu = strategy_config.poller_cpu();
     let StrategyConfig {
         strategy_name,
         provider_address,
@@ -122,9 +125,10 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         topics,
         celestia_report_interval_seconds,
         celestia_client_config,
+        affinity: _,
     } = strategy_config;
     let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
-    let background = RuntimeBuilder::new_multi_thread()
+    let background_runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(BACKGROUND_WORKER_THREADS)
         .thread_name(BACKGROUND_THREAD_NAME)
         .enable_all()
@@ -132,13 +136,20 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     let reporting_interval = Duration::from_secs(celestia_report_interval_seconds.get());
     // The recorder reports process metrics to Phanes in every build; the reporter stops the
     // process on SIGINT or SIGTERM after telling Phanes why.
-    let (_, reporter) = spawn_reporting(background.handle(), reporter_config, reporting_interval);
-    background.spawn(async {
+    let (_, reporter) = spawn_reporting(
+        background_runtime.handle(),
+        reporter_config,
+        reporting_interval,
+    );
+    background_runtime.spawn(async {
         reporter.await.expect("a panic exits through the hook");
         info!("shutting down");
         flush_logs_and_exit(SUCCESS_EXIT_CODE);
     });
-    let row_sender = start_writer(background.handle(), IrminsulClient::new(&irminsul_config));
+    let row_sender = start_writer(
+        background_runtime.handle(),
+        IrminsulClient::new(&irminsul_config),
+    );
     let kline_instruments: HashSet<Instrument> = topics
         .iter()
         .filter(|topic| topic.market_data_type == MarketDataType::Kline)
@@ -147,10 +158,10 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     let provider_session =
         ProviderSession::new(provider_address, strategy_name, demo, topics.into())?;
     let instrument_rules = provider_session.instrument_rules();
-    let subscriptions = background.block_on(provider_session.subscribe())?;
+    let subscriptions = background_runtime.block_on(provider_session.subscribe())?;
     let instrument_count = instrument_rules.borrow().len();
     info!("received instrument rules for {instrument_count} instruments");
-    background.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
+    background_runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
     // Open the reader before requesting history: this positions it before the history request, so
     // a bar that closes before the reader opens is still in the REST answer, and one that closes
     // afterwards is either in the ring or in both and gets deduplicated.
@@ -160,7 +171,7 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         let kline_history_client = KlineHistoryClient::new(provider_address, demo)?;
         let kline_history_instrument_count = kline_instruments.len();
         info!("fetching k line history for {kline_history_instrument_count} instruments");
-        background.spawn(async move {
+        background_runtime.spawn(async move {
             let histories = kline_history_client
                 .fetch(&kline_instruments)
                 .await
@@ -169,6 +180,9 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         });
     }
     let mut recorder = Recorder::new(row_sender);
+    if let Some(cpu) = poller_cpu {
+        pin_current_thread(cpu)?;
+    }
     loop {
         while let Ok(histories) = kline_history_receiver.try_recv() {
             recorder.on_kline_history(histories);

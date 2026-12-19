@@ -28,3 +28,14 @@ phanes_celestia_public_key = "<base64 Celestia public key of Phanes, printed by 
 [bark]
 device_key = "<fill me>"
 encryption_key = "<fill me: 32 characters, set AES-256-CBC in the Bark app>"
+
+# Optional CPU placement for bare-metal hosts. Leave it out on a VPS: the host scheduling there
+# makes a pinned busy-loop worker pointless. All services sharing rings must use the same
+# numa_node and the same housekeeping set, and their hot CPUs must not overlap. Check the
+# combined layout before installing with `affinity_validator`.
+# [affinity]
+# numa_node = 0
+# housekeeping = "3-13,31-41"   # every thread not named below; excludes all hot CPUs and SMT siblings
+#
+# [affinity.exchange_workers]
+# Binance = 0                    # pinned to this CPU and kept busy while the worker exists

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use secrecy::{ExposeSecret, SecretString};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
+use tokio::runtime::Handle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -47,13 +48,22 @@ struct ActiveConnection {
     times: Arc<TransportTimes>,
 }
 
-#[derive(Default)]
 pub(crate) struct TungsteniteClient {
     /// Set while connected.
     connection: Option<ActiveConnection>,
+    /// The provider's background runtime. Hostnames are resolved there so the blocking DNS lookup
+    /// and its thread stay off the pinned exchange worker thread.
+    background_runtime: Handle,
 }
 
 impl TungsteniteClient {
+    pub(crate) fn with_background_runtime(background_runtime: Handle) -> Self {
+        Self {
+            connection: None,
+            background_runtime,
+        }
+    }
+
     fn connection(&mut self) -> Result<&mut ActiveConnection> {
         self.connection.as_mut().context("not connected")
     }
@@ -83,7 +93,18 @@ impl WebSocketClient for TungsteniteClient {
                 _ => bail!("unsupported websocket url {url}"),
             },
         };
-        let tcp_stream = TcpStream::connect((host.as_str(), port))
+        // Resolve on the background runtime: Tokio creates the blocking DNS thread from this caller,
+        // so doing it on the pinned worker would give that thread the worker's hot CPU.
+        let lookup_task = self.background_runtime.spawn(async move {
+            lookup_host((host, port))
+                .await
+                .map(|addresses| addresses.collect::<Vec<_>>())
+        });
+        let addresses = lookup_task
+            .await
+            .with_context(|| format!("the host lookup task for {url} failed"))?
+            .with_context(|| format!("failed to resolve {url}"))?;
+        let tcp_stream = TcpStream::connect(addresses.as_slice())
             .await
             .with_context(|| format!("failed to connect to {url}"))?;
         let times = Arc::new(TransportTimes::default());
@@ -193,7 +214,7 @@ mod tests {
             name: HEADER_NAME,
             value: SecretString::from("dummy-api-key"),
         };
-        let mut client = TungsteniteClient::default();
+        let mut client = TungsteniteClient::with_background_runtime(Handle::current());
         client
             .connect(&url, Some(api_key))
             .await
@@ -248,7 +269,7 @@ mod tests {
             .local_addr()
             .expect("a bound listener has an address");
         drop(listener);
-        let mut client = TungsteniteClient::default();
+        let mut client = TungsteniteClient::with_background_runtime(Handle::current());
         assert!(
             client
                 .connect(&format!("ws://{address}"), None)

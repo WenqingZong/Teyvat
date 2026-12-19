@@ -6,9 +6,12 @@ use std::num::NonZeroU64;
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tracing::info;
 
+use layline::affinity::{
+    AffinityLayout, CoreId, CpuSet, HotRole, NumaId, Topology, apply_housekeeping, validate_layout,
+};
 use layline::celestia::client::CelestiaClientConfig;
 use layline::provider_api::SortedTopics;
 use layline::secrets::read_secret_toml;
@@ -32,6 +35,46 @@ pub struct StrategyConfig {
     /// Where the process metrics go: this machine's Celestia key, the same as the provider's.
     #[serde(rename = "celestia_client")]
     pub celestia_client_config: CelestiaClientConfig,
+    /// Optional CPU placement for the ring-polling thread; only bare-metal hosts use it.
+    pub affinity: Option<StrategyAffinity>,
+}
+
+/// The strategy's CPU placement: one NUMA node, a CPU set for every non-hot thread, and the CPU
+/// the ring-polling main thread owns.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyAffinity {
+    pub numa_node: NumaId,
+    pub housekeeping: CpuSet,
+    #[serde(default, deserialize_with = "deserialize_poller")]
+    pub poller: Option<CoreId>,
+}
+
+/// `CoreId` is not serde-aware, so TOML integers are converted here.
+fn deserialize_poller<'de, DeserializerType>(
+    deserializer: DeserializerType,
+) -> Result<Option<CoreId>, DeserializerType::Error>
+where
+    DeserializerType: Deserializer<'de>,
+{
+    let poller = Option::<usize>::deserialize(deserializer)?;
+    Ok(poller.map(|cpu| CoreId { id: cpu }))
+}
+
+impl StrategyAffinity {
+    /// The layout used for validation and for the affinity validator's report.
+    pub fn layout(&self, service: &str) -> AffinityLayout {
+        let hot_roles = self
+            .poller
+            .map(|cpu| vec![HotRole::new("poller", cpu)])
+            .unwrap_or_default();
+        AffinityLayout::new(
+            service,
+            self.numa_node,
+            self.housekeeping.clone(),
+            hot_roles,
+        )
+    }
 }
 
 impl StrategyConfig {
@@ -55,6 +98,23 @@ impl StrategyConfig {
         let path = path.display();
         info!("loaded {path}: {config:#?}");
         Ok(config)
+    }
+
+    /// Validates the configured affinity against this host and confines all existing threads to
+    /// its housekeeping set. Once the background runtime has been created, the caller narrows the
+    /// main thread to [`StrategyConfig::poller_cpu`].
+    pub fn apply_affinity(&self) -> Result<()> {
+        let Some(affinity) = &self.affinity else {
+            return Ok(());
+        };
+        let topology = Topology::host()?;
+        validate_layout(&topology, &affinity.layout(&self.strategy_name))?;
+        apply_housekeeping(&affinity.housekeeping)
+    }
+
+    /// The CPU for the ring-polling main thread, when the config pins it.
+    pub fn poller_cpu(&self) -> Option<CoreId> {
+        self.affinity.as_ref().and_then(|affinity| affinity.poller)
     }
 }
 
@@ -137,8 +197,25 @@ ETH-USDC-PERP = ["TRADE"]
         client_celestia_private_key: SecretBox<[u8; 32]>([REDACTED]),
         phanes_celestia_public_key: SecretBox<[u8; 32]>([REDACTED]),
     },
+    affinity: None,
 }"#;
         assert_eq!(expected, format!("{config:#?}"));
+    }
+
+    #[test]
+    fn affinity_is_parsed_with_a_pinned_poller() {
+        let config = load(&format!(
+            "{MINIMAL_CONFIG}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3,10-11\"\npoller = 1\n"
+        ))
+        .expect("the affinity config is valid");
+        assert_eq!(Some(1), config.poller_cpu().map(|cpu| cpu.id));
+        let affinity = config.affinity.expect("the affinity table is parsed");
+        assert_eq!(0, affinity.numa_node);
+        assert_eq!("2-3,10-11", affinity.housekeeping.to_string());
+        let layout = affinity.layout("test_strategy");
+        assert_eq!(1, layout.hot_roles.len());
+        assert_eq!("poller", layout.hot_roles[0].name);
+        assert_eq!(1, layout.hot_roles[0].cpu.id);
     }
 
     #[test]

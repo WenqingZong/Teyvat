@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::Mutex;
 use tokio::time::interval;
@@ -54,14 +55,20 @@ pub async fn serve(
     lease_duration: Duration,
 ) -> Result<()> {
     let rest = RestClient::new(rest_budgets());
+    let worker_cpus = config
+        .affinity
+        .as_ref()
+        .map(|affinity| affinity.exchange_workers.clone())
+        .unwrap_or_default();
     let context = ConnectorContext {
         gnosis_client: GnosisClient::new(config.gnosis_client_config)?,
         notifier: Notifier::new(RELEASE_BUILD, config.bark)?,
         rest_client: rest.clone(),
+        background_runtime: Handle::current(),
     };
     create_dir_all(&root_directory)
         .with_context(|| format!("failed to create {}", root_directory.display()))?;
-    let router = ExchangeRouter::new(&root_directory, config.demo, context);
+    let router = ExchangeRouter::new(&root_directory, config.demo, context, worker_cpus);
     let coordinator = Arc::new(Mutex::new(Coordinator::new(router, lease_duration)));
     select! {
         serve_result = http::serve(listener, coordinator.clone(), config.demo, rest) => serve_result,

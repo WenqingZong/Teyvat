@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -9,6 +9,7 @@ use super::websocket::TungsteniteClient;
 use super::worker::{WorkerHandle, failed_reply, spawn_worker};
 use super::{BinanceConnector, ConnectorContext, OkxConnector};
 use crate::utils::RealClock;
+use layline::affinity::CoreId;
 use layline::types::{Exchange, StrategyName, Topic};
 
 /// Routes each topic to the worker of its exchange. A worker starts with its first topic and stops with its last.
@@ -16,16 +17,24 @@ pub(crate) struct ExchangeRouter {
     root_directory: PathBuf,
     demo: bool,
     context: ConnectorContext,
+    /// Exchange -> the CPU its worker is pinned to; workers without an entry are not pinned.
+    worker_cpus: BTreeMap<Exchange, CoreId>,
     workers: HashMap<Exchange, WorkerHandle>,
 }
 
 impl ExchangeRouter {
     /// `demo` selects the venues' demo-trading data for every worker this router starts.
-    pub(crate) fn new(root_directory: &Path, demo: bool, context: ConnectorContext) -> Self {
+    pub(crate) fn new(
+        root_directory: &Path,
+        demo: bool,
+        context: ConnectorContext,
+        worker_cpus: BTreeMap<Exchange, CoreId>,
+    ) -> Self {
         Self {
             root_directory: root_directory.to_owned(),
             demo,
             context,
+            worker_cpus,
             workers: HashMap::new(),
         }
     }
@@ -76,7 +85,14 @@ impl ExchangeRouter {
             .get(&exchange)
             .is_some_and(|worker| !worker.has_stopped());
         if !running {
-            match spawn_exchange_worker(exchange, &self.root_directory, self.demo, &self.context) {
+            let pinned_cpu = self.worker_cpus.get(&exchange).copied();
+            match spawn_exchange_worker(
+                exchange,
+                &self.root_directory,
+                self.demo,
+                &self.context,
+                pinned_cpu,
+            ) {
                 Ok(worker) => {
                     self.workers.insert(exchange, worker);
                 }
@@ -96,22 +112,29 @@ fn spawn_exchange_worker(
     root_directory: &Path,
     demo: bool,
     context: &ConnectorContext,
+    pinned_cpu: Option<CoreId>,
 ) -> Result<WorkerHandle> {
     match exchange {
         Exchange::Binance => {
             let context = context.clone();
-            spawn_worker(root_directory, demo, move || {
+            spawn_worker(root_directory, demo, pinned_cpu, move || {
+                let background_runtime = context.background_runtime.clone();
                 BinanceConnector::new(
                     demo,
-                    |_| TungsteniteClient::default(),
+                    |_| {
+                        TungsteniteClient::with_background_runtime(
+                            context.background_runtime.clone(),
+                        )
+                    },
                     context.gnosis_client,
                     context.notifier,
                     RealClock,
                     HttpDepthSnapshots::new(demo, context.rest_client),
+                    background_runtime,
                 )
             })
         }
-        Exchange::Okx => spawn_worker(root_directory, demo, OkxConnector::new),
+        Exchange::Okx => spawn_worker(root_directory, demo, pinned_cpu, OkxConnector::new),
     }
 }
 
@@ -196,7 +219,12 @@ mod tests {
     async fn router_answers_every_topic() {
         let strategy_name = StrategyName::from(STRATEGY_NAME);
         let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let mut router = ExchangeRouter::new(directory.path(), false, test_connector_context());
+        let mut router = ExchangeRouter::new(
+            directory.path(),
+            false,
+            test_connector_context(),
+            BTreeMap::new(),
+        );
         let topics = HashSet::from([
             topic(Exchange::Okx, MarketDataType::Bbo),
             topic(Exchange::Okx, MarketDataType::Trade),
@@ -224,7 +252,12 @@ mod tests {
     async fn workers_start_on_demand_and_stop_when_idle() {
         let strategy_name = StrategyName::from(STRATEGY_NAME);
         let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let mut router = ExchangeRouter::new(directory.path(), false, test_connector_context());
+        let mut router = ExchangeRouter::new(
+            directory.path(),
+            false,
+            test_connector_context(),
+            BTreeMap::new(),
+        );
         assert!(running_exchanges(&router).is_empty());
 
         let okx_bbo = HashSet::from([topic(Exchange::Okx, MarketDataType::Bbo)]);
@@ -267,7 +300,12 @@ mod tests {
     async fn stopped_worker_is_replaced_and_sent_the_held_topics() {
         let strategy_name = StrategyName::from(STRATEGY_NAME);
         let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let mut router = ExchangeRouter::new(directory.path(), false, test_connector_context());
+        let mut router = ExchangeRouter::new(
+            directory.path(),
+            false,
+            test_connector_context(),
+            BTreeMap::new(),
+        );
         router
             .workers
             .insert(Exchange::Okx, stopped_worker(Exchange::Okx));

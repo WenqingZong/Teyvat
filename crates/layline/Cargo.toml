@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 aes.workspace = true
 anyhow.workspace = true
+core_affinity.workspace = true
 base64.workspace = true
 bcast.workspace = true
 cbc.workspace = true
@@ -46,6 +47,7 @@ workspace = true
 # `/proc` parsing and netlink `sock_diag` are Linux-only: `procfs` refuses every other target in
 # its build script, and the netlink crates need Linux `libc` symbols.
 [target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 netlink-packet-core.workspace = true
 netlink-packet-sock-diag.workspace = true
 netlink-sys.workspace = true

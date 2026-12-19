@@ -7,12 +7,15 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::select;
+use tokio::spawn;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
+use tokio::task::yield_now;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
 use super::ExchangeConnector;
+use layline::affinity::{CoreId, pin_current_thread};
 use layline::shared_memory::{MarketDataWriter, SerializedMarketData};
 use layline::types::{Exchange, MarketData, RingKey, StrategyName, Topic};
 
@@ -39,6 +42,18 @@ pub(super) fn failed_reply(topics: &HashSet<Topic>, reason: &str) -> WorkerReply
 }
 
 const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+/// A pinned worker must not park its runtime: the I/O driver is polled after every yielded task,
+/// so an always-ready task keeps the worker's socket reads off the idle-CPU wake path.
+const BUSY_POLL_EVENT_INTERVAL: u32 = 1;
+
+/// Keeps a pinned worker's current-thread runtime from parking. The task is always ready, so the
+/// runtime continuously polls its I/O driver and the worker thread stays at 100% CPU while the
+/// worker exists.
+async fn keep_worker_awake() {
+    loop {
+        yield_now().await;
+    }
+}
 
 /// Thread-safe entry point to one exchange worker; dropping it stops the worker.
 pub(crate) struct WorkerHandle {
@@ -92,15 +107,30 @@ impl WorkerHandle {
 pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     root_directory: &Path,
     demo: bool,
+    pinned_cpu: Option<CoreId>,
     new_connector: impl FnOnce() -> Connector + Send + 'static,
 ) -> Result<WorkerHandle> {
-    let runtime = RuntimeBuilder::new_current_thread().enable_all().build()?;
+    let busy_poll = pinned_cpu.is_some();
+    let mut runtime_builder = RuntimeBuilder::new_current_thread();
+    runtime_builder.enable_all();
+    if busy_poll {
+        runtime_builder.event_interval(BUSY_POLL_EVENT_INTERVAL);
+    }
+    let runtime = runtime_builder.build()?;
     let (commands, receiver) = unbounded_channel();
     let root_directory = root_directory.to_owned();
     thread::Builder::new()
         .name(format!("{}-worker", Connector::EXCHANGE))
         .spawn(move || {
-            runtime.block_on(run_worker(root_directory, new_connector, receiver));
+            if let Some(cpu) = pinned_cpu {
+                pin_current_thread(cpu).expect("the affinity config was validated at startup");
+            }
+            runtime.block_on(async {
+                if busy_poll {
+                    spawn(keep_worker_awake());
+                }
+                run_worker(root_directory, new_connector, receiver).await;
+            });
             info!("{} worker stopped", Connector::EXCHANGE);
         })?;
     let exchange = Connector::EXCHANGE;
@@ -368,7 +398,7 @@ pub(super) mod tests {
         root_directory: &Path,
         new_connector: impl FnOnce() -> Connector + Send + 'static,
     ) -> WorkerHandle {
-        spawn_worker(root_directory, false, new_connector)
+        spawn_worker(root_directory, false, None, new_connector)
             .expect("spawning a worker is expected to not fail")
     }
 

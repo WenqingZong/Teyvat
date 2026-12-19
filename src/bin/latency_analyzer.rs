@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::latency_bench::LatencyBench;
+use layline::affinity::pin_current_thread;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
@@ -213,6 +214,9 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         !RELEASE_BUILD || data_print_mode == DataPrintMode::Never,
         "a release build reports latency to Celestia, so it refuses to print market data; run a debug build to check the data"
     );
+    let strategy_config = StrategyConfig::load(config_path)?;
+    strategy_config.apply_affinity()?;
+    let poller_cpu = strategy_config.poller_cpu();
     let StrategyConfig {
         strategy_name,
         provider_address,
@@ -220,12 +224,13 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         topics,
         celestia_report_interval_seconds,
         celestia_client_config,
-    } = StrategyConfig::load(config_path)?;
+        affinity: _,
+    } = strategy_config;
     // Phanes' log names the process after the strategy.
     let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
     // The main thread polls the rings; the background runtime does everything else. It lives as
     // long as `run`, which returns only on a fatal error.
-    let background = RuntimeBuilder::new_multi_thread()
+    let background_runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(BACKGROUND_WORKER_THREADS)
         .thread_name(BACKGROUND_THREAD_NAME)
         .enable_all()
@@ -235,11 +240,14 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     // are the ones compared across machines. A debug build reports nothing, because its numbers
     // must never reach the data being compared; it prints instead.
     let sample_sender_option = if RELEASE_BUILD {
-        let (sample_sender, reporter) =
-            spawn_reporting(background.handle(), reporter_config, reporting_interval);
+        let (sample_sender, reporter) = spawn_reporting(
+            background_runtime.handle(),
+            reporter_config,
+            reporting_interval,
+        );
         // The reporter stops on SIGINT or SIGTERM after telling Phanes why; the strategy stops with
         // it, from here because the main thread never leaves the ring loop.
-        background.spawn(async {
+        background_runtime.spawn(async {
             reporter.await.expect("a panic exits through the hook");
             info!("shutting down");
             flush_logs_and_exit(SUCCESS_EXIT_CODE);
@@ -247,13 +255,13 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         Some(sample_sender)
     } else {
         let process_metrics_sender_option: Option<Sender<ProcessMetrics>> = None;
-        background.spawn(run_process_monitor(
+        background_runtime.spawn(run_process_monitor(
             reporting_interval,
             process_metrics_sender_option,
         ));
         // Nothing else would stop a debug run, and a signal ending it must flush the log lines it
         // buffered until now.
-        background.spawn(async {
+        background_runtime.spawn(async {
             let signal = shutdown_signal().await;
             info!("received {signal}, shutting down");
             flush_logs_and_exit(SUCCESS_EXIT_CODE);
@@ -263,17 +271,20 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     let provider_session =
         ProviderSession::new(provider_address, strategy_name, demo, topics.into())?;
     let instrument_rules = provider_session.instrument_rules();
-    let subscriptions = background.block_on(provider_session.subscribe())?;
+    let subscriptions = background_runtime.block_on(provider_session.subscribe())?;
     let initial_instrument_count = instrument_rules.borrow().len();
     info!("received instrument rules for {initial_instrument_count} instruments");
-    background.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
+    background_runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
     let mut strategy = LatencyBench::new(
         reporting_interval,
-        background.handle(),
+        background_runtime.handle(),
         sample_sender_option,
     );
-    let mut snapshots = DataSnapshots::new(background.handle(), data_print_mode);
+    let mut snapshots = DataSnapshots::new(background_runtime.handle(), data_print_mode);
     let reader = MarketDataReader::open(&subscriptions)?;
+    if let Some(cpu) = poller_cpu {
+        pin_current_thread(cpu)?;
+    }
     loop {
         reader.poll(&mut |data, received_at_nanoseconds| {
             // The latency is recorded before the snapshot check, so neither the check nor the

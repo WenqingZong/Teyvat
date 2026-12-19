@@ -31,8 +31,7 @@ struct Arguments {
     config: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let arguments = Arguments::parse();
     *LOG_GUARD
         .lock()
@@ -42,6 +41,14 @@ async fn main() -> ExitCode {
     info!("{build_profile} build of commit {GIT_COMMIT_HASH}");
     let config =
         MarketDataProviderConfig::load(&arguments.config).unwrap_or_else(|error| fatal(error));
+    // Apply the default housekeeping affinity before `#[tokio::main]` creates its workers, so
+    // they inherit it. The logger thread, created before the config was read, is moved here.
+    config.apply_affinity().unwrap_or_else(|error| fatal(error));
+    run_provider(config)
+}
+
+#[tokio::main]
+async fn run_provider(config: MarketDataProviderConfig) -> ExitCode {
     let reporter_config = ReporterConfig::new(
         config.celestia_client_config.clone(),
         PROCESS_NAME.to_owned(),
