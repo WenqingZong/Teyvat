@@ -7,7 +7,7 @@ mod spot_depth;
 mod venue_stream;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::pending;
+use std::future::{pending, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Error, Result, anyhow, bail};
@@ -104,6 +104,9 @@ pub(crate) struct BinanceConnector<
     snapshot_sender: UnboundedSender<(Instrument, OrderBookSnapshot)>,
     snapshot_results: UnboundedReceiver<(Instrument, OrderBookSnapshot)>,
     spot_books: HashMap<Instrument, SpotBook>,
+    /// The endpoint that last produced a frame. A burst is usually delivered by one socket, so
+    /// trying this endpoint first avoids polling every other connection once per message.
+    preferred_endpoint: Option<BinanceEndpoint>,
     /// Non-hot work (depth snapshots and phone alerts) is spawned here, on the provider's
     /// background runtime, never on the pinned exchange worker thread.
     background_runtime: Handle,
@@ -208,6 +211,8 @@ where
 
     /// Cancel-safe, as the trait requires: reads are, and an interrupted restore is simply retried.
     /// Allocation-free per message: a fixed `select!` over the endpoints, no boxed futures.
+    /// The endpoint that last produced a frame is tried first without waiting, so a burst does
+    /// not poll every other connection once per message.
     async fn next_event(&mut self) -> MarketData {
         loop {
             if let Some(market_data) = self.pending.pop_front() {
@@ -216,6 +221,9 @@ where
             let next_restore_at_option = self.endpoint_set.next_restore_at();
             if next_restore_at_option.is_some_and(|scheduled_at| scheduled_at <= Instant::now()) {
                 self.restore_due_endpoints().await;
+                continue;
+            }
+            if self.try_handle_preferred().await {
                 continue;
             }
             let clock = &self.clock;
@@ -247,17 +255,8 @@ where
                 Some(()) = OptionFuture::from(next_restore_at_option.map(sleep_until)) => continue,
                 else => pending().await,
             };
-            match message_result {
-                Ok(received) => match self.handle_frame(endpoint, received) {
-                    FrameOutcome::Response(response) => log_stray_response(endpoint, &response),
-                    FrameOutcome::Reconnect => {
-                        self.endpoint_state_mut(endpoint).connection.close().await;
-                        self.lost(endpoint, &anyhow!("venue asked to reconnect"));
-                    }
-                    FrameOutcome::None => {}
-                },
-                Err(error) => self.lost(endpoint, &error),
-            }
+            self.preferred_endpoint = Some(endpoint);
+            self.handle_received(endpoint, message_result).await;
         }
     }
 
@@ -301,6 +300,7 @@ where
             snapshot_sender,
             snapshot_results,
             spot_books: HashMap::new(),
+            preferred_endpoint: None,
             background_runtime,
         }
     }
@@ -656,6 +656,49 @@ where
                 }
                 FrameOutcome::None => {}
             }
+        }
+    }
+
+    /// Tries the endpoint that last produced a frame without waiting, and handles one message if
+    /// one is ready. Returns whether it handled a message.
+    async fn try_handle_preferred(&mut self) -> bool {
+        let Some(endpoint) = self.preferred_endpoint else {
+            return false;
+        };
+        let clock = &self.clock;
+        let message_result = {
+            let state = self.endpoint_set.state_mut(endpoint);
+            if !state.connection.is_connected() {
+                return false;
+            }
+            // `ready(())` makes this a poll without waiting: if no complete frame is buffered,
+            // return false and let `next_event` wait on every endpoint.
+            select! {
+                biased;
+                message_result = state.connection.next_message(clock) => message_result,
+                () = ready(()) => return false,
+            }
+        };
+        self.handle_received(endpoint, message_result).await;
+        true
+    }
+
+    /// Handles the result of reading one message: parses it, or reconnects a lost endpoint.
+    async fn handle_received(
+        &mut self,
+        endpoint: BinanceEndpoint,
+        message_result: Result<ReceivedMessage>,
+    ) {
+        match message_result {
+            Ok(received) => match self.handle_frame(endpoint, received) {
+                FrameOutcome::Response(response) => log_stray_response(endpoint, &response),
+                FrameOutcome::Reconnect => {
+                    self.endpoint_state_mut(endpoint).connection.close().await;
+                    self.lost(endpoint, &anyhow!("venue asked to reconnect"));
+                }
+                FrameOutcome::None => {}
+            },
+            Err(error) => self.lost(endpoint, &error),
         }
     }
 
@@ -2048,6 +2091,28 @@ mod tests {
 
         let produced = fixture.run_for(MILLISECOND).await;
         assert_eq!(vec![perpetual_bbo()], topics_of(&produced));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_preferred_endpoint_still_serves_the_other_endpoint() {
+        let mut fixture = BinanceFixture::new(false);
+        fixture.subscribe(&[spot_bbo(), perpetual_bbo()]).await;
+        let mut spot = fixture.expect_spot();
+        let mut futures = fixture.expect_futures();
+        expect_request(&mut spot, SUBSCRIBE, &["btcusdt@bestBidAsk"]);
+        expect_request(&mut futures, SUBSCRIBE, &["btcusdt@bookTicker"]);
+        spot.send(Message::binary(encode_best_bid_ask(
+            "BTCUSDT",
+            1_792_881_786_559_123,
+            5,
+        )));
+        futures.send(book_ticker("btcusdt@bookTicker", 7));
+
+        let produced_topics = topics_of(&fixture.run_for(MILLISECOND).await);
+
+        assert_eq!(2, produced_topics.len());
+        assert!(produced_topics.contains(&spot_bbo()));
+        assert!(produced_topics.contains(&perpetual_bbo()));
     }
 
     #[tokio::test(start_paused = true)]
