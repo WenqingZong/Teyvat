@@ -6,7 +6,7 @@
 |---|---|
 | [`celestia.md`](celestia.md) | 进程监控：磁盘 spool、限速补发、阈值告警（入库、看板和心跳已实现） |
 | [`database.md`](database.md) | 数据库：ClickHouse 表设计、回测数据读取、研究行情采集 |
-| [`latency.md`](latency.md) | 延迟：ring 预映射、裸机热核内核隔离、现货 trades 整帧发布等提速方向（换机后需在新机重测） |
+| [`latency.md`](latency.md) | 延迟：ring 预映射、生产裸机内核隔离、现货 trades 整帧发布等提速方向（换机后需在新机重测） |
 | [`market_data_provider.md`](market_data_provider.md) | 行情服务：Coindesk 检查、订阅持久化、OKX、替换 bcast（长远） |
 | [`kline.md`](kline.md) | 策略侧 K 线 buffer（provider 侧订阅、实时 ring 和 `/k_line_history` 已实现） |
 

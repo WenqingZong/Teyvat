@@ -10,6 +10,7 @@
 | [`affinity.md`](affinity.md) | CPU 亲和性、忙轮询、NUMA 放置和 `affinity_validator` |
 | [`latency_analyzer.md`](latency_analyzer.md) | 占位策略和延迟测试 |
 | [`latency_baseline.md`](latency_baseline.md) | 独立直连 Binance 的 BTC BBO 延迟基准，用来对比 provider 的额外开销 |
+| [`latency_progress.md`](latency_progress.md) | 开发机上的延迟优化记录：测试平台、三阶段结果、限制和下一步 |
 | [`market_data_recorder.md`](market_data_recorder.md) | 行情采集器：K 线和收盘后 10 秒的 orderbook 写 ClickHouse |
 
 `overview.md` 里的「公共约定」适用于所有组件；组件文档只写自己的设计，不重复总览和部署步骤。

@@ -25,8 +25,8 @@ phanes_celestia_public_key = "<copied from /etc/market_data_provider/market_data
 # with `affinity_validator`.
 # [affinity]
 # numa_node = 0
-# housekeeping = "3-13,31-41"   # every thread not named below; excludes all hot CPUs and SMT siblings
-# poller = 1                     # the main thread that polls this strategy's rings
+# housekeeping = "0,4-13,28,32-41"   # every thread not named below; excludes all hot CPUs and SMT siblings
+# poller = 3                      # the main thread that polls this strategy's rings
 
 [topics.Binance]
 AAOI-USDT-PERP = ["K_LINE", "ORDER_BOOK"]

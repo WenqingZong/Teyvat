@@ -35,7 +35,7 @@ encryption_key = "<fill me: 32 characters, set AES-256-CBC in the Bark app>"
 # combined layout before installing with `affinity_validator`.
 # [affinity]
 # numa_node = 0
-# housekeeping = "3-13,31-41"   # every thread not named below; excludes all hot CPUs and SMT siblings
+# housekeeping = "0,4-13,28,32-41"   # every thread not named below; excludes all hot CPUs and SMT siblings
 #
 # [affinity.exchange_workers]
-# Binance = 0                    # pinned to this CPU and kept busy while the worker exists
+# Binance = 1                    # pinned to this CPU and kept busy while the worker exists

@@ -51,10 +51,10 @@
 
 - 二进制入口用 `#[tokio::main]`，即一个多线程 tokio runtime：调用线程驱动 `main` future，另有 N 个该 runtime 的 worker 线程（N = 逻辑 CPU 数，开发机 56，Tokyo 6），以及一个 `tracing-appender` 日志线程。HTTP API、coordinator 和租约、instrument rules 与 K 线历史的 REST 请求、进程监控、Celestia 上报都在这个 runtime 上；它不碰 ring 写路径。
 - 每个交易所一个有名字的 OS 线程，名字是 `{Exchange}-worker`，在第一次有策略订阅该交易所时由 router 启动，该交易所最后一个 topic 离开时退出。线程内嵌一个 current-thread tokio runtime，拥有该交易所的 `ExchangeConnector` 和它给各策略写的全部 `MarketDataWriter`（bcast 的 writer 是 `!Send`）。`ExchangeWorker::run` 在这个 runtime 上用 `select!` 处理 `SetTopics` 命令和 `connector.next_event()`；一条消息只为所有策略序列化一次，再写进各个订阅了它的策略 ring。`BinanceConnector` 的四个 endpoint 连接和心跳是这个 runtime 上的任务，不是额外线程。
-- Binance 的非热任务不放在 worker 线程上：现货 depth 快照的获取和重试、连续失败的手机告警由 `ConnectorContext.background`（主 runtime 的 `Handle`）spawn；生产 WebSocket 的主机名解析也用这个 handle，因此 Tokio 的 blocking DNS 线程从主 runtime 派生，不继承热核的亲和性。SBE key 的首次获取仍在 worker 的 `subscribe` 控制流程里，是订阅时的一次性动作，不在消息热路径上；它的一次性 HTTP 请求也仍由 worker 发起。
+- Binance 的非热任务不放在 worker 线程上：现货 depth 快照的获取和重试、连续失败的手机告警由 `ConnectorContext.background_runtime`（主 runtime 的 `Handle`）spawn；生产 WebSocket 的主机名解析也用这个 handle，因此 Tokio 的 blocking DNS 线程从主 runtime 派生，不继承热核的亲和性。SBE key 的首次获取仍在 worker 的 `subscribe` 控制流程里，是订阅时的一次性动作，不在消息热路径上；它的一次性 HTTP 请求也仍由 worker 发起。
 - 未配置 `[affinity]` 时，进程的线程是：1 个主线程、N 个主 runtime 的 worker 线程、每个活跃交易所 1 个 worker 线程、1 个 `tracing-appender` 线程，加上 tokio 按需创建的 blocking 线程（DNS、同步调用等）。worker 线程数量随订阅变化：没有订阅时没有 worker，worker 停止后再次订阅会产生新线程；需要知道当前发布了什么时看 `/subscribed`，不要数线程。
 - 配置 `[affinity]`（见 [`affinity.md`](affinity.md)）时，provider 的同步入口在读完配置后、进入 `#[tokio::main]` 之前先把本进程已有的线程（主线程和日志线程）收进 `housekeeping` 集合；worker 线程从主 runtime 的 housekeeping 线程派生，进入自己的 runtime 前缩到配置的单个 CPU，再把 runtime 的 `event_interval` 设为 1 并挂一个常驻的 `keep_worker_awake` 任务：该 runtime 不 park，worker 线程大致占满这个核。worker 结束时 runtime 和忙轮询任务一起消失。策略的主线程是另一个热线程，配置在 `strategy.toml` 的 `poller`，不在这里。VPS 不配置 `[affinity]`。
-- 新功能加任务，不加线程；只有热路径线程和 `tracing-appender` 是进程自己开的线程。非热任务如果挂在 worker 的 runtime 上，会在热核上运行，应使用 `ConnectorContext.background` 或主 runtime 的 handle。
+- 新功能加任务，不加线程；只有热路径线程和 `tracing-appender` 是进程自己开的线程。非热任务如果挂在 worker 的 runtime 上，会在热核上运行，应使用 `ConnectorContext.background_runtime` 或主 runtime 的 handle。
 
 ## Mark price 与 index price
 

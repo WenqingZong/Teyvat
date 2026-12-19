@@ -10,18 +10,18 @@
 # market_data_provider.toml
 [affinity]
 numa_node = 0
-housekeeping = "3-13,31-41"
+housekeeping = "0,4-13,28,32-41"
 
 [affinity.exchange_workers]
-Binance = 0
+Binance = 1
 ```
 
 ```toml
 # strategy.toml
 [affinity]
 numa_node = 0
-housekeeping = "3-13,31-41"
-poller = 1
+housekeeping = "0,4-13,28,32-41"
+poller = 2
 ```
 
 - `numa_node` 必填；配置里的全部 CPU（housekeeping 和热线程）必须在这个 node 上。
@@ -31,14 +31,14 @@ poller = 1
 - 一个热 CPU 不能出现在 `housekeeping` 里，它的 SMT 兄弟也不能；两个热角色不能共享一个物理核；配置的 CPU 必须是该 node 上的在线 CPU，并且在该进程当前允许的 CPU 集合（`sched_getaffinity`）里（例如服务被 systemd 的 `CPUAffinity` 或 `taskset` 收窄后，把热核排除在外就会在这里拒绝启动）。校验在每次服务启动时做，失败时服务拒绝启动。
 - 同一台机器上 provider 和所有策略必须使用同一个 `numa_node`，各自的热 CPU 不能重叠，任何服务的 `housekeeping` 不能包含其它服务热 CPU 的兄弟核。这些跨进程规则单份配置校验不了，由 `affinity_validator` 检查。
 
-开发机（双路 E5-2680 v4，node 0 的物理核对应逻辑 CPU `0-13`、兄弟 `28-41`）的一个布局是：CPU 0 给 `Binance-worker`，CPU 1 给 `latency_analyzer` 的 poller，CPU 2 给 `market_data_recorder` 的 poller（如果跑），三个进程的 `housekeeping` 都是 `"3-13,31-41"`，`numa_node = 0`；node 1 留给开发机的其它工作负载。每个服务进程的所有线程都限制在 node 0，所以 ring 页（由 provider worker 第一次写入时分配）、策略的直方图和进程堆都在 node 0。不需要 `numactl --membind`。换 node 或换机器时，`/dev/shm` 里已有的 ring 页仍在旧 node；必须先停两端、清掉对应 ring 目录再启动，页才会在新 node 上分配。
+开发机（双路 E5-2680 v4，node 0 的物理核对应逻辑 CPU `0-13`、兄弟 `28-41`）上验证过的布局是：CPU 1 给 `Binance-worker`，CPU 2 给 `latency_analyzer` 的 poller，CPU 3 给 `market_data_recorder` 的 poller（如果跑），三个进程的 `housekeeping` 都是 `"0,4-13,28,32-41"`，`numa_node = 0`；CPU 0 留给 housekeeping，node 1 留给开发机的其它工作负载。对应热核的 SMT 兄弟 29、30、31 由内核隔离参数一起隔离，不能出现在 housekeeping 里。每个服务进程的所有线程都限制在 node 0，所以 ring 页（由 provider worker 第一次写入时分配）、策略的直方图和进程堆都在 node 0。不需要 `numactl --membind`。换 node 或换机器时，`/dev/shm` 里已有的 ring 页仍在旧 node；必须先停两端、清掉对应 ring 目录再启动，页才会在新 node 上分配。
 
 ## 应用
 
 1. 服务在创建新的 runtime 之前调用 `apply_affinity`：读 `/sys/devices/system/node/node*/cpulist` 和每个 CPU 的 `thread_siblings_list`，校验布局，然后用 `sched_setaffinity` 把当前进程**已经存在的线程**（调用线程和 `tracing-appender` 日志线程）设到 `housekeeping` 集合。之后创建的 runtime worker 和 blocking 线程继承调用线程的亲和性。provider 二进制在同步入口读完配置后、进入 `#[tokio::main]` 之前调用；策略在配置加载后、创建 `background` runtime 之前调用。
 2. provider 的交易所 worker 在第一次订阅时才创建；它从 main runtime 的 housekeeping 线程继承 housekeeping 亲和性，在自己的线程入口立刻收窄到配置的 CPU，然后把 current-thread runtime 的 `event_interval` 设为 1，并 spawn 一个永远 ready 的 `keep_worker_awake` 任务。该 runtime 因此不会 park，socket 读取不再经过 guest 的 idle/C-state 路径；这个线程在 worker 存在期间占用大约一个物理核。`ExchangeWorker::run` 的最后一个策略离开后线程和 runtime 都 drop，忙轮询随 worker 消失，不需要单独的门控。
 3. 策略二进制在配置加载后、创建 `background` runtime 之前执行 housekeeping；`background` 的线程和 `tracing-appender` 都继承 housekeeping。主线程在后台 runtime、reader 和计时器都建好之后、进入 ring 轮询循环之前才绑到 `poller` 的 CPU，避免把即将创建的 background 线程也生到热核上。
-4. 非热任务不放在热线程上。Binance 的现货 depth 快照任务和连续失败告警由 `ConnectorContext.background`（provider 主 runtime 的 `Handle`）spawn；WebSocket 连接的主机名解析也在这个 handle 上做，避免 Tokio 的 blocking DNS 线程从热线程派生并继承热亲和性。SBE key 的首次获取仍在 worker 的 subscribe 控制流程里，是订阅时的一次性动作，不在消息热路径上；那一次 HTTP 请求可能让 Tokio 的 blocking DNS 线程从 worker 派生，但只在首次订阅 SBE 时发生。
+4. 非热任务不放在热线程上。Binance 的现货 depth 快照任务和连续失败告警由 `ConnectorContext.background_runtime`（provider 的 background runtime `Handle`）spawn；WebSocket 连接的主机名解析也在这个 handle 上做，避免 Tokio 的 blocking DNS 线程从热线程派生并继承热亲和性。SBE key 的首次获取仍在 worker 的 subscribe 控制流程里，是订阅时的一次性动作，不在消息热路径上；那一次 HTTP 请求可能让 Tokio 的 blocking DNS 线程从 worker 派生，但只在首次订阅 SBE 时发生。
 
 ## 校验工具
 
@@ -57,4 +57,4 @@ cargo run --release --bin affinity_validator -- \
 
 ## 宿主机层面
 
-`isolcpus`、`nohz_full`、`rcu_nocbs` 和 IRQ 亲和性是裸机上的独立一层，需要改内核启动参数并重启，不在服务的 TOML 里；尚未实现，留在 [`plan/latency.md`](../plan/latency.md)。只做服务的绑核和忙轮询、不做内核隔离时，热核仍会收到定时器中断和每 CPU 内核线程，开发机上空闲的后台进程也可能显式绑上去；隔离后再测尾部。
+`isolcpus`、`nohz_full`、`rcu_nocbs` 和 IRQ 亲和性是裸机上的独立一层，需要改内核启动参数并重启，不在服务的 TOML 里。开发机上已经启用并验证过：`isolcpus=1-3,29-31 nohz_full=1-3,29-31 rcu_nocbs=1-3,29-31 irqaffinity=0,4-28,32-55`，详细结果见 [`latency_progress.md`](latency_progress.md)。这要求在支持的机器上确认 `CONFIG_NO_HZ_FULL=y` 和 `CONFIG_RCU_NOCB_CPU=y`，并确认没有 `irqbalance` 覆盖 IRQ 亲和性；生产裸机需要按自己的 CPU 拓扑重新选热核，VPS 不启用。只做服务的绑核和忙轮询、不做内核隔离时，热核仍会收到定时器中断和每 CPU 内核线程，开发机上空闲的后台进程也可能显式绑上去。

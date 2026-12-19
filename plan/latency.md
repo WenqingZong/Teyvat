@@ -1,6 +1,6 @@
 # 延迟计划
 
-状态：绑核和忙轮询已经实现（见 [`architecture/affinity.md`](../architecture/affinity.md)），其余提速方向未实现，动手前需要先讨论，标 **【待定】** 的需要先确认。这些方向原本依据 2026-11-10 在本地开发机、旧 Tokyo（Oracle 免费 ARM 机）和 Osaka 的实测得出；Tokyo 已换成 Contabo 的 AMD VPS，旧机的数字不再适用，动手前要先在**新的 Tokyo 上重新实测**。测量方式见 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)；口径：**provider** = 行情服务从内核收到数据到序列化之前，分解为 provider_wait / provider_decode / provider_parse / provider_queue；**transport** = 序列化、写进 ring 到策略读到；**strategy_parse** = 策略读到到开始记录延迟；internal = provider + transport + strategy_parse（详见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「时间戳」）。
+状态：绑核、忙轮询和开发机上的内核隔离已经实现（见 [`architecture/affinity.md`](../architecture/affinity.md) 和 [`architecture/latency_progress.md`](../architecture/latency_progress.md)），其余提速方向未实现，动手前需要先讨论，标 **【待定】** 的需要先确认。这些方向原本依据 2026-11-10 在本地开发机、旧 Tokyo（Oracle 免费 ARM 机）和 Osaka 的实测得出；Tokyo 已换成 Contabo 的 AMD VPS，旧机的数字不再适用，动手前要先在**新的 Tokyo 上重新实测**。测量方式见 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)；口径：**provider** = 行情服务从内核收到数据到序列化之前，分解为 provider_wait / provider_decode / provider_parse / provider_queue；**transport** = 序列化、写进 ring 到策略读到；**strategy_parse** = 策略读到到开始记录延迟；internal = provider + transport + strategy_parse（详见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「时间戳」）。
 
 ## 1. 提速方向（按预期收益和代价排序，每项先在 Tokyo 实测再决定是否保留）
 
@@ -10,11 +10,11 @@
 - **代价：** 每个 ring 打开时多花一次 8 MiB 的映射（毫秒级，不在热路径上）；每个策略最多 64 MiB 的 `/dev/shm` 从按需分配变成立即占用。Tokyo 的 12 GB 内存没有问题，Osaka 只有 1 GB，要算一下余量。
 - **后续可选：** ring 放到大页上（Tokyo 的 `/dev/shm` 现在不用大页，`shmem_enabled` 是 never），8 MiB 只占 4 个 2 MiB 页，进一步减少 TLB miss；需要改系统配置，收益要等 1.1 做完后再测。
 
-### 1.2 裸机热核的内核隔离【待定】
+### 1.2 生产裸机上的内核隔离【待定】
 
-- **已实现：** provider 的每个交易所 worker 可绑定到独立逻辑 CPU 并忙轮询，策略/recorder 的 ring poller 可绑定到自己的逻辑 CPU，其他线程由每个服务的 `[affinity]` 收到同一个 NUMA node 的 `housekeeping` 集合；`affinity_validator` 检查跨服务的 node、SMT 兄弟和热核冲突。见 [`architecture/affinity.md`](../architecture/affinity.md)。
+- **已实现：** provider 的每个交易所 worker 可绑定到独立逻辑 CPU 并忙轮询，策略/recorder 的 ring poller 可绑定到自己的逻辑 CPU，其他线程由每个服务的 `[affinity]` 收到同一个 NUMA node 的 `housekeeping` 集合；`affinity_validator` 检查跨服务的 node、SMT 兄弟和热核冲突。开发机上的 `isolcpus` / `nohz_full` / `rcu_nocbs` / `irqaffinity` 也已启用并实测，见 [`architecture/latency_progress.md`](../architecture/latency_progress.md)。
 - **VPS 结论：** 不启用。Osaka（2 vCPU、同一个物理核的两个 SMT 线程）上忙轮询没有降低 `wait`，反而把 steal 和抢占推高；Tokyo（6 个独立物理核）上忙轮询把单 topic provider p50 从约 462 µs 降到约 218 µs，但 p99 仍约 24 ms，来自宿主/KVM 调度，不是 guest 内能修的。VPS 上只保留默认的睡眠 worker。
-- **待做：** 裸机热核的 `isolcpus`、`nohz_full`、`rcu_nocbs`（热 CPU 及其 SMT 兄弟）和 IRQ affinity，需要改内核启动参数并重启；开发机和以后的裸机宿主机。**预期：** 去掉热核上的每 CPU 内核线程、定时器 tick 和 RCU 回调；**验证：** 在同一台裸机上对比绑核+忙轮询加不加隔离的 p99.9、per-thread 非自愿上下文切换和 `max`。这一层不在服务 TOML 里。
+- **待做：** 把同样的内核启动参数（热 CPU 及其 SMT 兄弟的 `isolcpus`、`nohz_full`、`rcu_nocbs`，以及 IRQ affinity）部署到生产裸机；开发机已经完成。每台机器需要按自己的 CPU 拓扑重新选择热核和 housekeeping，并运行 `affinity_validator`。**验证：** 在目标裸机上对比绑核+忙轮询加不加隔离的 p99.9、per-thread 非自愿上下文切换和 `max`。这一层不在服务 TOML 里。
 
 ### 1.3 现货 trades 帧整帧发布【待定】
 
