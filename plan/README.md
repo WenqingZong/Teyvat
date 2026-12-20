@@ -9,6 +9,7 @@
 | [`latency.md`](latency.md) | 延迟：ring 预映射、生产裸机内核隔离、现货 trades 整帧发布等提速方向（换机后需在新机重测） |
 | [`market_data_provider.md`](market_data_provider.md) | 行情服务：Coindesk 检查、订阅持久化、OKX、替换 bcast（长远） |
 | [`kline.md`](kline.md) | 策略侧 K 线 buffer（provider 侧订阅、实时 ring 和 `/k_line_history` 已实现） |
+| [`order.md`](order.md) | 订单：状态机、请求生命周期、并发模型与错误处理（设计阶段） |
 
 ## 部署后的手工步骤
 
