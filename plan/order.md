@@ -33,32 +33,36 @@
 
 不存在 `Live → Rejected`。部分成交不是单独的状态，由 `filled_size` 表示；`Live` 包含部分成交的订单。交易所主动撤单和策略在发送前撤回未发出的 place 请求都以 `Canceled` 为终态，终态原因需要由导致终态的事件或独立字段保留，不能从状态名推断。
 
-`Order` 包含订单身份和条款（instrument、side、price、size、post_only、reduce_only、order_id、client_order_id）、进度（status、filled_size）、策略意图（desired_state），以及三个在途请求指针：`waiting_place`、`waiting_cancel`、`waiting_amend`。
+`Order` 包含订单身份和条款（instrument、side、price、size、post_only、reduce_only、order_id、client_order_id）、进度（status、filled_size）、策略意图（desired_state），以及三个在途请求指针：`waiting_place: Option<RequestId>`、`waiting_cancel: Option<RequestId>`、`waiting_amend: Option<RequestId>`。
 
 `desired_state` 只有 `Live` 和 `Canceled`，它不是订单状态机中的状态；转换见第 8 节。
 
-每个策略维护一个 RequestManager，保存每个 `RequestId` 对应的请求。`RequestStatus` 有三个值：`PendingSent`、`PendingAck`、`AckReceived`。请求收到最终结果后结束并移出在途表；不要求为最终结果另设 RequestStatus。`waiting_place`、`waiting_cancel`、`waiting_amend` 分别指向当前唯一的对应类型请求。
+每个策略维护一个 RequestManager，保存每个 `RequestId` 对应的请求。`RequestStatus` 有三个值：`PendingSent`、`PendingAck`、`AckReceived`。请求收到最终结果后结束并移出在途表；不要求为最终结果另设 RequestStatus。`waiting_place`、`waiting_cancel`、`waiting_amend` 分别指向当前唯一的对应类型请求。请求的最终结果可能先于 ack 到达，因此 RequestManager 还必须能识别已结束请求的迟到 ack：保留已结束请求的标识和结果，或由交易所响应携带能归属到具体请求的标识。
 
 ## 3. 请求生命周期
+
+这里的 ack 表示交易所网关已经收到请求，但请求尚未被实际处理；它不代表订单已被撮合引擎接受。有些交易所可能完全不返回 ack。列出 `AckReceived` 和各类 ack 只是为了内部统一：订单状态机不关心各交易所 API 到底如何实现，也不依赖每个交易所都提供这一层。
 
 请求的状态按以下规则推进：
 
 1. 请求建立后处于 `PendingSent`；发送完成后进入 `PendingAck`。
 2. 只改变请求进度的确认消息把请求推进到 `AckReceived`，不清除 `waiting_*`，也不改变订单状态。
-3. 最终结果可以没有中间确认，也可以在 `AckReceived` 之后到达。最终结果到达后请求结束，清除对应的 `waiting_*`。请求已经结束后再收到同类型消息是无效事件，最终结果之后迟到的 ack 也是无效事件。
+3. 最终结果可以没有中间确认，也可以在 `AckReceived` 之后到达；交易所也可能先发送最终结果、再发送 ack，拒绝结果同样如此。最终结果到达后请求结束，清除对应的 `waiting_*`。请求结束后再次收到该请求的最终结果是无效事件, 除非是HTTP response + ws data push这种类型的两次推送；属于该已结束请求的迟到 ack 是迟到事件，只更新请求历史，不改变订单状态和已经得到的请求结果。
 4. 请求仍在 `PendingSent` 时收到交易所响应是无效事件。风控结果只对仍处于 `PendingSent` 的请求有效；已经发出的请求不能再被风控拒绝。
 5. 同一个订单可以同时存在 place、cancel、amend 请求，但每种类型最多一个。已有 amend 在途时，第二次 amend 被本地拒绝。`desired_state = Canceled` 后不再接受新的 amend。
 
 请求的结束方式：
 
-- **place request**：订单一旦离开 `New`，place 请求就结束，清除 `waiting_place`。交易所事实（`Placed`、成交、成功的 amend、撤销）证明订单已存在时，也结束 place 请求。此后 `waiting_place` 不会再出现；除下文允许的幂等成功报告外，任何 place 请求结果都是无效事件。place 请求也可以在策略撤回未发出的订单时本地结束。
+- **place request**：订单一旦离开 `New`，place 请求就结束，清除 `waiting_place`。交易所事实（`Placed`、成交、成功的 amend、撤销）证明订单已存在时，也结束 place 请求。此后 `waiting_place` 不会再出现；除下文允许的迟到 ack 和幂等成功报告外，任何 place 请求结果都是无效事件。place 请求也可以在策略撤回未发出的订单时本地结束。
 - **amend request**：只由 `Amended`、`AmendRejected`，或未发出时的风控拒绝结束。
 - **cancel request**：只由 `Canceled`（当它是该 cancel 请求的回答时）、`CancelRejected`，或未发出时的风控拒绝结束。
 - **订单进入终态不结束也不清除任何仍在途的 amend/cancel 请求**。请求保持自己的生命周期；终态订单可以同时有 amend 或 cancel 请求在途。全成交不结束 cancel/amend 请求，部分成交也不结束它们。
 
 交易所主动撤单和 cancel 请求的最终回答都可能产生 `Canceled`。事件必须能够区分来源，或带有对应的 `RequestId`：主动撤单不需要在途 cancel 请求，cancel 请求的回答必须有匹配的在途请求，否则是无效事件。
 
-同一结果可能经 HTTP 和 WS 各报告一次。已经由订单状态证明的成功结果再次上报按迟到处理：`Live`、`Filled` 或 `Canceled` 状态下的 `Placed`，以及 `Canceled` 状态下的 `Canceled`；成交事实的重复报告同理。其它请求结果在没有对应在途请求时都是无效事件。
+同一结果可能经 HTTP 和 WS 各报告一次。已经由订单状态证明的成功结果再次上报按迟到处理：`Live`、`Filled` 或 `Canceled` 状态下的 `Placed`，以及 `Canceled` 状态下的 `Canceled`；成交事实的重复报告同理。已经结束请求的迟到 ack 也按迟到处理，但必须能归属到那个已结束的请求。除此之外，请求结果在没有对应在途请求时都是无效事件。
+
+同一订单连续发起同类型请求时，延迟到达的 ack 必须按请求身份归属；仅凭“同一类型最多一个在途请求”不足以区分它属于哪一次尝试。
 
 策略要求 Cancel 时：
 
@@ -84,16 +88,18 @@
 
 ## 6. 迟到、无效与本地拒绝
 
-下文用三种标记：
+下文使用以下标记：
 
-- **`L`（迟到）**：请求或订单事实仍与当前状态相容，但已经不能再改变订单状态。打印 warn；`Order.status` 不变，请求仍按自己的生命周期推进（确认进入 `AckReceived`，最终结果结束请求）。例如 `Filled` 订单仍有 cancel 请求在途时收到 `CancelAcked`，以及 `Live`、`Filled`、`Canceled` 订单收到重复的 `Placed`。
+- **`L`（迟到）**：请求或订单事实仍与当前状态相容，但已经不能再改变订单状态。打印 warn；`Order.status` 不变。请求仍在途时，确认消息正常推进请求；请求已经因最终结果结束时，迟到 ack 不改变请求结果。例如 `Filled` 订单仍有 cancel 请求在途时收到 `CancelAcked`，最终结果先到后才收到的 ack，以及 `Live`、`Filled`、`Canceled` 订单收到重复的 `Placed`。
 - **`P`（无效）**：这个组合在不变量下不可能出现，意味着代码或协议处理有错误。打印 error 并立即 panic，不修改任何状态；不通过核对或事后修复继续运行。
 - **`R`（本地拒绝）**：策略命令不满足准入条件时的正常拒绝，例如已有 amend 时再次 amend，或 `desired_state = Canceled` 后再次 amend。返回错误，不 panic。
 - **`—`**：正常消息，不改变订单状态。request 的处理按第 3 节继续。
+- **`— / L`**：对应请求仍在途时按 `—` 处理；该请求已经结束、这是迟到 ack 时为 `L`。
 
 以下情况一律是 `P`：
 
-- 无对应在途请求，或请求阶段不匹配，却收到该请求的确认、拒绝或最终结果；允许的幂等成功重复报告除外。
+- 请求消息无法归属到任何在途或已结束的请求，或请求阶段不接受该消息。已结束请求的迟到 ack 和幂等成功重复报告按 `L` 处理，不在此列。
+- 请求已经结束后再次收到该请求的最终结果；幂等成功结果重复报告除外。
 - 订单已终态，却收到风控拒绝。
 - 订单已终态，却收到策略命令。
 - 请求成功的语义与当前订单终态矛盾，例如 `Rejected` 后的 `Amended`、`Filled` 后的取消成功。
@@ -130,29 +136,31 @@
 
 ### 7.3 交易所的确认、拒绝与最终接受
 
-除幂等成功重复报告外，每个格子都要求存在匹配的未结束请求且请求阶段合法；不满足时是 `P`。幂等成功重复报告不要求在途请求：`Placed` 在 `Live`、`Filled`、`Canceled` 下为 `L`。`Amend` 和 `Cancel` 的结果在订单终态下仍按当前 status 和对应在途请求判断。
+请求消息必须能归属到具体请求，且请求阶段接受该消息；请求可能仍在途，也可能已经结束。`— / L` 用于 ack：请求在途时按 `—` 处理，请求已经结束、这是迟到 ack 时按 `L` 处理。除下面的幂等成功重复和交易所主动撤单外，最终结果必须对应仍在途的请求；请求已经结束后再收到最终结果是 `P`。其余的 `L` 是迟到的请求结果，仍须归属到对应的在途或已结束请求；无法归属是 `P`。
 
-| 当前 status | PlaceAcked | PlaceRejected | Placed | AmendAcked | AmendRejected | Amended | CancelAcked | CancelRejected |
-|---|---|---|---|---|---|---|---|---|
-| `New` | `—` | `→ Rejected` | `→ Live` | `—` | `—` | `→ Live` | `—` | `—` |
-| `Live` | `L` | `P` | `L` | `—` | `—` | `—` | `—` | `—` |
-| `Rejected` | `P` | `P` | `P` | `L` | `L` | `P` | `L` | `L` |
-| `Canceled` | `P` | `P` | `L` | `L` | `L` | `L` | `L` | `L` |
-| `Filled` | `P` | `P` | `L` | `L` | `L` | `L` | `L` | `L` |
+幂等成功重复报告不需要在途请求：`Placed` 在 `Live`、`Filled`、`Canceled` 下，`Canceled` 在 `Canceled` 下。交易所主动撤单也可以在没有任何 cancel 请求时产生 `Canceled`；作为 cancel 请求的回答时，必须有匹配的在途请求。
 
-### 7.4 交易所的订单事实
+| 当前 status | PlaceAcked | PlaceRejected | Placed | AmendAcked | AmendRejected | Amended | CancelAcked | CancelRejected | Canceled |
+|---|---|---|---|---|---|---|---|---|---|
+| `New` | `—` | `→ Rejected` | `→ Live` | `— / L` | `—` | `→ Live` | `— / L` | `—` | `→ Canceled` |
+| `Live` | `L` | `P` | `L` | `— / L` | `—` | `—` | `— / L` | `—` | `→ Canceled` |
+| `Rejected` | `L` | `P` | `P` | `L` | `L` | `P` | `L` | `L` | `P` |
+| `Canceled` | `L` | `P` | `L` | `L` | `L` | `L` | `L` | `L` | `L` |
+| `Filled` | `L` | `P` | `L` | `L` | `L` | `L` | `L` | `L` | `P` |
 
-订单事实不要求存在对应的请求。成交按累计成交量应用；终态的重复事实按迟到处理，带来新成交或相反终态的事实是 `P`。
+`Canceled` 在 `New`、`Live` 下进入 `Canceled` 状态；它可以是交易所主动撤单，也可以是匹配的在途 cancel 请求的最终结果。`Canceled` 下再次收到是重复报告，按迟到处理；`Filled` 或 `Rejected` 下收到是无效事件。
 
-| 当前 status | OrderNewFill | OrderFilled | Canceled |
-|---|---|---|---|
-| `New` | `→ Live`；累计成交达到 `size` 时 `→ Filled` | `→ Filled` | `→ Canceled` |
-| `Live` | `→ Live`；累计成交达到 `size` 时 `→ Filled` | `→ Filled` | `→ Canceled` |
-| `Rejected` | `P` | `P` | `P` |
-| `Canceled` | 已包含在最终快照中则 `L`；增加成交量则 `P` | `P` | `L` |
-| `Filled` | 重复报告则 `L`；增加成交量则 `P` | `L` | `P` |
+### 7.4 交易所的成交事实
 
-`Canceled` 在 `New`、`Live` 下可以是交易所主动撤单，也可以是匹配的在途 cancel 请求的最终结果；它进入 `Canceled` 状态。`Canceled` 下再次收到是重复报告，按迟到处理。
+成交事实不要求存在对应的请求。成交按累计成交量应用；终态的重复事实按迟到处理，带来新成交或相反终态的事实是 `P`。
+
+| 当前 status | OrderNewFill | OrderFilled |
+|---|---|---|
+| `New` | `→ Live`；累计成交达到 `size` 时 `→ Filled` | `→ Filled` |
+| `Live` | `→ Live`；累计成交达到 `size` 时 `→ Filled` | `→ Filled` |
+| `Rejected` | `P` | `P` |
+| `Canceled` | 已包含在最终快照中则 `L`；增加成交量则 `P` | `P` |
+| `Filled` | 重复报告则 `L`；增加成交量则 `P` | `L` |
 
 ## 8. desired_state
 
