@@ -1,6 +1,6 @@
 # 行情数据采集器 market_data_recorder
 
-把行情服务发布给策略的真实行情保存到 ClickHouse，供以后在本地回测。它是一个普通策略：通过行情服务的 HTTP API 订阅 topic，从共享内存 ring 读取 `MarketData`，不需要直接连接交易所，也没有任何交易所专属代码；当前只收集 K 线和 orderbook，交易所由配置里的 `topics` 决定。K 线历史不由 ring 回放，而是启动时通过 `/k_line_history` 单独拉取。二进制是 `src/bin/market_data_recorder.rs`，所有策略共用的配置、ProviderSession、KlineHistoryClient 和 `Strategy` trait 在 `crates/strategy`。
+把行情服务发布给策略的真实行情保存到 ClickHouse，供以后在本地回测。它是一个普通策略：通过行情服务的 HTTP API 订阅 topic，从共享内存 ring 读取 `MarketData`，不需要直接连接交易所，也没有任何交易所专属代码；当前只收集 K 线和 orderbook，交易所由配置里的 `topics` 决定。K 线历史不由 ring 回放，而是启动时通过 `/k_line_history` 单独拉取。二进制是 `src/bin/market_data_recorder.rs`，所有策略共用的配置、ProviderSession、KlineHistoryClient、订单状态机与在途请求管理以及 `Strategy` trait 在 `crates/strategy`。
 
 部署在生产环境，与 ClickHouse 同机；生产机磁盘有限，由人定期把数据同步到家里的机器，并在生产机上删除已同步的部分。同步和删除不写进代码。
 
@@ -31,7 +31,7 @@
 
 ## 代码分布
 
-- `crates/strategy`：`StrategyConfig`、`ProviderSession`（订阅、租约、resubscribe）、`KlineHistoryClient`（批量拉取 K 线历史）、`Strategy` trait。真实策略和 latency_analyzer 共用这个 crate；latency_analyzer 不调用 `KlineHistoryClient`。
+- `crates/strategy`：`StrategyConfig`、`ProviderSession`（订阅、租约、resubscribe）、`KlineHistoryClient`（批量拉取 K 线历史）、订单状态机与在途请求管理、`Strategy` trait。真实策略和 latency_analyzer 共用这个 crate；latency_analyzer 不调用 `KlineHistoryClient`。
 - `src/bin/market_data_recorder.rs`：`Recorder` 状态机（每个 instrument 一个窗口和 K 线历史/实时合并）、行转换、writer 和配置加载；单元测试覆盖窗口边界、历史不打开窗口、历史和实时去重合并和整行转换。
 - `src/bin/latency_analyzer.rs`：延迟统计和 steal 采样直接内联在 binary 里；不再是单独的 crate。
 - `deploy/market_data_recorder/`：systemd unit、部署脚本和两个配置模板；表结构在 `deploy/clickhouse/market_data_schema.sql`。

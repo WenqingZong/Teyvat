@@ -1,6 +1,6 @@
 # 延迟分析策略 latency_analyzer
 
-开发用的占位策略，同时测量行情延迟，部署在 **Osaka**（测试）和 **Tokyo**（生产、延迟实测）。代码在二进制 `src/bin/latency_analyzer.rs`（延迟统计和 steal 采样内联在这个文件里）；所有策略共用的配置、ProviderSession、KlineHistoryClient 和 `Strategy` trait 在 `crates/strategy`。它**只依赖 `strategy` 和 `layline`**，不依赖行情服务的 crate：类型、共享内存 reader 和 HTTP 契约都来自 layline。
+开发用的占位策略，同时测量行情延迟，部署在 **Osaka**（测试）和 **Tokyo**（生产、延迟实测）。代码在二进制 `src/bin/latency_analyzer.rs`（延迟统计和 steal 采样内联在这个文件里）；所有策略共用的配置、ProviderSession、KlineHistoryClient、订单状态机与在途请求管理以及 `Strategy` trait 在 `crates/strategy`。它**只依赖 `strategy` 和 `layline`**，不依赖行情服务的 crate：类型、共享内存 reader 和 HTTP 契约都来自 layline。
 
 ## 模块
 

@@ -55,7 +55,7 @@
 |---|---|
 | `layline` | 地脉：各 crate 共用的行情类型、共享内存、Phanes 协议、日志、密钥 |
 | `irminsul` | 世界树：ClickHouse 客户端和配置 |
-| `strategy` | 所有策略共用的配置、ProviderSession 和回调接口 |
+| `strategy` | 所有策略共用的配置、ProviderSession、KlineHistoryClient、订单状态机与在途请求管理和回调接口 |
 | `phanes` / `market_data_provider` | 总控和行情服务的实现 |
 | `layline-testing` | 只给测试用的源码检查（模块循环、import 分组、格式串） |
 

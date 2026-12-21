@@ -15,7 +15,7 @@ them all. All other code lives in library crates under `crates/`:
 |---|---|
 | `phanes` | Control centre: Gnosis releases API keys, Celestia receives process metrics and latency reports. |
 | `market_data_provider` | Connects to exchanges and publishes market data to strategies over shared memory. |
-| `strategy` | Code every strategy shares: `strategy.toml` config, provider session and the market data callback. |
+| `strategy` | Code every strategy shares: `strategy.toml` config, provider session, kline history, order state machine, in-flight request manager and the market data callback. |
 | `layline` | LayLine (地脉): the code every other crate shares. |
 | `irminsul` | Irminsul (世界树): ClickHouse client and config shared by services. |
 | `layline-testing` | Dev-only source checks shared by the tests; never a production dependency. |

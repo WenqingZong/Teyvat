@@ -1,6 +1,6 @@
 [package]
 name = "strategy"
-description = "Code shared by every strategy: config, provider session and the market data callback"
+description = "Code shared by every strategy: config, provider session, kline history, order state machine, in-flight request manager and the market data callback"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

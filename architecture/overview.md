@@ -53,7 +53,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 |---|---|---|
 | `phanes` | 总控：Gnosis 发放 API Key，Celestia 接收进程监控数据和策略延迟报告 | [`phanes.md`](phanes.md) |
 | `market_data_provider` | 连接交易所，标准化行情，经共享内存发布给策略 | [`market_data_provider.md`](market_data_provider.md) |
-| `strategy` | 所有策略共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、`Strategy` trait | — |
+| `strategy` | 所有策略共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、订单状态机、`Strategy` trait | [`order.md`](order.md) |
 | `layline-testing` | 只给测试用的源码检查：模块循环、import 分组、格式串；不是生产依赖 | — |
 | `irminsul` | 世界树：ClickHouse 客户端和配置 | 本文下一节 |
 | `layline` | 地脉：各 crate 共用的代码 | 本文下一节 |
