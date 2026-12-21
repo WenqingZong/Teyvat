@@ -4,15 +4,20 @@
 //! order only its own pre-check rejections and normalized exchange reports.
 
 use std::fmt::Debug;
+use std::num::NonZeroU64;
 
 use rust_decimal::Decimal;
 use tracing::warn;
 
-use crate::order_request::{ClientOrderId, RequestId};
 use layline::types::{Instrument, Side};
 
 /// Identifies an order at the exchange. The exchange assigns it only after accepting the order.
 pub type OrderId = String;
+/// Identifies an order in our system. It exists before the exchange assigns an exchange order id.
+pub type ClientOrderId = String;
+
+/// Identifies one request from this strategy. The OrderManager assigns the non-zero id.
+pub type RequestId = NonZeroU64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderStatus {
@@ -107,23 +112,22 @@ pub enum ExchangeReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
-    // AI TODO: 把这里的字段按照字母顺序调整下吧. 以后order struct中可能会添加更多的字段, 确保一开始就按字母顺序有序会方便以后的修改.
     pub client_order_id: ClientOrderId,
+    pub desired_state: DesiredState,
+    pub filled_size: Decimal,
+    pub instrument: Instrument,
     /// order id is provided by exchange.
     pub order_id: Option<OrderId>,
     pub order_type: OrderType,
-    pub instrument: Instrument,
-    pub side: Side,
-    pub price: Decimal,
-    pub size: Decimal,
-    pub filled_size: Decimal,
     pub post_only: bool,
+    pub price: Decimal,
     pub reduce_only: bool,
+    pub side: Side,
+    pub size: Decimal,
     pub status: OrderStatus,
-    pub desired_state: DesiredState,
-    pub waiting_place: Option<RequestId>,
-    pub waiting_cancel: Option<RequestId>,
     pub waiting_amend: Option<RequestId>,
+    pub waiting_cancel: Option<RequestId>,
+    pub waiting_place: Option<RequestId>,
 }
 
 impl Order {
@@ -151,7 +155,7 @@ impl Order {
     }
 
     /// Withdraws a New order when the OrderManager has confirmed that its place request was never
-    /// sent and that no other request is in flight.
+    /// sent, no other request is in flight, and the place request is not yet in `waiting_place`.
     pub fn cancel_before_place_sent(&mut self) {
         if self.status != OrderStatus::New {
             self.unexpected(
@@ -159,13 +163,17 @@ impl Order {
                 "only a New order can withdraw an unsent place request",
             );
         }
-        // AI TODO, 这里, 应该assert self.waiting place是None, 而不是把它设置为None
-        self.waiting_place = None;
+        if self.waiting_place.is_some() {
+            self.unexpected(
+                &"Cancel before the place request was sent",
+                "an unsent place request must not be recorded in waiting_place",
+            );
+        }
         self.desired_state = DesiredState::Canceled;
         self.status = OrderStatus::Canceled;
     }
 
-    /// Applies a pre-check rejection for one of this order's in-flight requests.
+    /// Applies a pre-check rejection for a request that is not yet recorded in a waiting pointer.
     pub fn on_pre_check_rejection(&mut self, rejection: &PreCheckRejection) {
         if self.status.is_terminal() {
             self.unexpected(
@@ -181,13 +189,30 @@ impl Order {
                         "a place request can be pre-check rejected only while the order is New",
                     );
                 }
-                // AI TODO: 同理, 这里应该assert waiting place 是None, 而不是把它设置为None
-                self.waiting_place = None;
+                if self.waiting_place.is_some() {
+                    self.unexpected(
+                        rejection,
+                        "a place request can be pre-check rejected only before it is recorded in waiting_place",
+                    );
+                }
                 self.status = OrderStatus::Rejected;
             }
-            // AI TODO: 这里的两个分支, 你偷懒了, 应该同样检查一下, 确认当收到PreCheckRejection时, order不是终态
-            PreCheckRejection::AmendRejected { .. } => self.waiting_amend = None,
-            PreCheckRejection::CancelRejected { .. } => self.waiting_cancel = None,
+            PreCheckRejection::AmendRejected { .. } => {
+                if self.waiting_amend.is_some() {
+                    self.unexpected(
+                        rejection,
+                        "an amend request can be pre-check rejected only before it is recorded in waiting_amend",
+                    );
+                }
+            }
+            PreCheckRejection::CancelRejected { .. } => {
+                if self.waiting_cancel.is_some() {
+                    self.unexpected(
+                        rejection,
+                        "a cancel request can be pre-check rejected only before it is recorded in waiting_cancel",
+                    );
+                }
+            }
         }
     }
 
@@ -275,10 +300,14 @@ impl Order {
                 report,
                 "an order that was filled or rejected cannot be canceled",
             ),
-            OrderStatus::New | OrderStatus::Live => {
-                if self.status == OrderStatus::New {
-                    self.waiting_place = None;
+            OrderStatus::New => {
+                self.waiting_place = None;
+                if matches!(origin, CancelOrigin::Request) {
+                    self.waiting_cancel = None;
                 }
+                self.status = OrderStatus::Canceled;
+            }
+            OrderStatus::Live => {
                 if matches!(origin, CancelOrigin::Request) {
                     self.waiting_cancel = None;
                 }
@@ -312,21 +341,29 @@ impl Order {
                     "a new fill arrived after the order reached a terminal state",
                 );
             }
-            // AI TODO: 这里写的不好, 这个分支先把New和Live混为一谈, 之后又在分枝内部检测是不是New, 多此一举. New和Live就应该是两个不同的分支
-            OrderStatus::New | OrderStatus::Live => {
+            OrderStatus::New => {
+                if self.filled_size != Decimal::ZERO {
+                    self.unexpected(
+                        &self.filled_size,
+                        "A new fill arrived while order status is New but has a non zero filled_size"
+                    );
+                }
+                self.waiting_place = None;
+                self.filled_size = filled_size;
+                if filled_size == self.size {
+                    self.status = OrderStatus::Filled;
+                } else {
+                    self.status = OrderStatus::Live;
+                }
+            }
+            OrderStatus::Live => {
                 if filled_size <= self.filled_size {
                     self.warn_late(report);
                     return;
                 }
-                let was_new = self.status == OrderStatus::New;
                 self.filled_size = filled_size;
-                if was_new {
-                    self.waiting_place = None;
-                }
                 if filled_size == self.size {
                     self.status = OrderStatus::Filled;
-                } else if was_new {
-                    self.status = OrderStatus::Live;
                 }
             }
         }
@@ -339,10 +376,12 @@ impl Order {
                 "a rejected or canceled order cannot be fully filled",
             ),
             OrderStatus::Filled => self.warn_late(report),
-            OrderStatus::New | OrderStatus::Live => {
-                if self.status == OrderStatus::New {
-                    self.waiting_place = None;
-                }
+            OrderStatus::New => {
+                self.waiting_place = None;
+                self.filled_size = self.size;
+                self.status = OrderStatus::Filled;
+            }
+            OrderStatus::Live => {
                 self.filled_size = self.size;
                 self.status = OrderStatus::Filled;
             }
@@ -390,26 +429,32 @@ mod tests {
     fn new_order() -> Order {
         Order {
             client_order_id: "client-1".to_owned(),
-            order_id: None,
-            order_type: OrderType::Limit,
+            desired_state: DesiredState::Live,
+            filled_size: dec!(0),
             instrument: test_instrument(
                 Exchange::Okx,
                 Currency::Btc,
                 Currency::Usdt,
                 UnderlyingType::Perpetual,
             ),
-            side: Side::Buy,
-            price: dec!(100),
-            size: dec!(10),
-            filled_size: dec!(0),
+            order_id: None,
+            order_type: OrderType::Limit,
             post_only: true,
+            price: dec!(100),
             reduce_only: false,
+            side: Side::Buy,
+            size: dec!(10),
             status: OrderStatus::New,
-            desired_state: DesiredState::Live,
-            waiting_place: Some(request_id(1)),
-            waiting_cancel: None,
             waiting_amend: None,
+            waiting_cancel: None,
+            waiting_place: None,
         }
+    }
+
+    fn new_order_with_sent_place() -> Order {
+        let mut order = new_order();
+        order.waiting_place = Some(request_id(1));
+        order
     }
 
     fn live_order() -> Order {
@@ -436,7 +481,6 @@ mod tests {
     fn rejected_order() -> Order {
         let mut order = new_order();
         order.status = OrderStatus::Rejected;
-        order.waiting_place = None;
         order
     }
 
@@ -476,7 +520,7 @@ mod tests {
 
     #[test]
     fn strategy_commands_record_waiting_requests() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         let amend_request_id = request_id(2);
         order.amend(amend_request_id);
         assert_eq!(Some(amend_request_id), order.waiting_amend);
@@ -523,6 +567,13 @@ mod tests {
         assert_eq!(None, order.waiting_cancel);
         assert_eq!(None, order.waiting_amend);
 
+        let mut order = new_order_with_sent_place();
+        assert_order_panics_without_change(
+            &mut order,
+            "an unsent place request must not be recorded in waiting_place",
+            |order| order.cancel_before_place_sent(),
+        );
+
         let mut order = live_order();
         assert_order_panics_without_change(
             &mut order,
@@ -542,6 +593,17 @@ mod tests {
         assert_eq!(OrderStatus::Rejected, order.status);
         assert_eq!(None, order.waiting_place);
         assert_eq!(DesiredState::Live, order.desired_state);
+
+        let mut order = new_order_with_sent_place();
+        let rejection = PreCheckRejection::PlaceRejected {
+            request_id: request_id(2),
+            reason: PreCheckPlaceRejectionReason::RateLimitExceeds,
+        };
+        assert_order_panics_without_change(
+            &mut order,
+            "a place request can be pre-check rejected only before it is recorded in waiting_place",
+            |order| order.on_pre_check_rejection(&rejection),
+        );
 
         let mut order = live_order();
         let rejection = PreCheckRejection::PlaceRejected {
@@ -567,17 +629,15 @@ mod tests {
     }
 
     #[test]
-    fn pre_check_amend_and_cancel_rejections_clear_their_waitings() {
+    fn pre_check_amend_and_cancel_rejections_require_no_waiting_request() {
         let mut order = live_order();
-        order.waiting_amend = Some(request_id(2));
-        order.waiting_cancel = Some(request_id(3));
         let amendment_rejection = PreCheckRejection::AmendRejected {
             request_id: request_id(2),
             reason: PreCheckAmendRejectionReason::RateLimitExceeds,
         };
         order.on_pre_check_rejection(&amendment_rejection);
         assert_eq!(None, order.waiting_amend);
-        assert_eq!(Some(request_id(3)), order.waiting_cancel);
+        assert_eq!(None, order.waiting_cancel);
         assert_eq!(OrderStatus::Live, order.status);
         assert_eq!(DesiredState::Live, order.desired_state);
 
@@ -590,6 +650,51 @@ mod tests {
         assert_eq!(None, order.waiting_cancel);
         assert_eq!(OrderStatus::Live, order.status);
         assert_eq!(DesiredState::Live, order.desired_state);
+
+        let mut order = live_order();
+        order.waiting_amend = Some(request_id(2));
+        let amendment_rejection = PreCheckRejection::AmendRejected {
+            request_id: request_id(2),
+            reason: PreCheckAmendRejectionReason::RateLimitExceeds,
+        };
+        assert_order_panics_without_change(
+            &mut order,
+            "an amend request can be pre-check rejected only before it is recorded in waiting_amend",
+            |order| order.on_pre_check_rejection(&amendment_rejection),
+        );
+
+        let mut order = live_order();
+        order.waiting_cancel = Some(request_id(3));
+        let cancellation_rejection = PreCheckRejection::CancelRejected {
+            request_id: request_id(3),
+            reason: PreCheckCancelRejectionReason::RateLimitExceeds,
+        };
+        assert_order_panics_without_change(
+            &mut order,
+            "a cancel request can be pre-check rejected only before it is recorded in waiting_cancel",
+            |order| order.on_pre_check_rejection(&cancellation_rejection),
+        );
+
+        let mut order = filled_order();
+        let amendment_rejection = PreCheckRejection::AmendRejected {
+            request_id: request_id(4),
+            reason: PreCheckAmendRejectionReason::RateLimitExceeds,
+        };
+        assert_order_panics_without_change(
+            &mut order,
+            "a pre-check rejection cannot refer to a terminal order",
+            |order| order.on_pre_check_rejection(&amendment_rejection),
+        );
+
+        let cancellation_rejection = PreCheckRejection::CancelRejected {
+            request_id: request_id(5),
+            reason: PreCheckCancelRejectionReason::RateLimitExceeds,
+        };
+        assert_order_panics_without_change(
+            &mut order,
+            "a pre-check rejection cannot refer to a terminal order",
+            |order| order.on_pre_check_rejection(&cancellation_rejection),
+        );
     }
 
     #[test]
@@ -606,7 +711,7 @@ mod tests {
 
     #[test]
     fn place_rejection_rejects_only_new_orders() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.on_exchange(ExchangeReport::PlaceRejected);
         assert_eq!(OrderStatus::Rejected, order.status);
         assert_eq!(None, order.waiting_place);
@@ -622,7 +727,7 @@ mod tests {
 
     #[test]
     fn placed_opens_new_orders_and_ignores_late_reports() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.on_exchange(ExchangeReport::Placed);
         assert_eq!(OrderStatus::Live, order.status);
         assert_eq!(None, order.waiting_place);
@@ -650,7 +755,7 @@ mod tests {
 
     #[test]
     fn amended_opens_new_orders_and_closes_the_amend_request() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.waiting_amend = Some(request_id(2));
         order.on_exchange(ExchangeReport::Amended);
         assert_eq!(OrderStatus::Live, order.status);
@@ -722,7 +827,7 @@ mod tests {
 
     #[test]
     fn canceled_closes_open_orders_according_to_its_origin() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.waiting_cancel = Some(request_id(2));
         order.on_exchange(ExchangeReport::Canceled {
             origin: CancelOrigin::Exchange,
@@ -732,7 +837,7 @@ mod tests {
         assert_eq!(Some(request_id(2)), order.waiting_cancel);
         assert_eq!(DesiredState::Live, order.desired_state);
 
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.waiting_cancel = Some(request_id(3));
         order.on_exchange(ExchangeReport::Canceled {
             origin: CancelOrigin::Request,
@@ -804,7 +909,7 @@ mod tests {
 
     #[test]
     fn fills_advance_cumulative_quantity_to_filled() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.waiting_amend = Some(request_id(2));
         order.waiting_cancel = Some(request_id(3));
         order.on_exchange(ExchangeReport::OrderNewFill {
@@ -843,7 +948,7 @@ mod tests {
 
     #[test]
     fn a_fill_can_complete_a_new_order_directly() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.on_exchange(ExchangeReport::OrderNewFill {
             filled_size: dec!(10),
         });
@@ -903,7 +1008,7 @@ mod tests {
 
     #[test]
     fn order_filled_marks_open_orders_and_ignores_duplicates() {
-        let mut order = new_order();
+        let mut order = new_order_with_sent_place();
         order.waiting_amend = Some(request_id(2));
         order.waiting_cancel = Some(request_id(3));
         order.on_exchange(ExchangeReport::OrderFilled);
