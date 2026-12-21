@@ -1,0 +1,208 @@
+# 订单状态机 order
+
+单订单状态机和在途请求表在 `crates/strategy`：
+
+- `crates/strategy/src/order.rs`：订单字段、状态转移、预检查拒绝和交易所回报处理。
+- `crates/strategy/src/order_request.rs`：在途交易所请求的 `InflightRequestManager`。
+
+这两部分都是纯内存结构，不做网络 I/O，也不持有订单集合。接受策略命令、生成 `RequestId`、发送请求、接收 HTTP/WS 回报、保存已结束请求历史，以及同步 `Order` 和 `InflightRequestManager`，都属于尚未实现的 OrderManager；它的设计见 [`plan/order_manager.md`](../plan/order_manager.md)。
+
+## 标识
+
+三个 ID 类型都定义在 `order.rs`：
+
+- `OrderId = String`：交易所分配的订单号。只有交易所接受订单之后才有值，`Order.order_id` 因此是 `Option<OrderId>`。
+- `ClientOrderId = String`：我们系统内部的订单号，创建订单时就有，始终存在。
+- `RequestId = NonZeroU64`：本地请求号，由未来的 OrderManager 分配。当前代码没有请求号生成器，也没有自增计数器。
+
+请求表用 `ClientOrderId` 关联订单，而不是 `OrderId`；交易所回报只携带客户端订单号时不需要先知道交易所订单号。
+
+## Order 数据模型
+
+`Order` 的字段全部公开，没有构造函数，创建订单时用字段名构造，避免多个同类型参数在位置参数中写反。字段包括：
+
+- 身份和条款：`client_order_id`、`order_id: Option<OrderId>`、`order_type`、`instrument`、`side`、`price`、`size`、`post_only`、`reduce_only`。`OrderType` 只有 `Limit` 和 `Market`；当前它只是数据字段，不校验 market 单的价格。
+- 进度：`status`、`filled_size`。`filled_size` 是交易所报出的**累计成交量**，不是增量。
+- 策略意图：`desired_state`，只有 `Live` 和 `Canceled`。它是独立的 `DesiredState`，不是 `OrderStatus`。
+- 等待指针：`waiting_place`、`waiting_cancel`、`waiting_amend`，都是 `Option<RequestId>`。
+
+### OrderStatus
+
+| 状态 | 含义 | 终态 |
+|---|---|---|
+| `New` | 订单已创建，交易所尚未确认接受 | 否 |
+| `Live` | 交易所已接受订单，允许部分成交 | 否 |
+| `Rejected` | place 被预检查或交易所拒绝 | 是 |
+| `Canceled` | 交易所撤销，或发送前由策略撤回 | 是 |
+| `Filled` | 全部成交 | 是 |
+
+只允许以下转移：
+
+- `New → Live`、`New → Rejected`、`New → Canceled`、`New → Filled`
+- `Live → Canceled`、`Live → Filled`
+- `Rejected`、`Canceled`、`Filled` 不再变化
+
+部分成交不是单独的状态，仍为 `Live`，成交量在 `filled_size` 中。终态原因由导致终态的事件保留，不从状态名反推。
+
+### waiting 指针
+
+等待指针只表示 Order 当前期待结果的请求：
+
+- `amend(request_id)` 和 `cancel(request_id)` 由 OrderManager 在预检查通过、准备把请求交给发送侧时调用，写入对应的等待指针；`cancel` 同时把 `desired_state` 改为 `Canceled`。
+- pre-check 阶段的请求不写入等待指针，因此 `on_pre_check_rejection` 要求相关指针已经是 `None`；发送前撤回的 `cancel_before_place_sent` 也要求 `waiting_place` 已经是 `None`。
+- 交易所最终结果由 Order 处理后清除对应指针；终态不会自动清除无关的 amend/cancel 请求。
+- ack 不改变 Order 的任何字段，也不改变等待指针。
+
+Order 没有单独设置初始 `waiting_place` 的方法；初始订单由调用方构造字段，未来由 OrderManager 在 place request 交给发送时写入。`OrderManager` 尚未实现，因此这个同步流程目前只由测试中的构造辅助函数模拟。
+
+### desired_state
+
+`desired_state` 只记录策略意图，不属于订单状态机：
+
+- 创建时由调用方填 `Live`。
+- `cancel(request_id)` 和本地撤回 `cancel_before_place_sent` 把它改为 `Canceled`；一旦改为 `Canceled` 就不再回到 `Live`。
+- 风控、交易所报告、成交和订单终态都不会改变它；`desired_state = Canceled` 而实际状态为 `Filled` 或 `Rejected` 是合法组合。
+- 终态下的策略命令是无效事件，`amend`/`cancel` 直接 panic。
+
+策略命令的准入条件（`desired_state = Live` 且没有在途 amend）不在 Order 中检查；它属于 OrderManager 的预检查职责。`PreCheckAmendRejectionReason` 中保留了 `AmendAlreadyInFlight` 和 `OrderCanceling` 两个原因，供这部分使用。
+
+## 策略命令
+
+Order 只记录请求指针和订单状态，不检查预检查条件：
+
+- `amend(request_id)`：非终态下把 `waiting_amend` 设为 `Some(request_id)`。
+- `cancel(request_id)`：非终态下把 `desired_state` 设为 `Canceled`，并把 `waiting_cancel` 设为 `Some(request_id)`。
+- `cancel_before_place_sent()`：只在 `New` 且 `waiting_place` 已经是 `None` 时成立；把 `desired_state` 设为 `Canceled`、状态设为 `Canceled`。调用前由 OrderManager 确认 place request 仍在 `PendingSent`、未交给发送侧，并且没有其他未结束请求。
+
+终态下调用 `amend` 或 `cancel` 直接 panic；这是计划中的无效事件，不是本地拒绝。
+
+## 预检查拒绝
+
+`PreCheckRejection` 有三种变体，每个变体携带 `request_id` 和对应的原因：
+
+```rust
+PlaceRejected  { request_id, reason: PreCheckPlaceRejectionReason }
+AmendRejected  { request_id, reason: PreCheckAmendRejectionReason }
+CancelRejected { request_id, reason: PreCheckCancelRejectionReason }
+```
+
+当前原因类型只有以下值：
+
+- `PreCheckPlaceRejectionReason::RateLimitExceeds`
+- `PreCheckAmendRejectionReason::{RateLimitExceeds, AmendAlreadyInFlight, OrderCanceling}`
+- `PreCheckCancelRejectionReason::RateLimitExceeds`
+
+`Order::on_pre_check_rejection` 只判断 `Status` 和等待指针，不检查请求表或请求阶段：
+
+| 当前 status | PlaceRejected | AmendRejected | CancelRejected |
+|---|---|---|---|
+| `New` | `→ Rejected`（要求 `waiting_place` 为 `None`） | `—`（要求 `waiting_amend` 为 `None`） | `—`（要求 `waiting_cancel` 为 `None`） |
+| `Live` | `P` | `—`（要求 `waiting_amend` 为 `None`） | `—`（要求 `waiting_cancel` 为 `None`） |
+| `Rejected`、`Canceled`、`Filled` | `P` | `P` | `P` |
+
+所有变体在进入匹配前统一检查订单是否终态；place 分支还要求状态为 `New`。拒绝原因不参与 Order 的状态判断。OrderManager 负责在请求仍为 `PendingSent` 时构造拒绝、清除对应请求记录，并在调用 Order 前保证相关等待指针已经是 `None`。
+
+## 交易所报告
+
+交易所报告由 OrderManager 归一化成 `ExchangeReport` 后交给 `Order::on_exchange(report)`。报告不携带 request id 或订单号，Order 只按当前 status 处理并清除相应的等待指针；请求身份、请求阶段以及迟到/重复结果的归属由 OrderManager 在调用前检查。
+
+### ack
+
+`PlaceAcked`、`AmendAcked`、`CancelAcked` 对 Order 都是 no-op，不改变 status、`filled_size` 和等待指针。`AckReceived` 只是内部请求进度模型，用来统一处理会发 ack 和不会发 ack 的交易所：
+
+- `PendingSent`：请求已建立，尚未交给发送侧。
+- `PendingAck`：请求已交给发送侧，等待 ack 或最终结果。
+- `AckReceived`：收到了交易所 ack；有些交易所不会发送这一层，因此最终结果仍可以直接到达。
+
+ack 和请求历史由 OrderManager 处理，Order 完全不参与。
+
+### 最终结果和订单事实
+
+`ExchangeReport` 中不携带 request id。Order 只实现 status 层面的转移；请求阶段不合法、迟到 ack、已完成请求的最终结果、连续同类型请求的归属等规则，仍由未来的 OrderManager 校验和记录。
+
+下表列出 Order 对非 ack 报告的状态处理。`—` 表示 status 不变；`L` 表示打印 warn 且 status 不变；`P` 表示 panic。表中没有把 `OrderManager` 的请求阶段校验算进去。
+
+| 当前 status | PlaceRejected | Placed | Amended | AmendRejected | CancelRejected | Canceled |
+|---|---|---|---|---|---|---|
+| `New` | `→ Rejected` | `→ Live` | `→ Live` | `—` | `—` | `→ Canceled` |
+| `Live` | `P` | `L` | `—` | `—` | `—` | `→ Canceled` |
+| `Rejected` | `P` | `P` | `P` | `L` | `L` | `P` |
+| `Canceled` | `P` | `L` | `L` | `L` | `L` | `L` |
+| `Filled` | `P` | `L` | `L` | `L` | `L` | `P` |
+
+处理细节：
+
+- `PlaceRejected` 只在 `New` 下有效，清除 `waiting_place` 并进入 `Rejected`。
+- `Placed` 把 `New` 推进到 `Live`，清除 `waiting_place`；在 `Live`、`Canceled`、`Filled` 下是迟到报告。
+- `Amended` 在 `New` 下清除 `waiting_place` 和 `waiting_amend` 并进入 `Live`；在 `Live` 下只清除 `waiting_amend`；在终态下清除 `waiting_amend` 并打印迟到 warn。
+- `AmendRejected` 清除 `waiting_amend`；订单终态时打印迟到 warn。
+- `CancelRejected` 清除 `waiting_cancel`；订单终态时打印迟到 warn。
+- `Canceled { origin }` 把 `New`/`Live` 推进到 `Canceled`。`origin = Exchange` 表示交易所主动撤单，不清除在途 cancel 请求；`origin = Request` 表示我们 cancel 请求的回答，清除 `waiting_cancel`，但不影响在途 amend。`New` 下无论来源都清除 `waiting_place`。`Canceled` 下再次收到是迟到报告。
+- 订单一旦离开 `New`，place 请求就结束；上表中所有离开 `New` 的分支都清除 `waiting_place`。
+- 终态不会清除仍在途的 amend/cancel 请求；只有该请求自己的最终结果才清除对应指针。
+
+### 成交
+
+`OrderNewFill { filled_size }` 是累计成交量。Order 先拒绝非正数或大于 `size` 的值，再按当前 status 处理：
+
+| 当前 status | OrderNewFill | OrderFilled |
+|---|---|---|
+| `New` | `→ Live`；累计成交量达到 `size` 时 `→ Filled`，清除 `waiting_place` | `→ Filled`，清除 `waiting_place` |
+| `Live` | `→ Live`；达到 `size` 时 `→ Filled` | `→ Filled` |
+| `Rejected` | `P` | `P` |
+| `Canceled` | 累计成交量不增加则 `L`；增加则 `P` | `P` |
+| `Filled` | 累计成交量不增加则 `L`；增加则 `P` | `L` |
+
+全成交不结束 cancel/amend 请求，部分成交也不改变它们。终态的重复成交报告保持 status 不变。
+
+## 无效事件与 panic
+
+Order 的无效组合（命令在终态到达、终态后被 Filled/Rejected、非法成交数量、新的成交增加终态订单的累计成交量、对终态订单的预检查拒绝等）都通过 `unexpected` 直接 panic。panic 文案包含原因、输入事件和完整的 `Order` 状态；例如：
+
+```text
+unexpected order state: ...; input=...; order=Order { ... }
+```
+
+迟到的订单报告只打印 warn，不改 status。所有 ack 在 Order 中都是 no-op；请求级的迟到 ack 和已结束请求的重复最终结果，需要 OrderManager 保存历史后按请求身份处理。当前 Order 不会检查一个 `ExchangeReport` 是否对应某个已经结束或仍在途的 request。
+
+## InflightRequestManager
+
+`InflightRequestManager` 是一个以 `RequestId` 为键的 newtype，内部只保留仍在途的请求；收到最终结果后请求立刻被移除。它不保留结束历史，历史由未来的 OrderManager 自己保存。
+
+`RequestRecord` 保存：
+
+- `client_order_id`：本系统订单号，用来关联 Order。
+- `kind`：`Place`、`Amend` 或 `Cancel`。
+- `status`：`RequestStatus`。
+
+方法：
+
+- `start(request_id, client_order_id, kind)`：插入 `PendingSent`；同一个 id 已存在时 panic。
+- `status(request_id)`：返回在途状态；不存在或已经结束都返回 `None`。
+- `mark_sent(request_id)`：只允许 `PendingSent → PendingAck`。
+- `acknowledge(request_id)`：只允许 `PendingAck → AckReceived`。
+- `complete(request_id)`：删除一条在途请求；不存在时 panic。
+- `abort(request_id)`：调用 `complete`，单独的名字表示请求是在发出前作废，而不是收到交易所最终结果。
+
+请求状态不变量由这些方法检查，所有 panic 文案都包含 request id 和相关请求记录。`InflightRequestManager` 不生成 `RequestId`，也不做 `ClientOrderId` 到 `RequestId` 的反向索引；这些归 OrderManager。
+
+## 测试
+
+- `order.rs` 的单元测试覆盖策略命令、终态拒绝、本地撤回、预检查拒绝、交易所报告、成交和所有 `L`/`P` 分支。
+- `order_request.rs` 的单元测试覆盖请求创建、状态推进、完成/作废和重复/缺失 id 的 panic。
+- 因为 OrderManager 尚未实现，以下场景暂不在代码中有测试，测试模块顶部留有说明，等 OrderManager 落地后补回：
+  - 请求仍在 `PendingSent` 时收到交易所报告；
+  - 已结束请求的迟到 ack、重复最终结果及其请求归属；
+  - Order 等待指针与请求表在发送、回报路径上的同步；
+  - 本地撤回的完整准入条件；
+  - amend 准入拒绝（已有 amend 或订单正在撤单）。
+
+## 未实现
+
+以下都是 OrderManager 或交易所接入层的工作，不在当前代码中：
+
+- 生成并分配请求 id、创建 `RequestRecord`、发送 HTTP/WS 请求和接收原始回报。
+- 策略命令准入、`desired_state` 驱动的撤单协调和重试。
+- 已结束请求历史的保存，以及迟到 ack/重复最终结果的归属。
+- 用交易所的 update id 或订单版本合并订单快照，更新价格、数量、成交量和状态；以及把交易所订单号写入 `order_id`。
+- 同一订单上的事件串行化和不同订单的并发调度。

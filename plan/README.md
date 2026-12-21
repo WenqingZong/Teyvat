@@ -9,6 +9,7 @@
 | [`latency.md`](latency.md) | 延迟：ring 预映射、生产裸机内核隔离、现货 trades 整帧发布等提速方向（换机后需在新机重测） |
 | [`market_data_provider.md`](market_data_provider.md) | 行情服务：Coindesk 检查、订阅持久化、OKX、替换 bcast（长远） |
 | [`kline.md`](kline.md) | 策略侧 K 线 buffer（provider 侧订阅、实时 ring 和 `/k_line_history` 已实现） |
+| [`order_manager.md`](order_manager.md) | 订单管理器：策略命令接入、请求历史与迟到回报、订单快照、事件调度和撤单重试（Order 状态机已实现，见 [`architecture/order.md`](../architecture/order.md)） |
 
 ## 部署后的手工步骤
 
