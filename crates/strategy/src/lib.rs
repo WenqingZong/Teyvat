@@ -3,9 +3,14 @@
 
 pub mod client;
 pub mod config;
+pub mod connector;
+mod exchanges;
+pub mod framework;
 pub mod kline_history;
 pub mod order;
+pub mod order_manager;
 pub mod order_request;
+pub mod position_manager;
 mod strategy;
 
 pub use strategy::Strategy;

@@ -56,6 +56,10 @@ name = "market_data_recorder"
 path = "src/bin/market_data_recorder.rs"
 
 [[bin]]
+name = "strategy_scaffold"
+path = "src/bin/strategy_scaffold.rs"
+
+[[bin]]
 name = "market_data_provider"
 path = "src/bin/market_data_provider.rs"
 
