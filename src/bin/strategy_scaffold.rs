@@ -1,18 +1,23 @@
 use std::collections::HashSet;
 use std::num::NonZeroU64;
+use std::panic::set_hook;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{ExitCode, exit};
+use std::sync::Mutex;
 
 use clap::Parser;
 use tracing::{error, info};
+use tracing_appender::non_blocking::WorkerGuard;
 
 use layline::logging::init_tracing;
 use layline::types::{MarketData, Topic};
 use strategy::Strategy;
 use strategy::config::StrategyConfig;
-use strategy::framework;
+use strategy::framework::{self, StrategyNonHotPathRuntime};
 use strategy::order_manager::OrderManager;
 use strategy::position_manager::PositionManager;
+
+static LOG_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 
 #[derive(Parser)]
 #[command(about = "Development scaffold for the strategy execution framework")]
@@ -44,20 +49,48 @@ impl Strategy for ScaffoldStrategy {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    let _log_guard = init_tracing();
+    *LOG_GUARD
+        .lock()
+        .expect("nothing panics while holding LOG_GUARD") = Some(init_tracing());
+    exit_on_panic();
     let config = match StrategyConfig::load(&arguments.config) {
         Ok(config) => config,
         Err(error) => {
             error!("fatal: {error:#}");
-            return ExitCode::FAILURE;
+            flush_logs_and_exit(1);
+        }
+    };
+    let runtime = match StrategyNonHotPathRuntime::start(&config, shutdown) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            error!("fatal: {error:#}");
+            flush_logs_and_exit(1);
         }
     };
     let mut strategy = ScaffoldStrategy::default();
-    match framework::run(&config, &mut strategy) {
-        Ok(()) => ExitCode::SUCCESS,
+    match framework::run(&config, &mut strategy, runtime) {
+        Ok(()) => flush_logs_and_exit(0),
         Err(error) => {
             error!("fatal: {error:#}");
-            ExitCode::FAILURE
+            flush_logs_and_exit(1);
         }
     }
+}
+
+fn exit_on_panic() {
+    set_hook(Box::new(|panic_info| {
+        error!("fatal panic: {panic_info}");
+        flush_logs_and_exit(1);
+    }));
+}
+
+fn shutdown() {
+    flush_logs_and_exit(0);
+}
+
+fn flush_logs_and_exit(code: i32) -> ! {
+    if let Ok(mut log_guard_option) = LOG_GUARD.lock() {
+        drop(log_guard_option.take());
+    }
+    exit(code);
 }

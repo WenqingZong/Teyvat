@@ -1,10 +1,10 @@
 use std::collections::{BTreeSet, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tokio::runtime::Builder as RuntimeBuilder;
-use tokio::sync::mpsc::channel;
+use tokio::runtime::{Builder as RuntimeBuilder, Handle, Runtime};
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{Sender, channel};
 use tracing::info;
 
 use crate::Strategy;
@@ -17,6 +17,8 @@ use crate::order_manager::OrderManager;
 use crate::position_manager::PositionManager;
 use crate::server;
 use layline::affinity::pin_current_thread;
+use layline::celestia::Sample;
+use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::gnosis::client::GnosisClient;
 use layline::shared_memory::MarketDataReader;
 use layline::types::{Exchange, Topic};
@@ -25,23 +27,75 @@ const NON_HOT_PATH_WORKER_THREADS: usize = 1;
 const NON_HOT_PATH_THREAD_NAME: &str = "non-hot-path";
 const UPDATE_QUEUE_CAPACITY: usize = 1024;
 
+/// The background runtime and Celestia reporting owned by one strategy process.
+///
+/// Construct it before the strategy so the strategy can spawn its own tasks on the same runtime
+/// and, if it reports latency samples, clone the sample sender. `run` then takes ownership.
+pub struct StrategyNonHotPathRuntime {
+    runtime: Runtime,
+    sample_sender: Sender<Sample>,
+}
+
+impl StrategyNonHotPathRuntime {
+    /// Applies the configured affinity, creates the non-hot-path runtime and starts process
+    /// monitoring and the Celestia reporter. `shutdown` is called when the reporter stops.
+    pub fn start(config: &StrategyConfig, shutdown: fn()) -> Result<Self> {
+        config.apply_affinity()?;
+        // When affinity is configured, apply_affinity has already confined this process to the
+        // housekeeping CPUs, so this runtime's worker and blocking threads inherit the non-hot-path
+        // CPUs. The main thread is the hot poller.
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(NON_HOT_PATH_WORKER_THREADS)
+            .thread_name(NON_HOT_PATH_THREAD_NAME)
+            .enable_all()
+            .build()
+            .context("failed to start the non-hot-path runtime")?;
+        let reporting_interval = Duration::from_secs(config.celestia_report_interval_seconds.get());
+        let reporter_config = ReporterConfig::new(
+            config.celestia_client_config.clone(),
+            config.strategy_name.clone(),
+        );
+        let (sample_sender, reporter) =
+            spawn_reporting(runtime.handle(), reporter_config, reporting_interval);
+        runtime.spawn(async move {
+            reporter
+                .await
+                .expect("the Celestia reporter panics only on a bug");
+            info!("shutting down");
+            shutdown();
+        });
+        Ok(Self {
+            runtime,
+            sample_sender,
+        })
+    }
+
+    /// The handle the strategy uses for its own background tasks.
+    pub fn handle(&self) -> Handle {
+        self.runtime.handle().clone()
+    }
+
+    /// A sender for latency samples that goes through the framework's Celestia reporter.
+    pub fn sample_sender(&self) -> Sender<Sample> {
+        self.sample_sender.clone()
+    }
+}
+
 /// Runs a strategy's main loop on the calling thread.
 ///
-/// The calling thread polls the shared-memory market data rings and consumes exchange updates from
-/// the non-hot-path runtime. The strategy, `OrderManager` and `PositionManager` live on that thread.
-pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> {
-    config.apply_affinity()?;
-    // When affinity is configured, apply_affinity has already confined this process to the
-    // housekeeping CPUs, so this runtime's worker and blocking threads inherit the non-hot-path
-    // CPUs. The main thread is the hot poller.
-    let non_hot_path_runtime = RuntimeBuilder::new_multi_thread()
-        .worker_threads(NON_HOT_PATH_WORKER_THREADS)
-        .thread_name(NON_HOT_PATH_THREAD_NAME)
-        .enable_all()
-        .build()
-        .context("failed to start the non-hot-path runtime")?;
+/// The strategy, `OrderManager` and `PositionManager` live on the calling thread. The runtime and
+/// Celestia reporting are supplied by [`StrategyNonHotPathRuntime`].
+pub fn run(
+    config: &StrategyConfig,
+    strategy: &mut impl Strategy,
+    non_hot_path_runtime: StrategyNonHotPathRuntime,
+) -> Result<()> {
+    let StrategyNonHotPathRuntime {
+        runtime,
+        sample_sender: _,
+    } = non_hot_path_runtime;
     server::spawn(
-        non_hot_path_runtime.handle(),
+        runtime.handle(),
         config.strategy_name.clone(),
         config.demo,
         config.http_port,
@@ -54,12 +108,12 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
         config.demo,
         config.topics.iter().copied().collect(),
     )?;
-    let subscriptions = non_hot_path_runtime.block_on(provider_session.subscribe())?;
+    let subscriptions = runtime.block_on(provider_session.subscribe())?;
     let subscription_count = subscriptions.len();
     info!("subscribed to {subscription_count} market data topics");
     let mut instrument_rules = provider_session.instrument_rules();
     let initial_instrument_rules = instrument_rules.borrow_and_update().clone();
-    non_hot_path_runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
+    runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
     let reader = MarketDataReader::open(&subscriptions)?;
 
     let (update_sender, mut update_receiver) = channel(UPDATE_QUEUE_CAPACITY);
@@ -67,7 +121,7 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
     let gnosis_client = GnosisClient::new(&config.gnosis_client_config)
         .context("failed to create the Gnosis client")?;
     let (order_entry_background, order_entry_session_receiver) =
-        spawn_order_entry_service(&non_hot_path_runtime, config.demo, &gnosis_client);
+        spawn_order_entry_service(&runtime, config.demo, &gnosis_client);
     let mut order_manager = OrderManager::new(
         order_entry_background,
         order_entry_session_receiver,
@@ -78,7 +132,7 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
     // connection created above.
     for exchange in configured_exchanges(&config.topics) {
         spawn_exchange_connector(
-            &non_hot_path_runtime,
+            &runtime,
             exchange,
             config.demo,
             &gnosis_client,

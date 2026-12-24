@@ -72,7 +72,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 
 - **行情契约**：`types`（一个类型一个文件：`Instrument`、`InstrumentRule`、`InstrumentRules`、`Topic`、`Bbo`、`Trade`、`OrderBook`、`Price`、`Kline` 等；`InstrumentRule` 是每个 instrument 的 price/quantity step、min quantity、min notional 和交易所 symbol，`InstrumentRules` 是它的 `HashMap`，见 [`market_data_provider.md`](market_data_provider.md)）、`shared_memory`（每个策略自己的 ring：文件格式、`MarketDataReader`、`MarketDataWriter`、`SerializedMarketData`）、`provider_api`（行情服务对策略的 HTTP 契约）。
 - **Phanes 协议**：`noise`（Noise_IK 加密层：客户端在消息 1 里带上自己的公钥，服务按公钥认出客户端；公钥和私钥一样放在 `SecretBox` 里）、`gnosis`（目录：`mod.rs` 是协议的服务端和客户端两半，两端不会走样，以及 Phanes 能发放的全部 gnosis 的 `GnosisId` 枚举；`client.rs` 是客户端的配置表 `GnosisClientConfig`（`[gnosis_client]`）和 HTTP 客户端 `GnosisClient`，MDP 和策略共用；每个交易所一个文件放它的 key 类型，如 `gnosis/binance.rs`。每个 id 对应一个 `deny_unknown_fields` 的 key 类型，如 `BinanceApiKey { api_key, secret_key }`、`BinanceSbeApiKey { api_key }`；`Gnosis` trait 由类型给出它的实盘和 demo id，客户端按类型取 gnosis，不会配错 id，收到的 gnosis 直接按该类型解析。新增一种 gnosis 要改这里和 Phanes 的 `[gnoses]`，并重新部署 Phanes 和用到它的服务）。
-- **Celestia**：`celestia`（`mod.rs` 是协议：Noise 握手的 `Initiator` / `Responder`、`Session`、`Batch`、`Sample`、`Ack`；`Batch.samples` 的每一项是 `Sample::Process(ProcessMetrics)` 或 `Sample::Latency(LatencyReport)`；`client.rs` 是上报端：`[celestia_client]` 配置表 `CelestiaClientConfig`、`ReporterConfig`、async 任务 `run_celestia_reporter`、`spawn_reporting`），Phanes 用协议的服务端那一半，market_data_provider、market_data_recorder 和 release 构建的 latency_analyzer 用上报端。策略一个窗口的延迟报告类型和打印格式在 `celestia::latency`；steal 的采样在 latency_analyzer binary 内联的 `steal` 模块。
+- **Celestia**：`celestia`（`mod.rs` 是协议：Noise 握手的 `Initiator` / `Responder`、`Session`、`Batch`、`Sample`、`Ack`；`Batch.samples` 的每一项是 `Sample::Process(ProcessMetrics)` 或 `Sample::Latency(LatencyReport)`；`client.rs` 是上报端：`[celestia_client]` 配置表 `CelestiaClientConfig`、`ReporterConfig`、async 任务 `run_celestia_reporter`、`spawn_reporting`），Phanes 用协议的服务端那一半，market_data_provider 和所有通过 framework 运行的策略用上报端。策略一个窗口的延迟报告类型和打印格式在 `celestia::latency`；steal 的采样在 latency_analyzer binary 内联的 `steal` 模块。
 - **进程监控**：`process_metrics`（`run_process_monitor(interval, sample_sender_option)` 是一个 async 任务，由各进程 spawn 到自己的 tokio runtime 上：每个间隔读一次本进程的计数器、打两行 info 日志，有 sender 时再把 `ProcessMetrics` 经 `From` 转换后交出去，所以同一条 channel 也能运延迟报告；供上报 Phanes Celestia。见下文「进程监控」和「线程模型」）。
 - **WebSocket**：`websocket`（MDP 和策略共用的异步连接层：`WebSocketClient`、`TungsteniteClient`、`WebSocketConnection`、`Heartbeat`、`Keepalive`、`WebSocketTarget`、测试用 mock venue；`WebSocketTarget` 把实际 URL 放在 `SecretString` 里并单独保存日志 URL；每个连接都启用内核接收时间戳，读取方决定是否使用这些字段；`EndpointSet` 和 topic 订阅逻辑留在 MDP）。
 - **服务基础设施**：`config`（`LogUrl`：让配置用 `#[derive(Debug)]` 也能把 URL 打成一行）、`bark`（Bark 加密推送和 `Notifier`：release 构建走 Bark，debug 构建打日志）、`secrets`（读取权限必须为 600 的密钥文件；`read_secret_toml` 读取并解析 600 的 TOML 配置，解析错误不引用原文）、`logging`（`init_tracing`）、`build`（`RELEASE_BUILD`、`build_profile`、`GIT_COMMIT_HASH`：layline 的 `build.rs` 在编译时执行 `git rev-parse HEAD` 写入，只在 HEAD、`refs/heads` 或 `packed-refs` 变化时重跑；不反映未提交的改动，不在 git 仓库里构建会失败）、`time`（墙钟时间、交易所时间戳的毫秒/微秒换算、`NANOSECONDS_PER_SECOND`、`/info` 的时间格式、可注入的 `Clock`/`RealClock`）、`http`（各 HTTP 客户端共用的请求超时 `REQUEST_TIMEOUT` 和重试退避常量 `INITIAL_RETRY_DELAY` / `MAX_RETRY_DELAY`）、`rate_limit`（交易所 REST 的限速契约 `RateLimiter` 和 fixed window / sliding window 两种实现：固定窗口对齐到绝对窗口边界，两者都只放行交易所文档容量的 95%，超限时返回最早能放行的时刻；同步实现，状态在 mutex 里，等待由调用方做）、`rest`（交易所 REST 的限速客户端 `Client`：每个 host 一个 `RateLimiter` 预算，请求前等待额度；429/418 说明 limiter 记账有 bug，记 error 并 panic；`Host`、`HostBudget`）、`backoff`（指数退避）、`shutdown`（`shutdown_signal` 等待 SIGINT 或 SIGTERM，返回 `ShutdownSignal`；三个服务和 `examples/celestia.rs` 共用）。
@@ -114,7 +114,7 @@ thread metrics (cpu, voluntary/involuntary context switches per second): latency
 
 这些读取由内核在内存里现场生成，不拿其他线程会持有的锁（不读 `smaps`，它要拿 `mmap_lock`）。每次读取会占住所在 runtime 的 worker 1–3 ms，所以监控任务不放在热路径上。读取失败只 `warn!` 并跳过这个间隔，不让进程退出。唯一的例外是两次读数之间单调时钟没有前进：这说明机器本身坏了，监控任务 panic；三个服务的 panic hook 都会让整个进程退出（tokio 只会结束 panic 的那个任务，但 hook 先于它运行）。线程在被列出后退出、fd 在被列出后关闭都属正常，直接跳过。
 
-Phanes、market_data_provider、latency_analyzer 和 market_data_recorder 都在加载配置后立即启动监控；Phanes 在装好 panic hook 之后才启动，监控任务 panic 时和其他 panic 一样推送并退出。market_data_provider、market_data_recorder 和 release 构建的 latency_analyzer 还把每个样本交给 `layline::celestia::client` 上报给 Phanes（见 [`phanes.md`](phanes.md)「Celestia 简化版的现状」），Phanes 写 ClickHouse 后才回 ack；debug 构建的 latency_analyzer 只打日志、不发送。
+Phanes、market_data_provider 和所有通过 framework 运行的策略都在加载配置后立即启动监控；Phanes 在装好 panic hook 之后才启动，监控任务 panic 时和其他 panic 一样推送并退出。market_data_provider 和 framework 策略把进程样本交给 `layline::celestia::client` 上报给 Phanes（见 [`phanes.md`](phanes.md)「Celestia 简化版的现状」），Phanes 写 ClickHouse 后才回 ack；release 构建的 latency_analyzer 还发送延迟报告，debug 构建不发送延迟样本。
 
 ## 线程模型
 
@@ -124,8 +124,8 @@ Phanes、market_data_provider、latency_analyzer 和 market_data_recorder 都在
 |---|---|---|
 | Phanes | 服务本身的多线程 runtime | HTTP 服务、推送、进程监控 |
 | market_data_provider | `#[tokio::main]` 的 runtime | HTTP API、coordinator、租约、进程监控、Celestia 上报，以及 Binance 的 depth 快照、告警和 WebSocket 主机名解析 |
-| latency_analyzer | 一个只有一个 worker 的 `background` runtime | 订阅和 resubscribe、延迟报告、进程监控、Celestia 上报 |
-| market_data_recorder | 一个只有一个 worker 的 `background` runtime | 订阅和 resubscribe、ClickHouse 批量写入及失败重试、进程监控、Celestia 上报 |
+| latency_analyzer | framework 的 `non-hot-path` runtime | 订阅和 resubscribe、连接器和下单连接、控制 API、延迟窗口定时器、行情快照打印、进程监控、Celestia 上报、信号退出 |
+| market_data_recorder | framework 的 `non-hot-path` runtime | 订阅和 resubscribe、连接器和下单连接、控制 API、ClickHouse 批量写入及失败重试、K 线历史拉取、进程监控、Celestia 上报、信号退出 |
 
 layline 里的组件（如 `run_process_monitor`）只提供 async 任务，不自己开线程或 runtime，由进程决定放在哪里。加功能时加任务，不加线程。
 

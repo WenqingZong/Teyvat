@@ -4,7 +4,7 @@
 
 ## 代码分布
 
-- `crates/strategy/src/framework.rs`：`run` 创建非热路径 runtime、订阅行情服务、按交易所创建连接器，并在调用线程上运行主循环。
+- `crates/strategy/src/framework.rs`：`StrategyNonHotPathRuntime::start` 创建非热路径 runtime 并启动进程监控和 Celestia reporter；`run` 使用这个 runtime 订阅行情服务、按交易所创建连接器，并在调用线程上运行主循环。
 - `crates/strategy/src/server.rs`：策略自己的本地控制 API，只提供 `GET /info` 和 `GET /connected_apis`；绑定 `127.0.0.1:http_port`，运行在背景 runtime 上。
 - `crates/strategy/src/connector.rs`：`ExchangeConnector` 接口、`ExchangeUpdate` 和连接器运行循环；这里不包含任何交易所专属代码。
 - `crates/strategy/src/exchanges/`：各家交易所的连接器实现；`mod.rs` 把交易所映射到具体连接器。`binance/` 包含 Binance user data stream 的端点、签名、listenKey 和连接维护；`okx.rs` 目前是 dummy。具体连接器依赖 `connector.rs` 的接口，所以这个映射留在具体类型旁边，`connector.rs` 不依赖任何交易所。
@@ -16,11 +16,11 @@
 - `crates/layline/src/gnosis/client.rs`：MDP 和策略共用的 Phanes Gnosis HTTP 客户端；策略通过它取得 `BinanceApiKey`。
 - `src/bin/strategy_scaffold.rs`：开发用脚手架二进制，加载 `strategy.toml`，订阅行情并打印每个 topic 的第一条行情。
 
-`Strategy` trait 在 `crates/strategy/src/strategy_trait.rs`，只有一个入口 `on_market_data`。框架在同一个主线程调用它，并传入 `&mut OrderManager` 和 `&PositionManager`。策略通过 `place`、`cancel`、`amend` 直接操作订单，通过 `in_flight_orders` 读取当前在途订单；它不接触连接、请求号或签名。不交易的策略直接忽略这两个参数。
+`Strategy` trait 在 `crates/strategy/src/strategy_trait.rs`，只有一个入口 `on_market_data`。框架在同一个主线程调用它，并传入 `&mut OrderManager` 和 `&PositionManager`。策略通过 `place`、`cancel`、`amend` 直接操作订单，通过 `in_flight_orders` 读取当前在途订单；它不接触连接、请求号或签名。不交易的策略直接忽略这两个参数。策略在构造前先调用 `StrategyNonHotPathRuntime::start`，从它取 runtime handle 和 Celestia sample sender；策略自己的周期任务和延迟样本因此也使用 framework 的 runtime 和 reporter。
 
 ## 启动和线程
 
-`framework::run` 在调用线程上运行，先应用配置里的 CPU 亲和性，再创建一个只有一个 worker、名为 `non-hot-path` 的多线程 tokio runtime。它在 runtime 上启动控制 API，然后用 `ProviderSession` 向行情服务订阅配置里的全部 topic，启动 `/resubscribe` 后台任务，打开共享内存 ring，然后才进入主循环。如果配置了 `[affinity]` 的 `poller`，主线程在进入循环前绑定到那个 CPU；非热路径任务在 housekeeping CPU 上。
+`StrategyNonHotPathRuntime::start` 在构造策略之前应用配置里的 CPU 亲和性，创建一个只有一个 worker、名为 `non-hot-path` 的多线程 tokio runtime，并在这个 runtime 上启动进程监控和 Celestia reporter。之后策略用它的 handle 和 sample sender 构造自己的周期任务；`framework::run` 接管 runtime，启动控制 API，用 `ProviderSession` 订阅配置里的全部 topic，启动 `/resubscribe` 后台任务，打开共享内存 ring，然后进入主循环。信号到达时 reporter 结束，watcher 调用 binary 提供的退出函数；binary flush 日志并退出，主循环由进程退出终止，不做每轮 shutdown 检查。如果配置了 `[affinity]` 的 `poller`，主线程在进入循环前绑定到那个 CPU；非热路径任务在 housekeeping CPU 上。
 
 非热路径 runtime 还拥有连接器任务和下单连接的后台服务。连接器按配置中出现的交易所创建，不接收 instrument 列表：订单更新和仓位更新的私有 WebSocket 都是账户级的，不按 instrument 订阅。配置里的 `topics` 仍由 `ProviderSession` 按完整 topic 订阅行情，并决定哪些交易所需要连接器；`topics` 里出现 Binance 现货或永续时，后台同时为对应的下单连接发起连接。
 
@@ -87,7 +87,7 @@ Binance 现货 user data 流会推送余额和订单事件，永续流会推送 
 
 配置使用 `strategy.toml`。`topics` 决定行情服务的订阅，以及需要为哪些交易所创建私有连接器；instrument 列表不传给连接器，因为私有连接不按 instrument 订阅。`demo` 决定连接器使用 demo 还是实盘端点，也决定 Gnosis 请求的 `binance_{demo,real}` id；`strategy_name` 用于行情订阅和控制 API；`http_port` 决定控制 API 在 `127.0.0.1` 上的端口。`[gnosis_client]` 必须配置，部署脚本从行情服务配置复制这台机器的 Gnosis 客户端密钥；策略用它向 Phanes 取得 `BinanceApiKey`。当前实现按一个策略绑定每个交易所的一个账户处理，不发送账户字段。
 
-控制 API 的 `/info` 返回 git commit、策略名、`demo`、UTC 服务器时间和构建类型（`release` 或 `debug`）；`/connected_apis` 返回策略连接器直接调用的交易所端点。新框架里的策略通过 `exchanges::connected_apis()` 返回 Binance 的私有流端点；`latency_analyzer` 和 `market_data_recorder` 不直接连接交易所，所以它们的列表为空。服务只绑定回环地址。
+控制 API 的 `/info` 返回 git commit、策略名、`demo`、UTC 服务器时间和构建类型（`release` 或 `debug`）；`/connected_apis` 返回策略连接器直接调用的交易所端点。所有使用 framework 的策略都通过 `exchanges::connected_apis()` 返回其 topic 涉及交易所的私有流和下单连接端点；`latency_analyzer` 和 `market_data_recorder` 本身不使用订单接口，但框架仍按 topics 为它们建立私有流和下单连接。服务只绑定回环地址。
 
 ## 测试
 
@@ -112,4 +112,4 @@ Binance 现货 user data 流会推送余额和订单事件，永续流会推送 
 - 仓位流连接时和重连后都没有初始快照，仓位不变时也不周期推送；启动和重连的查询恢复方式仍待定。
 - 策略在 `on_market_data` 中通过 `OrderManager` 提交 place/cancel 并读取在途订单；`PositionManager` 已经传入，但仍未提供实际仓位数据。
 - `strategy_scaffold` 和 `random_strategy` 只初始化日志并运行框架；`random_strategy` 仅用于 demo 验证下单/撤单和收集交易所应答，不解析应答。
-- `latency_analyzer` 和 `market_data_recorder` 仍使用各自的启动流程，尚未迁移到这个框架。
+- `latency_analyzer` 和 `market_data_recorder` 已迁移到 `framework::run`；延迟窗口定时器、行情打印、ClickHouse writer 和历史拉取都使用 framework 的 runtime。所有基于 framework 的策略都会启动进程监控和 Celestia reporter。

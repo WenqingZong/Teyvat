@@ -1,19 +1,22 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::panic::set_hook;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{ExitCode, exit};
+use std::sync::Mutex;
 
 use clap::Parser;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
 use tracing::{error, info, warn};
+use tracing_appender::non_blocking::WorkerGuard;
 
 use layline::logging::init_tracing;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{Exchange, Instrument, InstrumentRule, MarketData, Side, UnderlyingType};
 use strategy::Strategy;
 use strategy::config::StrategyConfig;
-use strategy::framework;
+use strategy::framework::{self, StrategyNonHotPathRuntime};
 use strategy::order::{DesiredState, Order, OrderStatus, OrderType};
 use strategy::order_manager::OrderManager;
 use strategy::position_manager::PositionManager;
@@ -21,6 +24,8 @@ use strategy::position_manager::PositionManager;
 const OPERATION_INTERVAL_NANOSECONDS: u64 = 2_000_000_000;
 const MAX_ORDER_NOTIONAL_SIZE: Decimal = dec!(10);
 const PRICE_OFFSET_TICKS: u64 = 5;
+
+static LOG_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 
 #[derive(Parser)]
 #[command(about = "Random demo trading strategy that exercises order placement and cancellation")]
@@ -235,25 +240,53 @@ fn random_quantity(price: Decimal, rule: &InstrumentRule) -> Option<Decimal> {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    let _log_guard = init_tracing();
+    *LOG_GUARD
+        .lock()
+        .expect("nothing panics while holding LOG_GUARD") = Some(init_tracing());
+    exit_on_panic();
     let config = match StrategyConfig::load(&arguments.config) {
         Ok(config) => config,
         Err(error) => {
             error!("fatal: {error:#}");
-            return ExitCode::FAILURE;
+            flush_logs_and_exit(1);
         }
     };
     if !config.demo {
         panic!("random_strategy only runs with demo = true");
     }
-    let mut strategy = RandomStrategy::default();
-    match framework::run(&config, &mut strategy) {
-        Ok(()) => ExitCode::SUCCESS,
+    let runtime = match StrategyNonHotPathRuntime::start(&config, shutdown) {
+        Ok(runtime) => runtime,
         Err(error) => {
             error!("fatal: {error:#}");
-            ExitCode::FAILURE
+            flush_logs_and_exit(1);
+        }
+    };
+    let mut strategy = RandomStrategy::default();
+    match framework::run(&config, &mut strategy, runtime) {
+        Ok(()) => flush_logs_and_exit(0),
+        Err(error) => {
+            error!("fatal: {error:#}");
+            flush_logs_and_exit(1);
         }
     }
+}
+
+fn exit_on_panic() {
+    set_hook(Box::new(|panic_info| {
+        error!("fatal panic: {panic_info}");
+        flush_logs_and_exit(1);
+    }));
+}
+
+fn shutdown() {
+    flush_logs_and_exit(0);
+}
+
+fn flush_logs_and_exit(code: i32) -> ! {
+    if let Ok(mut log_guard_option) = LOG_GUARD.lock() {
+        drop(log_guard_option.take());
+    }
+    exit(code);
 }
 
 #[cfg(test)]

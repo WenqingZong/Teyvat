@@ -9,33 +9,23 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use clap::Parser;
-use tokio::runtime::{Builder as RuntimeBuilder, Handle};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::latency_bench::LatencyBench;
-use layline::affinity::pin_current_thread;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
-use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
-use layline::process_metrics::{ProcessMetrics, run_process_monitor};
-use layline::provider_api::ConnectedApis;
-use layline::shared_memory::MarketDataReader;
-use layline::shutdown::shutdown_signal;
 use layline::types::{MarketData, Topic};
 use strategy::Strategy;
-use strategy::client::ProviderSession;
 use strategy::config::StrategyConfig;
+use strategy::framework::{self, StrategyNonHotPathRuntime};
 use strategy::order_manager::OrderManager;
 use strategy::position_manager::PositionManager;
-use strategy::server;
 
 const SUCCESS_EXIT_CODE: i32 = 0;
 const FAILURE_EXIT_CODE: i32 = 1;
-/// Everything but the hot path runs as tasks on this one thread: none of it is busy.
-const BACKGROUND_WORKER_THREADS: usize = 1;
-const BACKGROUND_THREAD_NAME: &str = "background";
 /// How many market data snapshots may wait for the printer; a burst beyond that is dropped and
 /// counted, so a slow printer can never slow the polling thread.
 const SNAPSHOT_QUEUE_CAPACITY: usize = 256;
@@ -159,6 +149,32 @@ async fn run_snapshot_printer(mut receiver: Receiver<MarketData>, dropped: Arc<A
     }
 }
 
+struct LatencyStrategy {
+    bench: LatencyBench,
+    snapshots: DataSnapshots,
+}
+
+impl Strategy for LatencyStrategy {
+    fn on_market_data(
+        &mut self,
+        data: &MarketData,
+        received_at_nanoseconds: NonZeroU64,
+        order_manager: &mut OrderManager,
+        position_manager: &PositionManager,
+    ) {
+        self.bench.on_market_data(
+            data,
+            received_at_nanoseconds,
+            order_manager,
+            position_manager,
+        );
+        self.snapshots.print_if_due(*data, received_at_nanoseconds);
+        if self.bench.flush_requested() {
+            self.bench.close_window();
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(about = "Latency analyzer: reads the topics of its config and logs latency percentiles")]
 struct Arguments {
@@ -189,6 +205,7 @@ fn main() {
         // `{:?}` keeps the whole context chain.
         exit_with_error(&format!("fatal: {error:?}"));
     }
+    flush_logs_and_exit(SUCCESS_EXIT_CODE);
 }
 
 /// A panic anywhere, the hot path or a background task such as resubscribing, stops the whole
@@ -211,6 +228,10 @@ fn flush_logs_and_exit(code: i32) -> ! {
     exit(code);
 }
 
+fn shutdown() {
+    flush_logs_and_exit(SUCCESS_EXIT_CODE);
+}
+
 fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     // Refuse before loading anything else: a release run exists to measure and report, and
     // printing would both distort the measurement and make the run a different kind of thing.
@@ -219,103 +240,21 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         "a release build reports latency to Celestia, so it refuses to print market data; run a debug build to check the data"
     );
     let strategy_config = StrategyConfig::load(config_path)?;
-    strategy_config.apply_affinity()?;
-    let poller_cpu = strategy_config.poller_cpu();
-    let StrategyConfig {
-        strategy_name,
-        provider_address,
-        http_port,
-        demo,
-        topics,
-        celestia_report_interval_seconds,
-        celestia_client_config,
-        gnosis_client_config: _,
-        affinity: _,
-    } = strategy_config;
-    // Phanes' log names the process after the strategy.
-    let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
-    // The main thread polls the rings; the background runtime does everything else. It lives as
-    // long as `run`, which returns only on a fatal error.
-    let background_runtime = RuntimeBuilder::new_multi_thread()
-        .worker_threads(BACKGROUND_WORKER_THREADS)
-        .thread_name(BACKGROUND_THREAD_NAME)
-        .enable_all()
-        .build()?;
-    server::spawn(
-        background_runtime.handle(),
-        strategy_name.clone(),
-        demo,
-        http_port,
-        ConnectedApis::new(),
-    )?;
-    let reporting_interval = Duration::from_secs(celestia_report_interval_seconds.get());
-    // A release build is the measurement probe: it reports to Celestia, and the numbers it produces
-    // are the ones compared across machines. A debug build reports nothing, because its numbers
-    // must never reach the data being compared; it prints instead.
+    let reporting_interval =
+        Duration::from_secs(strategy_config.celestia_report_interval_seconds.get());
+    let runtime = StrategyNonHotPathRuntime::start(&strategy_config, shutdown)?;
+    // A debug build's latency numbers must never reach the data being compared; only a release
+    // build hands its samples to the framework's Celestia reporter. Process metrics still go
+    // through the framework in both builds.
     let sample_sender_option = if RELEASE_BUILD {
-        let (sample_sender, reporter) = spawn_reporting(
-            background_runtime.handle(),
-            reporter_config,
-            reporting_interval,
-        );
-        // The reporter stops on SIGINT or SIGTERM after telling Phanes why; the strategy stops with
-        // it, from here because the main thread never leaves the ring loop.
-        background_runtime.spawn(async {
-            reporter.await.expect("a panic exits through the hook");
-            info!("shutting down");
-            flush_logs_and_exit(SUCCESS_EXIT_CODE);
-        });
-        Some(sample_sender)
+        Some(runtime.sample_sender())
     } else {
-        let process_metrics_sender_option: Option<Sender<ProcessMetrics>> = None;
-        background_runtime.spawn(run_process_monitor(
-            reporting_interval,
-            process_metrics_sender_option,
-        ));
-        // Nothing else would stop a debug run, and a signal ending it must flush the log lines it
-        // buffered until now.
-        background_runtime.spawn(async {
-            let signal = shutdown_signal().await;
-            info!("received {signal}, shutting down");
-            flush_logs_and_exit(SUCCESS_EXIT_CODE);
-        });
         None
     };
-    let provider_session =
-        ProviderSession::new(provider_address, strategy_name, demo, topics.into())?;
-    let instrument_rules = provider_session.instrument_rules();
-    let subscriptions = background_runtime.block_on(provider_session.subscribe())?;
-    let initial_instrument_count = instrument_rules.borrow().len();
-    info!("received instrument rules for {initial_instrument_count} instruments");
-    background_runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
-    let mut strategy = LatencyBench::new(
-        reporting_interval,
-        background_runtime.handle(),
-        sample_sender_option,
-    );
-    let mut snapshots = DataSnapshots::new(background_runtime.handle(), data_print_mode);
-    let reader = MarketDataReader::open(&subscriptions)?;
-    let mut order_manager = OrderManager::default();
-    let position_manager = PositionManager;
-    if let Some(cpu) = poller_cpu {
-        pin_current_thread(cpu)?;
-    }
-    loop {
-        reader.poll(&mut |data, received_at_nanoseconds| {
-            // The latency is recorded before the snapshot check, so neither the check nor the
-            // handoff to the printer is measured.
-            strategy.on_market_data(
-                &data,
-                received_at_nanoseconds,
-                &mut order_manager,
-                &position_manager,
-            );
-            snapshots.print_if_due(data, received_at_nanoseconds);
-        })?;
-        if strategy.flush_requested() {
-            strategy.close_window();
-        }
-    }
+    let bench = LatencyBench::new(reporting_interval, &runtime.handle(), sample_sender_option);
+    let snapshots = DataSnapshots::new(&runtime.handle(), data_print_mode);
+    let mut strategy = LatencyStrategy { bench, snapshots };
+    framework::run(&strategy_config, &mut strategy, runtime)
 }
 
 #[cfg(test)]
