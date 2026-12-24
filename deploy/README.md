@@ -133,12 +133,12 @@ deploy/market_data_provider/market_data_provider.sh install
 首次运行会：编译 release 二进制、安装 unit、创建 `/etc/market_data_provider/`（`market_data_provider.toml` 从 `deploy/market_data_provider/market_data_provider.example.toml` 复制，并用 openssl 生成 Gnosis 客户端密钥和**这台机器的** Celestia 客户端密钥：私钥直接写进配置，公钥不存文件、安装时从私钥推出并打印，只给 Phanes 用），然后停下并列出待填的占位符：
 
 - `[gnosis_client]` 的 `url` 和 `phanes_gnosis_public_key`（即 Phanes 主机 `deploy/phanes/phanes.sh install` 打印的 Gnosis 公钥）；
-- `[celestia_client]` 的 `url` 和 `phanes_celestia_public_key`（同一处打印的 Celestia 公钥）；进程监控经它上报，进程名是 `market_data_provider`，策略的安装会从这里拷走这张表；
+- `[celestia_client]` 的 `url` 和 `phanes_celestia_public_key`（同一处打印的 Celestia 公钥）；进程监控经它上报，进程名是 `market_data_provider`，策略的安装会从这里拷走 `[gnosis_client]` 和这张表；
 - `[bark]` 凭据（release 构建缺少它会拒绝启动）；
 - `demo`：`false` 为实盘行情，`true` 为交易所 demo 行情；
 - `celestia_report_interval_seconds`：上报给 Phanes 的间隔，进程监控用它，必须大于 0（模板为 10）。
 
-在 Phanes 主机上，把安装打印的两个公钥填进这台机器的 `[clients.<名字>]`，确认 `allowed_gnosis_ids` 含 `binance_sbe_real`（实盘）或 `binance_sbe_demo`（demo）且 `[gnoses]` 里有对应表，然后重启 Phanes。再跑一次 `install`：这次会启动并检查 `/health`。
+在 Phanes 主机上，把安装打印的两个公钥填进这台机器的 `[clients.<名字>]`，确认 `allowed_gnosis_ids` 含 `binance_sbe_real`（实盘行情）或 `binance_sbe_demo`（demo 行情），以及策略私有流需要的 `binance_real`（实盘交易）或 `binance_demo`（demo 交易），且 `[gnoses]` 里有对应表，然后重启 Phanes。再跑一次 `install`：这次会启动并检查 `/health`。
 
 安装会为该用户开启 linger，否则最后一个 SSH 会话结束时 systemd-logind 会删掉 `/dev/shm` 下的 ring，而策略还在读。
 
@@ -148,7 +148,7 @@ deploy/market_data_provider/market_data_provider.sh install
 | 看日志 | `journalctl --namespace=market_data_provider -u market_data_provider -f` |
 | 状态 | `systemctl status market_data_provider`、`curl localhost:6666/subscribed` |
 | 彻底删除 | `deploy/market_data_provider/market_data_provider.sh uninstall`（先停掉策略：它会删除 ring 文件） |
-| 从零重装 | `deploy/market_data_provider/market_data_provider.sh reinstall`（**会生成新的 Gnosis 和 Celestia 客户端密钥**；Phanes 要换两个公钥，每个策略都要再 `install` 一次以拷走新的 Celestia 密钥） |
+| 从零重装 | `deploy/market_data_provider/market_data_provider.sh reinstall`（**会生成新的 Gnosis 和 Celestia 客户端密钥**；Phanes 要换两个公钥，每个策略都要再 `install` 一次以拷走新的客户端密钥表） |
 
 ## 5. 占位策略 latency_analyzer（Osaka）
 
@@ -158,7 +158,7 @@ deploy/market_data_provider/market_data_provider.sh install
 deploy/latency_analyzer/latency_analyzer.sh install
 ```
 
-脚本会编译 release 二进制、安装 unit，把 `strategy.example.toml` 复制为 `/etc/latency_analyzer/strategy.toml`（600，已有则保留），**每次**都从行情服务的配置拷来 `[celestia_client]`（所以必须先装好、填好行情服务），然后重启并在几秒后确认仍在运行；配置无效时进程退出，日志里有原因。
+脚本会编译 release 二进制、安装 unit，把 `strategy.example.toml` 复制为 `/etc/latency_analyzer/strategy.toml`（600，已有则保留），**每次**都从行情服务的配置拷来 `[gnosis_client]` 和 `[celestia_client]`（所以必须先装好、填好行情服务），然后重启并在几秒后确认仍在运行；配置无效时进程退出，日志里有原因。
 
 `strategy.toml` 是所有策略共用的格式，字段见[模板](latency_analyzer/strategy.example.toml)和 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)。模板默认是实盘（`demo = false`）的全量订阅；demo 环境用 `deploy/latency_analyzer/strategy.demo.example.toml`，它只列出 demo 交易所返回为 `TRADING` 的品种：
 
@@ -166,6 +166,7 @@ deploy/latency_analyzer/latency_analyzer.sh install
 - `provider_address`：行情服务的 HTTP 地址，即 `127.0.0.1:<market_data_provider.toml 的 port>`；
 - `demo`：必须与行情服务配置的 `demo` 一致，否则每个订阅请求都被拒绝（400）；
 - `celestia_report_interval_seconds`：上报给 Phanes 的间隔，进程监控和延迟窗口都用它，必须大于 0（模板为 10）；
+- `[gnosis_client]`：安装时从行情服务配置拷来，不用手填；策略从这里读取交易的 API key/secret；
 - `[celestia_client]`：安装时从行情服务配置拷来，不用手填；上报的进程名就是 `strategy_name`；
 - `[topics.<交易所>]`：每行一个品种（`BTC-USDT-SPOT`、`BTC-USDT-PERP`），值为行情类型列表（如 `["BBO", "TRADE", "ORDER_BOOK", "MARK_PRICE", "INDEX_PRICE"]`），写法与行情服务 HTTP API 相同。
 
@@ -196,7 +197,7 @@ clickhouse-client --multiquery --database market_data < deploy/clickhouse/market
 deploy/market_data_recorder/market_data_recorder.sh install
 ```
 
-脚本会编译 release 二进制、安装 unit、从模板生成 `/etc/market_data_recorder/strategy.toml` 和 `/etc/market_data_recorder/irminsul.toml`（都为 600，已有则保留），并和 latency_analyzer 一样**每次**从行情服务的配置拷来 `[celestia_client]` 表；然后重启并检查进程仍在运行。模板默认是实盘（`demo = false`）的全量订阅；demo 环境用 `deploy/market_data_recorder/strategy.demo.example.toml`，它只列出 demo 交易所返回为 `TRADING` 的品种。需要手填：
+脚本会编译 release 二进制、安装 unit、从模板生成 `/etc/market_data_recorder/strategy.toml` 和 `/etc/market_data_recorder/irminsul.toml`（都为 600，已有则保留），并和 latency_analyzer 一样**每次**从行情服务的配置拷来 `[gnosis_client]` 和 `[celestia_client]` 表；然后重启并检查进程仍在运行。模板默认是实盘（`demo = false`）的全量订阅；demo 环境用 `deploy/market_data_recorder/strategy.demo.example.toml`，它只列出 demo 交易所返回为 `TRADING` 的品种。需要手填：
 
 - `/etc/market_data_recorder/strategy.toml`：`demo` 与行情服务一致；`[topics.<交易所>]` 只允许 `K_LINE`、`ORDER_BOOK`，每个需要采集的 instrument 两种都要写；
 - `/etc/market_data_recorder/irminsul.toml`：ClickHouse 的 `url`、`database`、`user`、`password`（本机明文 http 可用，建议用只有该库读写权限的账号）。

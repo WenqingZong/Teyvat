@@ -8,6 +8,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::connector::{ExchangeUpdate, spawn_connector};
 use binance::BinanceConnector;
+use layline::gnosis::client::GnosisClient;
 use layline::types::Exchange;
 use okx::OkxConnector;
 
@@ -18,13 +19,14 @@ pub(crate) fn spawn_exchange_connector(
     non_hot_path_runtime: &Runtime,
     exchange: Exchange,
     demo: bool,
+    gnosis_client: &GnosisClient,
     update_sender: Sender<ExchangeUpdate>,
 ) {
     match exchange {
         Exchange::Binance => spawn_connector(
             non_hot_path_runtime,
             exchange,
-            BinanceConnector::new(demo),
+            BinanceConnector::new(demo, gnosis_client.clone()),
             update_sender,
         ),
         Exchange::Okx => spawn_connector(
@@ -47,17 +49,7 @@ mod tests {
     use crate::connector::run_connector;
 
     #[tokio::test]
-    async fn dummy_connectors_remain_connected() {
-        let (binance_sender, _binance_receiver) = channel(1);
-        assert!(
-            timeout(
-                Duration::from_millis(50),
-                run_connector(BinanceConnector::new(true), binance_sender),
-            )
-            .await
-            .is_err()
-        );
-
+    async fn okx_connector_remains_connected() {
         let (okx_sender, _okx_receiver) = channel(1);
         assert!(
             timeout(

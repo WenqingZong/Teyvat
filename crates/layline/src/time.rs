@@ -26,6 +26,20 @@ pub fn get_current_timestamp_nanoseconds() -> NonZeroU64 {
     NonZeroU64::new(since_unix_epoch().as_nanos() as u64).expect("Failed to convert timestamp")
 }
 
+/// Wall-clock source, so tests can pin timestamps. Timers use tokio time, which tests pause instead.
+pub trait Clock {
+    fn now(&self) -> NonZeroU64;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealClock;
+
+impl Clock for RealClock {
+    fn now(&self) -> NonZeroU64 {
+        get_current_timestamp_nanoseconds()
+    }
+}
+
 // TODO: give each unit (milliseconds, microseconds, nanoseconds) its own timestamp type, so the type
 // system rejects mixing units; until then every raw timestamp carries its unit in its name.
 
@@ -69,6 +83,12 @@ mod tests {
         let after = since_unix_epoch();
         assert!(before.as_nanos() as u64 <= nanoseconds);
         assert!(nanoseconds <= after.as_nanos() as u64);
+    }
+
+    #[test]
+    fn real_clock_moves_forward() {
+        let first_nanoseconds = RealClock.now();
+        assert!(RealClock.now() >= first_nanoseconds);
     }
 
     #[test]

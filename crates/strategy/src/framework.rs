@@ -14,6 +14,7 @@ use crate::exchanges::spawn_exchange_connector;
 use crate::order_manager::OrderManager;
 use crate::position_manager::PositionManager;
 use layline::affinity::pin_current_thread;
+use layline::gnosis::client::GnosisClient;
 use layline::shared_memory::MarketDataReader;
 use layline::types::{Exchange, Topic};
 
@@ -52,11 +53,14 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
     let (update_sender, mut update_receiver) = channel(UPDATE_QUEUE_CAPACITY);
     let mut order_manager = OrderManager::new();
     let mut position_manager = PositionManager::new();
+    let gnosis_client = GnosisClient::new(&config.gnosis_client_config)
+        .context("failed to create the Gnosis client")?;
     for exchange in configured_exchanges(&config.topics) {
         spawn_exchange_connector(
             &non_hot_path_runtime,
             exchange,
             config.demo,
+            &gnosis_client,
             update_sender.clone(),
         );
     }

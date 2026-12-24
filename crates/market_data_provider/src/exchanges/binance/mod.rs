@@ -24,10 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use super::ExchangeConnector;
-use super::websocket::{
-    EndpointId, EndpointSet, EndpointState, Header, Heartbeat, Keepalive, ReceivedMessage,
-    TopicsByKey, TungsteniteClient, WebSocketClient,
-};
+use super::websocket::{EndpointId, EndpointSet, EndpointState, TopicsByKey};
 use crate::aggregation::VolumeWeightedAveragePrice;
 use crate::alert::{SendAlert, alert_and_panic, repeated_failure_alert};
 use crate::exit_reason::ExitReason;
@@ -44,6 +41,10 @@ use layline::types::ConnectedApi;
 use layline::types::{
     Bbo, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, PriceLevel, Topic, Trade,
     UnderlyingType,
+};
+use layline::websocket::{
+    Header, Heartbeat, Keepalive, ReceivedMessage, TungsteniteClient, WebSocketClient,
+    WebSocketTarget,
 };
 use message::{
     Request, Response, TextFrame, classify_text_frame, depth_event_to_order_book,
@@ -573,7 +574,7 @@ where
         let url = endpoint.url(self.demo);
         self.endpoint_state_mut(endpoint)
             .connection
-            .connect(url, header_option)
+            .connect(&WebSocketTarget::new(url), header_option)
             .await
     }
 
@@ -1077,9 +1078,6 @@ mod tests {
     use crate::alert::FAILURES_BEFORE_ALERT;
     use crate::alert::tests::{RecordingAlert, expect_alert_and_panic};
     use crate::exchanges::tests::test_connector_context;
-    use crate::exchanges::websocket::tests::{
-        MockVenue, MockVenueConnection, MockWebSocketClient, Responder, mock_websocket,
-    };
     use crate::exit_reason::ExitReason;
     use crate::gnosis_client::tests::MockGnosisSource;
     use crate::utils::tests::MockClock;
@@ -1087,6 +1085,9 @@ mod tests {
     use layline::testing::{test_instrument, test_topic};
     use layline::types::{
         Bbo, Currency, Exchange, MarketDataType, OrderBook, PriceLevel, Side, UnderlyingType,
+    };
+    use layline::websocket::testing::{
+        MockVenue, MockVenueConnection, MockWebSocketClient, Responder, mock_websocket,
     };
     use sbe::tests::{EncodedTrade, encode_best_bid_ask, encode_depth_diff, encode_trades};
 

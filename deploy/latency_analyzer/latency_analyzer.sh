@@ -2,7 +2,8 @@
 # Deploy / redeploy / remove the latency analyzer on the trading host, beside the market data provider.
 #
 #   deploy/latency_analyzer/latency_analyzer.sh install      build and (re)deploy; keeps the existing config,
-#                                                        but copies [celestia_client] from the provider's again
+#                                                        but copies [gnosis_client] and [celestia_client]
+#                                                        from the provider's again
 #   deploy/latency_analyzer/latency_analyzer.sh uninstall    remove everything the strategy put on this machine
 #   deploy/latency_analyzer/latency_analyzer.sh reinstall    uninstall, then install (config back to the example)
 #
@@ -15,50 +16,54 @@ readonly CONFIG_DIRECTORY=/etc/latency_analyzer
 readonly CONFIG_FILE=$CONFIG_DIRECTORY/strategy.toml
 # How long the strategy must stay up after a restart to count as started.
 readonly STARTUP_CHECK_SECONDS=5
-# Holds this machine's Celestia key, which every process on the machine reports with.
+# Holds this machine's Gnosis and Celestia client keys, shared by every process on the machine.
 readonly PROVIDER_CONFIG_FILE=/etc/market_data_provider/market_data_provider.toml
 readonly TOML_KEY_LINE='^[a-z_]+[[:space:]]*='
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 
 install_service() {
     install_binary_and_config strategy.example.toml
-    copy_celestia_table
+    copy_client_tables
     install_unit
     restart_service
     check_running
 }
 
-# Replaces the header and the `key = value` lines of the strategy config's [celestia_client] table with the
-# provider's; comments and blank lines stay where they are. Done on every install, so the strategy picks
-# up the key of a reinstalled provider. The key only passes through bash builtins and variables, never a
-# command line or another file.
-copy_celestia_table() {
+# Replaces the header and the `key = value` lines of the strategy config's [gnosis_client] and
+# [celestia_client] tables with the provider's; comments and blank lines stay where they are. Done on
+# every install, so the strategy picks up the keys of a reinstalled provider. The keys only pass
+# through bash builtins and variables, never a command line or another file.
+copy_client_tables() {
     [[ -f $PROVIDER_CONFIG_FILE ]] \
-        || die "install the market data provider first: $PROVIDER_CONFIG_FILE holds this machine's Celestia key"
-    local provider_table line in_table=false strategy_lines=()
-    provider_table=$(print_celestia_table <"$PROVIDER_CONFIG_FILE")
-    [[ -n $provider_table ]] || die "$PROVIDER_CONFIG_FILE has no [celestia_client] table"
-    [[ $provider_table != *"<"* ]] || die "fill in [celestia_client] of $PROVIDER_CONFIG_FILE first"
-    while IFS= read -r line; do
-        if [[ $line == "[celestia_client]" ]]; then
-            in_table=true
-            strategy_lines+=("$provider_table")
-        elif [[ $line == "["* ]]; then
-            in_table=false
-            strategy_lines+=("$line")
-        elif [[ $in_table == false || ! $line =~ $TOML_KEY_LINE ]]; then
-            strategy_lines+=("$line")
-        fi
-    done <"$CONFIG_FILE"
-    log "copying [celestia_client] from $PROVIDER_CONFIG_FILE"
-    printf '%s\n' "${strategy_lines[@]}" >"$CONFIG_FILE"
+        || die "install the market data provider first: $PROVIDER_CONFIG_FILE holds this machine's client keys"
+    local table provider_table line in_table strategy_lines=()
+    for table in gnosis_client celestia_client; do
+        provider_table=$(print_toml_table "$table" <"$PROVIDER_CONFIG_FILE")
+        [[ -n $provider_table ]] || die "$PROVIDER_CONFIG_FILE has no [$table] table"
+        [[ $provider_table != *"<"* ]] || die "fill in [$table] of $PROVIDER_CONFIG_FILE first"
+        strategy_lines=()
+        in_table=false
+        while IFS= read -r line; do
+            if [[ $line == "[$table]" ]]; then
+                in_table=true
+                strategy_lines+=("$provider_table")
+            elif [[ $line == "["* ]]; then
+                in_table=false
+                strategy_lines+=("$line")
+            elif [[ $in_table == false || ! $line =~ $TOML_KEY_LINE ]]; then
+                strategy_lines+=("$line")
+            fi
+        done <"$CONFIG_FILE"
+        log "copying [$table] from $PROVIDER_CONFIG_FILE"
+        printf '%s\n' "${strategy_lines[@]}" >"$CONFIG_FILE"
+    done
 }
 
-# Prints the header and the `key = value` lines of the [celestia_client] table of the TOML on stdin.
-print_celestia_table() {
-    local line in_table=false
+# Prints the header and the `key = value` lines of the named table of the TOML on stdin.
+print_toml_table() {
+    local table=$1 line in_table=false
     while IFS= read -r line; do
-        if [[ $line == "[celestia_client]" ]]; then
+        if [[ $line == "[$table]" ]]; then
             in_table=true
             printf '%s\n' "$line"
         elif [[ $line == "["* ]]; then

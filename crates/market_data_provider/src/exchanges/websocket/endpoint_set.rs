@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::client::WebSocketClient;
-use super::connection::{Heartbeat, WebSocketConnection};
 use layline::backoff::exponential_backoff;
 use layline::types::Topic;
+use layline::websocket::{Heartbeat, WebSocketClient, WebSocketConnection};
 
 /// A venue's websocket endpoint enum.
 pub(crate) trait EndpointId: Copy + Eq + Ord + Display {

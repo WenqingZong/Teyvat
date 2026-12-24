@@ -125,6 +125,7 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         topics,
         celestia_report_interval_seconds,
         celestia_client_config,
+        gnosis_client_config: _,
         affinity: _,
     } = strategy_config;
     let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());

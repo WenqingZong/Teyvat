@@ -1,26 +1,24 @@
-//! Client of Phanes Gnosis, which releases gnoses (API keys) over an end-to-end encrypted HTTP
-//! round trip.
+//! The provider's alerting wrapper around the shared Phanes Gnosis client, plus the startup error
+//! path. The HTTP client itself is in `layline::gnosis::client`.
 
-use std::sync::Arc;
-
-use anyhow::{Result, bail};
-use reqwest::{Client, StatusCode};
-use secrecy::SecretBox;
+use anyhow::Result;
 use tracing::info;
-use url::Url;
 
 use crate::alert::{SendAlert, alert_and_panic};
 use crate::exit_reason::ExitReason;
-use crate::utils::{Clock, RealClock};
-use layline::gnosis::client::GnosisClientConfig;
-use layline::gnosis::{GNOSIS_PATH, Gnosis, Initiator, Request, Response};
-use layline::http::REQUEST_TIMEOUT;
-use layline::noise::StaticKey;
+use layline::gnosis::Gnosis;
+pub(crate) use layline::gnosis::client::GnosisClient;
 
 /// Where gnoses come from; the connector asks only when a topic needs one.
 pub(crate) trait GnosisSource {
     /// The live or demo gnosis of `Key`, whose type picks the gnosis id.
     async fn fetch_gnosis<Key: Gnosis>(&self, demo: bool) -> Result<Key>;
+}
+
+impl GnosisSource for GnosisClient {
+    async fn fetch_gnosis<Key: Gnosis>(&self, demo: bool) -> Result<Key> {
+        self.fetch(demo).await
+    }
 }
 
 /// Fetches the live or demo gnosis of `Key`. Failing to get it is an unrecoverable startup error:
@@ -47,102 +45,31 @@ pub(crate) async fn fetch_gnosis_or_panic<Key: Gnosis>(
     }
 }
 
-/// The one HTTP round trip of Gnosis, so tests can answer it in process.
-pub(crate) trait GnosisHttp {
-    async fn post(&self, url: Url, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)>;
-}
-
-#[derive(Clone)]
-pub(crate) struct ReqwestGnosisHttp {
-    client: Client,
-}
-
-impl GnosisHttp for ReqwestGnosisHttp {
-    async fn post(&self, url: Url, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)> {
-        let response = self.client.post(url).body(body).send().await?;
-        let status = response.status();
-        Ok((status, response.bytes().await?.to_vec()))
-    }
-}
-
-/// Clones share the keys, so every exchange worker can hold one.
-#[derive(Clone)]
-pub(crate) struct GnosisClient<Http = ReqwestGnosisHttp, TimeSource = RealClock> {
-    url: Url,
-    client_gnosis_private_key: Arc<SecretBox<StaticKey>>,
-    phanes_gnosis_public_key: Arc<SecretBox<StaticKey>>,
-    http: Http,
-    clock: TimeSource,
-}
-
-impl GnosisClient {
-    /// Both keys were checked when the config was parsed.
-    pub(crate) fn new(config: GnosisClientConfig) -> Result<Self> {
-        let client = Client::builder().timeout(REQUEST_TIMEOUT).build()?;
-        Ok(Self {
-            url: config.url,
-            client_gnosis_private_key: Arc::new(config.client_gnosis_private_key),
-            phanes_gnosis_public_key: Arc::new(config.phanes_gnosis_public_key),
-            http: ReqwestGnosisHttp { client },
-            clock: RealClock,
-        })
-    }
-}
-
-impl<Http: GnosisHttp, TimeSource: Clock> GnosisSource for GnosisClient<Http, TimeSource> {
-    async fn fetch_gnosis<Key: Gnosis>(&self, demo: bool) -> Result<Key> {
-        let (initiator, first_message) = Initiator::write_request(
-            &self.client_gnosis_private_key,
-            &self.phanes_gnosis_public_key,
-            &Request::new(Key::gnosis_id(demo), self.clock.now()),
-        )?;
-        let (status, second_message) = self
-            .http
-            .post(self.url.join(GNOSIS_PATH)?, first_message)
-            .await?;
-        if !status.is_success() {
-            bail!("Phanes answered {status}");
-        }
-        match initiator.read_response(&second_message)? {
-            Response::Granted { gnosis } => Ok(gnosis),
-            Response::Denied { reason } => bail!("Phanes denied it: {reason}"),
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::fmt::Debug;
-    use std::num::NonZeroU64;
-    use std::time::Duration;
 
+    use anyhow::bail;
     use secrecy::ExposeSecret;
-    use serde_json::{Value, from_str};
-    use toml::de::Error as TomlError;
+    use serde_json::from_str;
+    use url::Url;
 
     use super::*;
     use crate::alert::tests::{RecordingAlert, expect_alert_and_panic};
-    use crate::utils::tests::MockClock;
+    use layline::gnosis::GnosisId;
     use layline::gnosis::binance::{BinanceApiKey, BinanceSbeApiKey};
-    use layline::gnosis::{GnosisId, Responder};
-    use layline::noise::encode_key;
+    use layline::gnosis::client::GnosisClientConfig;
     use layline::testing::test_keypair;
 
-    const PHANES_URL: &str = "https://phanes.example";
     const GRANTED_SECRET: &str = "dummy-granted-secret";
     /// The live SBE gnosis, granted as `GRANTED_GNOSIS`.
     const GRANTED_GNOSIS_ID: GnosisId = GnosisId::BinanceSbeReal;
-    /// The live trading gnosis, never granted.
-    const DENIED_GNOSIS_ID: GnosisId = GnosisId::BinanceReal;
     /// The demo SBE gnosis, granted with fields that are not those of `BinanceSbeApiKey`.
     const MISNAMED_GNOSIS_ID: GnosisId = GnosisId::BinanceSbeDemo;
     const MISNAMED_GNOSIS: &str = r#"{"secret_key": "dummy-misnamed-secret"}"#;
     const DENIAL_REASON: &str = "gnosis not allowed";
-    /// 2026-10-24 00:00:00 UTC.
-    const NOW_NANOSECONDS: NonZeroU64 =
-        NonZeroU64::new(1_792_800_000_000_000_000).expect("not zero");
 
     /// `GRANTED_GNOSIS_ID` as Phanes sends it.
     fn granted_gnosis() -> String {
@@ -153,15 +80,12 @@ pub(crate) mod tests {
     pub(crate) fn unreachable_gnosis_client() -> GnosisClient {
         let (client_gnosis_private_key, _) = test_keypair();
         let (_, phanes_gnosis_public_key) = test_keypair();
-        GnosisClient {
+        let config = GnosisClientConfig {
             url: Url::parse("https://phanes.invalid").expect("the test URL is valid"),
-            client_gnosis_private_key: Arc::new(client_gnosis_private_key),
-            phanes_gnosis_public_key: Arc::new(phanes_gnosis_public_key),
-            http: ReqwestGnosisHttp {
-                client: Client::new(),
-            },
-            clock: RealClock,
-        }
+            client_gnosis_private_key,
+            phanes_gnosis_public_key,
+        };
+        GnosisClient::new(&config).expect("the test config is valid")
     }
 
     /// Grants the gnoses in `grants`, each a JSON object as Phanes sends it, denies the rest, and
@@ -185,156 +109,6 @@ pub(crate) mod tests {
                 None => bail!("Phanes denied it: {DENIAL_REASON}"),
             }
         }
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum PhanesBehaviour {
-        Normal,
-        Offline,
-        /// Answers every request with an empty 404, as for a client whose public key Phanes does not hold.
-        ForgetClient,
-        Garbage,
-    }
-
-    /// Phanes' end of the HTTP round trip, answered in process with the server half of the protocol.
-    struct GnosisHttpMock {
-        phanes_gnosis_private_key: SecretBox<StaticKey>,
-        client_gnosis_public_key: SecretBox<StaticKey>,
-        grants: HashMap<GnosisId, String>,
-        behaviour: PhanesBehaviour,
-        requests: RefCell<Vec<Request>>,
-    }
-
-    impl GnosisHttp for GnosisHttpMock {
-        async fn post(&self, url: Url, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)> {
-            if self.behaviour == PhanesBehaviour::Offline {
-                bail!("Phanes is unreachable");
-            }
-            if url.path() != GNOSIS_PATH {
-                return Ok((StatusCode::NOT_FOUND, Vec::new()));
-            }
-            let Ok(responder) = Responder::read_request(&self.phanes_gnosis_private_key, &body)
-            else {
-                return Ok((StatusCode::NOT_FOUND, Vec::new()));
-            };
-            let is_known_client = responder.client_public_key().expose_secret()
-                == self.client_gnosis_public_key.expose_secret();
-            if self.behaviour == PhanesBehaviour::ForgetClient || !is_known_client {
-                return Ok((StatusCode::NOT_FOUND, Vec::new()));
-            }
-            let request = responder.parse_request()?;
-            let response: Response<Value> = match self.grants.get(&request.gnosis_id) {
-                Some(gnosis) => Response::Granted {
-                    gnosis: from_str(gnosis)?,
-                },
-                None => Response::Denied {
-                    reason: DENIAL_REASON.to_owned(),
-                },
-            };
-            self.requests.borrow_mut().push(request);
-            if self.behaviour == PhanesBehaviour::Garbage {
-                return Ok((StatusCode::OK, b"garbage".to_vec()));
-            }
-            Ok((StatusCode::OK, responder.write_response(&response)?))
-        }
-    }
-
-    /// A client wired to an in-process Phanes that grants `GRANTED_GNOSIS_ID`, and a mock clock.
-    struct GnosisClientFixture {
-        client: GnosisClient<GnosisHttpMock, MockClock>,
-        clock: MockClock,
-    }
-
-    impl GnosisClientFixture {
-        fn new() -> Self {
-            let (phanes_gnosis_private_key, phanes_gnosis_public_key) = test_keypair();
-            let (client_gnosis_private_key, client_gnosis_public_key) = test_keypair();
-            let clock = MockClock::new(NOW_NANOSECONDS);
-            let phanes = GnosisHttpMock {
-                phanes_gnosis_private_key,
-                client_gnosis_public_key,
-                grants: HashMap::from([(GRANTED_GNOSIS_ID, granted_gnosis())]),
-                behaviour: PhanesBehaviour::Normal,
-                requests: RefCell::new(Vec::new()),
-            };
-            let client = GnosisClient {
-                url: Url::parse(PHANES_URL).expect("PHANES_URL is a valid URL"),
-                client_gnosis_private_key: Arc::new(client_gnosis_private_key),
-                phanes_gnosis_public_key: Arc::new(phanes_gnosis_public_key),
-                http: phanes,
-                clock: clock.clone(),
-            };
-            Self { client, clock }
-        }
-
-        fn phanes_behaves(&mut self, behaviour: PhanesBehaviour) {
-            self.client.http.behaviour = behaviour;
-        }
-
-        fn expect_phanes_received(&self, gnosis_ids: &[GnosisId]) -> Vec<Request> {
-            let requests = self.client.http.requests.borrow().clone();
-            let received: Vec<GnosisId> =
-                requests.iter().map(|request| request.gnosis_id).collect();
-            assert_eq!(gnosis_ids, received);
-            requests
-        }
-
-        /// Fetches the live gnosis of `Key` and expects an error containing `expected`.
-        async fn expect_error<Key: Gnosis + Debug>(&self, expected: &str) {
-            let error = self
-                .client
-                .fetch_gnosis::<Key>(false)
-                .await
-                .expect_err("the fetch is expected to fail");
-            let message = format!("{error:#}");
-            assert!(message.contains(expected), "{message}");
-        }
-    }
-
-    #[tokio::test]
-    async fn granted_gnosis_is_returned_and_request_carries_clock_time() {
-        let fixture = GnosisClientFixture::new();
-        fixture.clock.advance(Duration::from_secs(5));
-        let sbe_api_key: BinanceSbeApiKey = fixture
-            .client
-            .fetch_gnosis(false)
-            .await
-            .expect("Phanes is expected to grant the gnosis");
-        assert_eq!(GRANTED_SECRET, sbe_api_key.api_key().expose_secret());
-        let requests = fixture.expect_phanes_received(&[GRANTED_GNOSIS_ID]);
-        assert_eq!(1_792_800_005, requests[0].timestamp);
-    }
-
-    #[tokio::test]
-    async fn denied_gnosis_is_an_error() {
-        assert_eq!(DENIED_GNOSIS_ID, BinanceApiKey::gnosis_id(false));
-        GnosisClientFixture::new()
-            .expect_error::<BinanceApiKey>(DENIAL_REASON)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn unknown_client_gets_not_found() {
-        let mut fixture = GnosisClientFixture::new();
-        fixture.phanes_behaves(PhanesBehaviour::ForgetClient);
-        fixture.expect_error::<BinanceSbeApiKey>("404").await;
-        fixture.expect_phanes_received(&[]);
-    }
-
-    #[tokio::test]
-    async fn unreachable_phanes_is_an_error() {
-        let mut fixture = GnosisClientFixture::new();
-        fixture.phanes_behaves(PhanesBehaviour::Offline);
-        fixture
-            .expect_error::<BinanceSbeApiKey>("unreachable")
-            .await;
-    }
-
-    #[tokio::test]
-    async fn garbled_reply_is_rejected() {
-        let mut fixture = GnosisClientFixture::new();
-        fixture.phanes_behaves(PhanesBehaviour::Garbage);
-        fixture.expect_error::<BinanceSbeApiKey>("noise").await;
     }
 
     fn gnosis_source_granting_test_gnoses() -> MockGnosisSource {
@@ -388,36 +162,5 @@ pub(crate) mod tests {
         let alert = expect_fetch_or_panic_to_alert::<BinanceSbeApiKey>(true).await;
         assert!(alert.contains("secret_key"), "{alert}");
         assert!(!alert.contains("dummy-misnamed-secret"), "{alert}");
-    }
-
-    /// The `[gnosis_client]` table holding both keys, as written.
-    fn gnosis_client_table(
-        client_gnosis_private_key: &str,
-        phanes_gnosis_public_key: &str,
-    ) -> Result<GnosisClientConfig, TomlError> {
-        toml::from_str(&format!(
-            "url = \"{PHANES_URL}\"\nclient_gnosis_private_key = \"{client_gnosis_private_key}\"\nphanes_gnosis_public_key = \"{phanes_gnosis_public_key}\""
-        ))
-    }
-
-    #[test]
-    fn table_holds_both_keys_and_refuses_invalid_ones() {
-        let (private_key, _) = test_keypair();
-        let (_, public_key) = test_keypair();
-        let encoded_private_key = encode_key(private_key.expose_secret());
-        let encoded_public_key = encode_key(public_key.expose_secret());
-        let config = gnosis_client_table(&encoded_private_key, &encoded_public_key)
-            .expect("the [gnosis_client] table is expected to parse");
-        let client = GnosisClient::new(config).expect("the config is valid");
-        assert_eq!(
-            private_key.expose_secret(),
-            client.client_gnosis_private_key.expose_secret()
-        );
-        assert_eq!(
-            public_key.expose_secret(),
-            client.phanes_gnosis_public_key.expose_secret()
-        );
-        assert!(gnosis_client_table("not base64!", &encoded_public_key).is_err());
-        assert!(gnosis_client_table(&encoded_private_key, "not base64!").is_err());
     }
 }

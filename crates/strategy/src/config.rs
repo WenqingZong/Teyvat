@@ -13,6 +13,7 @@ use layline::affinity::{
     AffinityLayout, CoreId, CpuSet, HotRole, NumaId, Topology, apply_housekeeping, validate_layout,
 };
 use layline::celestia::client::CelestiaClientConfig;
+use layline::gnosis::client::GnosisClientConfig;
 use layline::provider_api::SortedTopics;
 use layline::secrets::read_secret_toml;
 use layline::types::{MarketDataType, StrategyName, UnderlyingType};
@@ -32,6 +33,9 @@ pub struct StrategyConfig {
     /// threads and TCP traffic. A strategy may use the same interval for its own periodic work,
     /// as the latency analyzer does for its window.
     pub celestia_report_interval_seconds: NonZeroU64,
+    /// Where exchange API keys come from: this machine's Gnosis key, the same as the provider's.
+    #[serde(rename = "gnosis_client")]
+    pub gnosis_client_config: GnosisClientConfig,
     /// Where the process metrics go: this machine's Celestia key, the same as the provider's.
     #[serde(rename = "celestia_client")]
     pub celestia_client_config: CelestiaClientConfig,
@@ -81,6 +85,7 @@ impl StrategyConfig {
     /// The file must be chmod 600, like every service config.
     pub fn load(path: &Path) -> Result<Self> {
         let config: Self = read_secret_toml(path)?;
+        config.gnosis_client_config.validate()?;
         config.celestia_client_config.validate()?;
         ensure!(
             !config.topics.is_empty(),
@@ -93,7 +98,7 @@ impl StrategyConfig {
             topic.instrument.underlying_type == UnderlyingType::Spot
                 && topic.market_data_type == MarketDataType::MarkPrice
         }) {
-            bail!("{topic} is invalid: spot has no mark price");
+            panic!("{topic} is invalid: spot has no mark price");
         }
         let path = path.display();
         info!("loaded {path}: {config:#?}");
@@ -123,6 +128,7 @@ mod tests {
     use std::collections::HashSet;
 
     use tempfile::tempdir;
+    use url::Url;
 
     use super::*;
     use layline::testing::{test_instrument, test_topic, write_secret_file};
@@ -133,6 +139,11 @@ strategy_name = "test_strategy"
 provider_address = "127.0.0.1:6666"
 demo = true
 celestia_report_interval_seconds = 10
+
+[gnosis_client]
+url = "https://phanes.example"
+client_gnosis_private_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+phanes_gnosis_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
 
 [celestia_client]
 url = "https://phanes.example"
@@ -162,6 +173,12 @@ ETH-USDC-PERP = ["TRADE"]
         );
         assert!(config.demo);
         assert_eq!(10, config.celestia_report_interval_seconds.get());
+        assert_eq!(
+            "https://phanes.example/"
+                .parse::<Url>()
+                .expect("the URL is valid"),
+            config.gnosis_client_config.url
+        );
         let okx_ether_perpetual_trade = test_topic(
             test_instrument(
                 Exchange::Okx,
@@ -192,6 +209,11 @@ ETH-USDC-PERP = ["TRADE"]
         OKX/ETH-USDC-SPOT/TRADE,
     ],
     celestia_report_interval_seconds: 10,
+    gnosis_client_config: GnosisClientConfig {
+        url: https://phanes.example/,
+        client_gnosis_private_key: SecretBox<[u8; 32]>([REDACTED]),
+        phanes_gnosis_public_key: SecretBox<[u8; 32]>([REDACTED]),
+    },
     celestia_client_config: CelestiaClientConfig {
         url: https://phanes.example/,
         client_celestia_private_key: SecretBox<[u8; 32]>([REDACTED]),

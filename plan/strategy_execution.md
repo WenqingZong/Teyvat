@@ -1,12 +1,12 @@
 # 策略执行计划
 
-状态：策略执行脚手架已经实现，见 [`architecture/strategy_framework.md`](../architecture/strategy_framework.md)；其中连接器和 OrderManager、PositionManager 仍是占位实现。本文余下部分是尚未实现的设计。OrderManager 的请求、迟到回报、快照合并和撤单协调规则见 [`order_manager.md`](order_manager.md)；已实现的订单状态机见 [`architecture/order.md`](../architecture/order.md)。
+状态：策略执行脚手架和共享的异步 WebSocket 连接层已经实现；Binance 的现货和永续 user data stream 已经实际连接并订阅，但收到的消息尚未解析。OKX connector、OrderManager、PositionManager 和下单连接仍未实现。本文余下部分是尚未实现的设计，已实现部分的细节见 [`architecture/strategy_framework.md`](../architecture/strategy_framework.md)。OrderManager 的请求、迟到回报、快照合并和撤单协调规则见 [`order_manager.md`](order_manager.md)；已实现的订单状态机见 [`architecture/order.md`](../architecture/order.md)。
 
 ## 前提
 
 - 每个交易所只有一个交易账户。先实现一个策略绑定一个账户，不做多账户和账户归属。
 - 交易所是 demo 还是实盘由 `strategy.toml` 决定，进程启动后不切换，也没有跨环境请求。
-- 所有接入的交易所都支持 WebSocket。HTTP 只用于查询、REST 补状态和恢复，不用来下单，也不做 WS 到 HTTP 的自动降级。
+- 所有接入的交易所都支持 WebSocket。HTTP 只用于查询、REST 补状态、恢复，以及私有流 listenKey 的创建和续期；不用来下单，也不做 WS 到 HTTP 的自动降级。
 - 交易所允许同一账户同时建立下单连接和回报连接。
 - 订单更新和仓位更新是两条逻辑上的 WS 流。它们可以共用一条物理连接，也可以分开，由连接器决定，交易所不作限制。
 - 下单、订单更新和仓位更新的私有 WS 都是账户级的，不按 instrument 订阅。配置里的 topic 只决定行情订阅和需要哪些交易所的私有连接器。
@@ -61,7 +61,7 @@
 
 下单连接不可用时，新的 place 和 amend 被本地拒绝；已经存在的撤单意图由 OrderManager 保存，连接恢复后再处理。下单连接写缓冲满的情况本期不纳入设计。
 
-交易 API Key 由策略进程在启动时按配置的 demo 或实盘环境从 Phanes 取得，主线程在下单签名时使用；密钥不进入日志。
+交易 API Key 由策略进程在启动时按配置的 demo 或实盘环境从 Phanes 取得，密钥不进入日志。当前 Binance 的仓位回报流订阅已在后台使用这把 `BinanceApiKey`；下单连接实现后，主线程在签名时继续使用同一把 key。
 
 ## 执行状态与准入
 
@@ -90,14 +90,7 @@ PositionManager 只保存最新仓位和最新现货余额，不保存历史。�
 
 ## 共享 WebSocket 层
 
-把 MDP 中与交易所无关的连接、心跳、Keepalive、关闭和重连所需能力抽取到 layline，供 MDP 和策略共用：
-
-- 协议内核使用 tungstenite 系列；异步连接使用 tokio-tungstenite，供 MDP 和后台 runtime 使用；主线程持有的下单连接使用 tungstenite 的同步 nonblocking 接口；
-- 共用握手请求和请求头构造、消息和帧类型、Ping/Pong、Close、心跳和连接生命周期、测试用 mock venue；
-- 不共用 MDP 的内核接收时间戳、延迟指标、`EndpointSet` 和 topic 订阅逻辑，也不共用策略的订单与仓位恢复规则；
-- MDP 继续使用 tokio-tungstenite，只把通用连接代码移到 layline；不替换 MDP 的 WebSocket 协议实现，也不自研 RFC6455。
-
-连接器负责交易所的登录、订阅、请求编码、应答解析和会话状态；通用层不替连接器决定这些。主线程下单连接由于没有 tokio runtime，只能使用同步驱动，它的建立和握手由后台完成，完成后再移交。
+异步连接的 client、心跳、Keepalive、关闭和测试用 mock venue 已经从 MDP 抽到 layline，MDP 和策略共用；具体见 [`architecture/strategy_framework.md`](../architecture/strategy_framework.md)。仍然未实现的是主线程下单连接使用的同步 nonblocking 驱动；它的建立和握手由后台完成，完成后再移交。连接器负责交易所的登录、订阅、请求编码、应答解析和会话状态；通用层不替连接器决定这些。
 
 ## Binance 模拟盘实测结论
 
@@ -108,4 +101,4 @@ Binance 模拟盘的实测记录在 `tmp/binance_demo_api_report.md`（临时文
 - 订单回报和仓位更新没有 update id/序列号；订单状态只能依靠事件字段和累计成交量等可验证字段合并。永续的未实现盈亏在仓位事件中只是事件时刻的值，不会随 mark price 刷新；现货没有成本价和未实现盈亏。
 - 下单的 executionReport 可能早于 place 请求的响应到达，因此订单回报连接必须先建立并开始接收，再发下单请求。
 
-连接器的具体端点、认证、消息字段和心跳约束以实测记录为准。实现连接器时先完成 Binance，再用 OKX 验证连接器抽象。
+连接器的具体端点、认证、消息字段和心跳约束以实测记录为准。Binance 的仓位回报流订阅已经按这些结论实现，事件解析和下单连接仍待实现；OKX 还没有真实连接器。

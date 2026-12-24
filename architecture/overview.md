@@ -44,7 +44,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 | bin `latency_analyzer` | `src/bin/latency_analyzer.rs` | Osaka |
 | bin `latency_baseline` | `src/bin/latency_baseline.rs` | 不部署；开发机/基准机运行 |
 | bin `market_data_recorder` | `src/bin/market_data_recorder.rs` | Tokyo |
-| bin `strategy_scaffold` | `src/bin/strategy_scaffold.rs` | 不部署；开发用策略执行脚手架 |
+| bin `strategy_scaffold` | `src/bin/strategy_scaffold.rs` | 不部署；开发用策略执行脚手架，已连接 Binance 私有回报流但不解析事件 |
 | bin `affinity_validator` | `src/bin/affinity_validator.rs` | 不部署；在要验证的目标裸机上运行 |
 | example `bark_push` / `celestia` | `examples/`：发一条 Bark 推送、Celestia 上报的冒烟测试 | 在 RedmiBook 编译，按需拷贝 |
 
@@ -54,7 +54,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 |---|---|---|
 | `phanes` | 总控：Gnosis 发放 API Key，Celestia 接收进程监控数据和策略延迟报告 | [`phanes.md`](phanes.md) |
 | `market_data_provider` | 连接交易所，标准化行情，经共享内存发布给策略 | [`market_data_provider.md`](market_data_provider.md) |
-| `strategy` | 所有策略共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、订单状态机、`Strategy` trait 和策略执行脚手架 | [`order.md`](order.md)、[`strategy_framework.md`](strategy_framework.md) |
+| `strategy` | 所有策略共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、订单状态机、`Strategy` trait、策略执行脚手架和 Binance 私有回报流 | [`order.md`](order.md)、[`strategy_framework.md`](strategy_framework.md) |
 | `layline-testing` | 只给测试用的源码检查：模块循环、import 分组、格式串；不是生产依赖 | — |
 | `irminsul` | 世界树：ClickHouse 客户端和配置 | 本文下一节 |
 | `layline` | 地脉：各 crate 共用的代码 | 本文下一节 |
@@ -67,15 +67,16 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 
 ## layline（地脉）
 
-只有**当前**被两个及以上 crate 用到的代码才放进 layline；只有一个 crate 用到的代码留在那个 crate，等第二个使用者出现再移进来。例外是 Phanes 各服务客户端的配置表：`gnosis::client::GnosisClientConfig`（`[gnosis_client]`，目前只有 market_data_provider 用，以后的服务如 order entry 也会用）和 `celestia::client::CelestiaClientConfig`（`[celestia_client]`）放在一起，同样的东西写法一致。layline 是一个 crate，不用 feature 拆分。顶层模块：
+只有**当前**被两个及以上 crate 用到的代码才放进 layline；只有一个 crate 用到的代码留在那个 crate，等第二个使用者出现再移进来。Phanes 各服务共用 `gnosis::client`（`GnosisClientConfig` 和 HTTP 客户端 `GnosisClient`，market_data_provider 与策略都使用）和 `celestia::client::CelestiaClientConfig`（`[celestia_client]`）；同类配置和协议放在一起。layline 是一个 crate，不用 feature 拆分。顶层模块：
 
 - **行情契约**：`types`（一个类型一个文件：`Instrument`、`InstrumentRule`、`InstrumentRules`、`Topic`、`Bbo`、`Trade`、`OrderBook`、`Price`、`Kline` 等；`InstrumentRule` 是每个 instrument 的 price/quantity step、min quantity、min notional 和交易所 symbol，`InstrumentRules` 是它的 `HashMap`，见 [`market_data_provider.md`](market_data_provider.md)）、`shared_memory`（每个策略自己的 ring：文件格式、`MarketDataReader`、`MarketDataWriter`、`SerializedMarketData`）、`provider_api`（行情服务对策略的 HTTP 契约）。
-- **Phanes 协议**：`noise`（Noise_IK 加密层：客户端在消息 1 里带上自己的公钥，服务按公钥认出客户端；公钥和私钥一样放在 `SecretBox` 里）、`gnosis`（目录：`mod.rs` 是协议的服务端和客户端两半，两端不会走样，以及 Phanes 能发放的全部 gnosis 的 `GnosisId` 枚举；`client.rs` 是客户端的配置表 `GnosisClientConfig`（`[gnosis_client]`）；每个交易所一个文件放它的 key 类型，如 `gnosis/binance.rs`。每个 id 对应一个 `deny_unknown_fields` 的 key 类型，如 `BinanceApiKey { api_key, secret_key }`、`BinanceSbeApiKey { api_key }`；`Gnosis` trait 由类型给出它的实盘和 demo id，客户端按类型取 gnosis，不会配错 id，收到的 gnosis 直接按该类型解析。新增一种 gnosis 要改这里和 Phanes 的 `[gnoses]`，并重新部署 Phanes 和用到它的服务）。
+- **Phanes 协议**：`noise`（Noise_IK 加密层：客户端在消息 1 里带上自己的公钥，服务按公钥认出客户端；公钥和私钥一样放在 `SecretBox` 里）、`gnosis`（目录：`mod.rs` 是协议的服务端和客户端两半，两端不会走样，以及 Phanes 能发放的全部 gnosis 的 `GnosisId` 枚举；`client.rs` 是客户端的配置表 `GnosisClientConfig`（`[gnosis_client]`）和 HTTP 客户端 `GnosisClient`，MDP 和策略共用；每个交易所一个文件放它的 key 类型，如 `gnosis/binance.rs`。每个 id 对应一个 `deny_unknown_fields` 的 key 类型，如 `BinanceApiKey { api_key, secret_key }`、`BinanceSbeApiKey { api_key }`；`Gnosis` trait 由类型给出它的实盘和 demo id，客户端按类型取 gnosis，不会配错 id，收到的 gnosis 直接按该类型解析。新增一种 gnosis 要改这里和 Phanes 的 `[gnoses]`，并重新部署 Phanes 和用到它的服务）。
 - **Celestia**：`celestia`（`mod.rs` 是协议：Noise 握手的 `Initiator` / `Responder`、`Session`、`Batch`、`Sample`、`Ack`；`Batch.samples` 的每一项是 `Sample::Process(ProcessMetrics)` 或 `Sample::Latency(LatencyReport)`；`client.rs` 是上报端：`[celestia_client]` 配置表 `CelestiaClientConfig`、`ReporterConfig`、async 任务 `run_celestia_reporter`、`spawn_reporting`），Phanes 用协议的服务端那一半，market_data_provider、market_data_recorder 和 release 构建的 latency_analyzer 用上报端。策略一个窗口的延迟报告类型和打印格式在 `celestia::latency`；steal 的采样在 latency_analyzer binary 内联的 `steal` 模块。
 - **进程监控**：`process_metrics`（`run_process_monitor(interval, sample_sender_option)` 是一个 async 任务，由各进程 spawn 到自己的 tokio runtime 上：每个间隔读一次本进程的计数器、打两行 info 日志，有 sender 时再把 `ProcessMetrics` 经 `From` 转换后交出去，所以同一条 channel 也能运延迟报告；供上报 Phanes Celestia。见下文「进程监控」和「线程模型」）。
-- **服务基础设施**：`config`（`LogUrl`：让配置用 `#[derive(Debug)]` 也能把 URL 打成一行）、`bark`（Bark 加密推送和 `Notifier`：release 构建走 Bark，debug 构建打日志）、`secrets`（读取权限必须为 600 的密钥文件；`read_secret_toml` 读取并解析 600 的 TOML 配置，解析错误不引用原文）、`logging`（`init_tracing`）、`build`（`RELEASE_BUILD`、`build_profile`、`GIT_COMMIT_HASH`：layline 的 `build.rs` 在编译时执行 `git rev-parse HEAD` 写入，只在 HEAD、`refs/heads` 或 `packed-refs` 变化时重跑；不反映未提交的改动，不在 git 仓库里构建会失败）、`time`（墙钟时间、交易所时间戳的毫秒/微秒换算、`NANOSECONDS_PER_SECOND`、`/info` 的时间格式）、`http`（各 HTTP 客户端共用的请求超时 `REQUEST_TIMEOUT` 和重试退避常量 `INITIAL_RETRY_DELAY` / `MAX_RETRY_DELAY`）、`rate_limit`（交易所 REST 的限速契约 `RateLimiter` 和 fixed window / sliding window 两种实现：固定窗口对齐到绝对窗口边界，两者都只放行交易所文档容量的 95%，超限时返回最早能放行的时刻；同步实现，状态在 mutex 里，等待由调用方做）、`rest`（交易所 REST 的限速客户端 `Client`：每个 host 一个 `RateLimiter` 预算，请求前等待额度；429/418 说明 limiter 记账有 bug，记 error 并 panic；`Host`、`HostBudget`）、`backoff`（指数退避）、`shutdown`（`shutdown_signal` 等待 SIGINT 或 SIGTERM，返回 `ShutdownSignal`；三个服务和 `examples/celestia.rs` 共用）。
+- **WebSocket**：`websocket`（MDP 和策略共用的异步连接层：`WebSocketClient`、`TungsteniteClient`、`WebSocketConnection`、`Heartbeat`、`Keepalive`、`WebSocketTarget`、测试用 mock venue；`WebSocketTarget` 把实际 URL 放在 `SecretString` 里并单独保存日志 URL；MDP 使用启用内核接收时间戳的 client，策略私有流使用不启用时间戳的 client；`EndpointSet` 和 topic 订阅逻辑留在 MDP）。
+- **服务基础设施**：`config`（`LogUrl`：让配置用 `#[derive(Debug)]` 也能把 URL 打成一行）、`bark`（Bark 加密推送和 `Notifier`：release 构建走 Bark，debug 构建打日志）、`secrets`（读取权限必须为 600 的密钥文件；`read_secret_toml` 读取并解析 600 的 TOML 配置，解析错误不引用原文）、`logging`（`init_tracing`）、`build`（`RELEASE_BUILD`、`build_profile`、`GIT_COMMIT_HASH`：layline 的 `build.rs` 在编译时执行 `git rev-parse HEAD` 写入，只在 HEAD、`refs/heads` 或 `packed-refs` 变化时重跑；不反映未提交的改动，不在 git 仓库里构建会失败）、`time`（墙钟时间、交易所时间戳的毫秒/微秒换算、`NANOSECONDS_PER_SECOND`、`/info` 的时间格式、可注入的 `Clock`/`RealClock`）、`http`（各 HTTP 客户端共用的请求超时 `REQUEST_TIMEOUT` 和重试退避常量 `INITIAL_RETRY_DELAY` / `MAX_RETRY_DELAY`）、`rate_limit`（交易所 REST 的限速契约 `RateLimiter` 和 fixed window / sliding window 两种实现：固定窗口对齐到绝对窗口边界，两者都只放行交易所文档容量的 95%，超限时返回最早能放行的时刻；同步实现，状态在 mutex 里，等待由调用方做）、`rest`（交易所 REST 的限速客户端 `Client`：每个 host 一个 `RateLimiter` 预算，请求前等待额度；429/418 说明 limiter 记账有 bug，记 error 并 panic；`Host`、`HostBudget`）、`backoff`（指数退避）、`shutdown`（`shutdown_signal` 等待 SIGINT 或 SIGTERM，返回 `ShutdownSignal`；三个服务和 `examples/celestia.rs` 共用）。
 - **CPU 亲和性**：`affinity`（`CoreId`、`CpuSet`、从 sysfs 读取的 `Topology`、布局校验和亲和性应用；见 [`affinity.md`](affinity.md)）。
-- **`testing`**：所有 crate 的测试共用的 fixture（`test_keypair`、`test_instrument`、`test_topic`、`test_bbo`、`test_trade`、`write_secret_file`）。它是 public 的，因为其他 crate 的测试要用（`#[cfg(test)]` 只对 layline 自己的测试生效），所以生产代码不调用它只靠约定。三个源码检查（模块循环、import 分组、格式串）在独立的 dev-dependency crate `layline-testing` 里，用 `syn`、`toml` 解析源码，只在测试时编译。`MarketDataWriter` 同理：只有行情服务的交易所 worker 会创建它，也是约定。
+- **`testing`**：所有 crate 的测试共用的 fixture（`test_keypair`、`test_instrument`、`test_topic`、`test_bbo`、`test_trade`、`MockClock`、`write_secret_file`），以及 `websocket::testing` 的 mock venue。它是 public 的，因为其他 crate 的测试要用（`#[cfg(test)]` 只对 layline 自己的测试生效），所以生产代码不调用它只靠约定。三个源码检查（模块循环、import 分组、格式串）在独立的 dev-dependency crate `layline-testing` 里，用 `syn`、`toml` 解析源码，只在测试时编译。`MarketDataWriter` 同理：只有行情服务的交易所 worker 会创建它，也是约定。
 
 ## 公共约定
 

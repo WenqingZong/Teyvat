@@ -1,5 +1,5 @@
-//! The TCP socket under the WebSocket, timestamped at the Linux kernel receive point and at the
-//! moment the read returns to userspace.
+//! The TCP socket under the WebSocket. It can be timestamped at the Linux kernel receive point and
+//! at the moment the read returns to userspace, or just run as a plain transport.
 
 use std::io;
 use std::mem::size_of;
@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
 
-use layline::time::get_current_timestamp_nanoseconds;
+use crate::time::get_current_timestamp_nanoseconds;
 
 /// The two timestamps of the most recent socket read: the kernel's software receive time and when
 /// `recvmsg` returned the bytes to this process.
@@ -56,9 +56,11 @@ impl TransportTimes {
 
 /// A TCP stream whose every successful read records the kernel receive timestamp and the userspace
 /// read time for the bytes it returned.
+// AI TODO: 这里也乱的一团屎, 既然我们已经决定了, 这个TimestampedTcpStream就是要有timestamps的, 那么就不应该存在receive timestamps这种东西, 删掉它, 让读取方决定是否要读取times
 pub(crate) struct TimestampedTcpStream {
     inner: TcpStream,
     times: Arc<TransportTimes>,
+    receive_timestamps: bool,
 }
 
 impl TimestampedTcpStream {
@@ -66,7 +68,21 @@ impl TimestampedTcpStream {
     /// one. Linux is the only supported runtime, so failure to enable them is a bug.
     pub(crate) fn new(inner: TcpStream, times: Arc<TransportTimes>) -> io::Result<Self> {
         enable_software_receive_timestamps(&inner)?;
-        Ok(Self { inner, times })
+        Ok(Self {
+            inner,
+            times,
+            receive_timestamps: true,
+        })
+    }
+
+    /// A plain TCP stream that records the userspace read time for both fields. Strategy private
+    /// streams do not measure receive latency, so they do not enable kernel timestamping.
+    pub(crate) fn without_receive_timestamps(inner: TcpStream, times: Arc<TransportTimes>) -> Self {
+        Self {
+            inner,
+            times,
+            receive_timestamps: false,
+        }
     }
 }
 
@@ -79,6 +95,18 @@ impl AsyncRead for TimestampedTcpStream {
         let this = self.get_mut();
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
+        }
+        // AI TODO: 这个if可以完全删掉了. 如果TimestampedTcpStream就应该永远读取时间, 而且, 你这个伪造的方式也太蠢了, 直接吧kernel和user space read统一设置成现在, 你有想过这会在下游产生多少隐蔽的bug吗?
+        if !this.receive_timestamps {
+            let filled_before = buf.filled().len();
+            let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+            if let Poll::Ready(Ok(())) = &result
+                && buf.filled().len() > filled_before
+            {
+                let now = get_current_timestamp_nanoseconds();
+                this.times.record(now, now);
+            }
+            return result;
         }
         loop {
             match this.inner.poll_read_ready(cx) {

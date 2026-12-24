@@ -8,6 +8,13 @@ provider_address = "127.0.0.1:6666"                  # 127.0.0.1:<port> of marke
 demo = true                                          # trade on the venues' demo accounts; must equal the provider's demo
 celestia_report_interval_seconds = 300                # how often to report process CPU, memory, threads and TCP traffic to Phanes
 
+# Where exchange API keys come from. The install copies this whole table from the market data
+# provider's config, which holds this machine's Gnosis key, on every install; leave the placeholders.
+[gnosis_client]
+url = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+client_gnosis_private_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+phanes_gnosis_public_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+
 # Where the process metrics go. The install copies this whole table from the market data provider's
 # config, which holds this machine's Celestia key, on every install; leave the placeholders.
 [celestia_client]

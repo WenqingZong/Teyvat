@@ -11,8 +11,6 @@ anyhow.workspace = true
 axum.workspace = true
 futures.workspace = true
 hex.workspace = true
-libc.workspace = true
-reqwest.workspace = true
 rust_decimal.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -32,7 +30,6 @@ rkyv.workspace = true
 tempfile.workspace = true
 # Paused tokio time, so heartbeat tests take no wall time.
 tokio = { workspace = true, features = ["test-util"] }
-toml.workspace = true
 ureq.workspace = true
 
 [[bench]]

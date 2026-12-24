@@ -224,6 +224,7 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         topics,
         celestia_report_interval_seconds,
         celestia_client_config,
+        gnosis_client_config: _,
         affinity: _,
     } = strategy_config;
     // Phanes' log names the process after the strategy.
