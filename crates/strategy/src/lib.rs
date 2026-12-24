@@ -13,6 +13,6 @@ pub mod order_manager;
 pub mod order_request;
 pub mod position_manager;
 pub mod server;
-mod strategy;
+mod strategy_trait;
 
-pub use strategy::Strategy;
+pub use strategy_trait::Strategy;

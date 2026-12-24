@@ -15,17 +15,6 @@ const FUTURES_USER_DATA_DOC: &str = "https://developers.binance.com/en/docs/prod
 
 pub(crate) const CONNECTED_APIS: &[ConnectedApi] = &[
     ConnectedApi {
-        // AI TODO: 这里, spot ws api live, 用的和spot user data 微博socket一摸一样, 所以不许呀单独再给一element, 修改之前的description, 添加order entry的描述就好了
-        description: "Spot order entry WebSocket API, live",
-        api: SPOT_WS_API_LIVE,
-        doc: SPOT_WS_API_DOC,
-    },
-    ConnectedApi {
-        description: "Spot order entry WebSocket API, demo",
-        api: SPOT_WS_API_DEMO,
-        doc: SPOT_WS_API_DOC,
-    },
-    ConnectedApi {
         description: "USDⓈ-M futures order entry WebSocket API, live",
         api: FUTURES_WS_API_LIVE,
         doc: FUTURES_USER_DATA_DOC,
@@ -36,12 +25,12 @@ pub(crate) const CONNECTED_APIS: &[ConnectedApi] = &[
         doc: FUTURES_USER_DATA_DOC,
     },
     ConnectedApi {
-        description: "Spot user data WebSocket API, live",
+        description: "Spot order entry and user data WebSocket API, live",
         api: SPOT_WS_API_LIVE,
         doc: SPOT_WS_API_DOC,
     },
     ConnectedApi {
-        description: "Spot user data WebSocket API, demo",
+        description: "Spot order entry and user data WebSocket API, demo",
         api: SPOT_WS_API_DEMO,
         doc: SPOT_WS_API_DOC,
     },

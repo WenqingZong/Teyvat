@@ -16,6 +16,7 @@ use strategy::config::StrategyConfig;
 use strategy::framework;
 use strategy::order::{DesiredState, Order, OrderStatus, OrderType};
 use strategy::order_manager::OrderManager;
+use strategy::position_manager::PositionManager;
 
 const OPERATION_INTERVAL_NANOSECONDS: u64 = 2_000_000_000;
 const MAX_ORDER_NOTIONAL_SIZE: Decimal = dec!(10);
@@ -36,11 +37,12 @@ struct RandomStrategy {
 }
 
 impl Strategy for RandomStrategy {
-    fn on_market_data_with_orders(
+    fn on_market_data(
         &mut self,
         data: &MarketData,
         received_at_nanoseconds: NonZeroU64,
-        orders: &mut OrderManager,
+        order_manager: &mut OrderManager,
+        _position_manager: &PositionManager,
     ) {
         let MarketData::Bbo(bbo) = data else {
             return;
@@ -63,12 +65,12 @@ impl Strategy for RandomStrategy {
             return;
         }
         self.last_operation_nanoseconds = Some(received_at_nanoseconds);
-        self.perform_operation(orders);
+        self.perform_operation(order_manager);
     }
 }
 
 impl RandomStrategy {
-    fn perform_operation(&mut self, orders: &mut OrderManager) {
+    fn perform_operation(&mut self, order_manager: &mut OrderManager) {
         let (spot_instruments, perpetual_instruments) = self.instruments_by_underlying_type();
         let instruments = match (
             spot_instruments.is_empty(),
@@ -94,26 +96,25 @@ impl RandomStrategy {
 
         let cancel_selected = rand::random_range(0..2) == 0;
         if cancel_selected
-            && let Some(client_order_id) = random_in_flight_order_id(orders, instrument)
+            && let Some(client_order_id) = random_in_flight_order_id(order_manager, instrument)
         {
-            match orders.cancel(&client_order_id) {
+            match order_manager.cancel(&client_order_id) {
                 Ok(()) => info!("random strategy canceled order {client_order_id} on {instrument}"),
                 Err(error) => warn!("random strategy could not cancel {client_order_id}: {error}"),
             }
             return;
         }
-        // AI TODO: 你这里, 传进来的明明是order_manager, 参数名称却写orders, 太具有迷惑性了, 应该改成order_manager
-        self.place_random_order(orders, instrument, best_bid, best_ask);
+        self.place_random_order(order_manager, instrument, best_bid, best_ask);
     }
 
     fn place_random_order(
         &self,
-        orders: &mut OrderManager,
+        order_manager: &mut OrderManager,
         instrument: Instrument,
         best_bid: Decimal,
         best_ask: Decimal,
     ) {
-        let Some(rule) = orders.instrument_rule(instrument).cloned() else {
+        let Some(rule) = order_manager.instrument_rule(instrument).cloned() else {
             return;
         };
         let side = if rand::random_range(0..2) == 0 {
@@ -174,7 +175,7 @@ impl RandomStrategy {
         info!(
             "random strategy placing {order_type:?} {side:?} order {client_order_id} on {instrument}: price={price}, size={size}, reference_price={notional_price}"
         );
-        if let Err(error) = orders.place(order) {
+        if let Err(error) = order_manager.place(order) {
             warn!("random strategy could not place order {client_order_id}: {error}");
         }
     }
@@ -192,12 +193,14 @@ impl RandomStrategy {
     }
 }
 
-// AI TODO: 同理, 这里的orders, 参数名称应该改成order__manager, 这样读起来逻辑才顺畅.
-fn random_in_flight_order_id(orders: &OrderManager, instrument: Instrument) -> Option<String> {
-    let candidates = orders
+fn random_in_flight_order_id(
+    order_manager: &OrderManager,
+    instrument: Instrument,
+) -> Option<String> {
+    let candidates = order_manager
         .in_flight_orders()
         .values()
-        .filter(|order| order.instrument == instrument)
+        .filter(|order| order.instrument == instrument && order.waiting_cancel.is_none())
         .collect::<Vec<_>>();
     if candidates.is_empty() {
         return None;

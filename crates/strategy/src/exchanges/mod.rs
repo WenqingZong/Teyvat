@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::connector::{ExchangeUpdate, spawn_connector};
 use crate::order_entry::{
-    OrderEntryBackgroundHandle, OrderEntryConnectRequest, OrderEntryEvent, OrderEntryKey,
+    OrderEntryBackgroundHandle, OrderEntryConnectRequest, OrderEntryConnection, OrderEntryKey,
     OrderEntrySession,
 };
 use binance::BinanceConnector;
@@ -60,33 +60,33 @@ pub(crate) fn spawn_order_entry_service(
     gnosis_client: &GnosisClient,
 ) -> (
     OrderEntryBackgroundHandle,
-    UnboundedReceiver<OrderEntryEvent>,
+    UnboundedReceiver<OrderEntrySession>,
 ) {
     let (request_sender, mut request_receiver) = unbounded_channel::<OrderEntryConnectRequest>();
-    // AI TODO: 按照我们之前说的, OrderEntryEvent需要改名成OrderEntrySession, 所以这里的event sender, event receiver也要相应的改动.
-    let (event_sender, event_receiver) = unbounded_channel();
+    let (session_sender, session_receiver) = unbounded_channel();
     let gnosis_client = gnosis_client.clone();
     non_hot_path_runtime.spawn(async move {
         while let Some(request) = request_receiver.recv().await {
-            let event_sender = event_sender.clone();
+            let session_sender = session_sender.clone();
             let gnosis_client = gnosis_client.clone();
             tokio::spawn(async move {
                 let mut attempts = 0u32;
                 loop {
                     attempts = attempts.saturating_add(1);
-                    match build_order_entry_session(request.key, demo, gnosis_client.clone()).await
+                    match build_order_entry_connection(request.key, demo, gnosis_client.clone())
+                        .await
                     {
-                        Ok(session) => {
+                        Ok(connection) => {
                             info!(
                                 "order entry connection ready for {:?} {:?}, generation {}",
                                 request.key.exchange,
                                 request.key.underlying_type,
                                 request.generation
                             );
-                            let _ = event_sender.send(OrderEntryEvent {
+                            let _ = session_sender.send(OrderEntrySession {
                                 key: request.key,
                                 generation: request.generation,
-                                session,
+                                connection,
                             });
                             break;
                         }
@@ -110,17 +110,17 @@ pub(crate) fn spawn_order_entry_service(
     });
     (
         OrderEntryBackgroundHandle::new(request_sender),
-        event_receiver,
+        session_receiver,
     )
 }
 
-async fn build_order_entry_session(
+async fn build_order_entry_connection(
     key: OrderEntryKey,
     demo: bool,
     gnosis_client: GnosisClient,
-) -> Result<Box<dyn OrderEntrySession>> {
+) -> Result<Box<dyn OrderEntryConnection>> {
     match key.exchange {
-        Exchange::Binance => binance::build_order_entry_session(key, demo, gnosis_client).await,
+        Exchange::Binance => binance::build_order_entry_connection(key, demo, gnosis_client).await,
         Exchange::Okx => bail!("OKX order entry is not implemented"),
     }
 }

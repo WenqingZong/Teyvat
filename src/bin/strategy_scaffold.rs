@@ -11,6 +11,8 @@ use layline::types::{MarketData, Topic};
 use strategy::Strategy;
 use strategy::config::StrategyConfig;
 use strategy::framework;
+use strategy::order_manager::OrderManager;
+use strategy::position_manager::PositionManager;
 
 #[derive(Parser)]
 #[command(about = "Development scaffold for the strategy execution framework")]
@@ -26,7 +28,13 @@ struct ScaffoldStrategy {
 }
 
 impl Strategy for ScaffoldStrategy {
-    fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
+    fn on_market_data(
+        &mut self,
+        data: &MarketData,
+        _received_at_nanoseconds: NonZeroU64,
+        _order_manager: &mut OrderManager,
+        _position_manager: &PositionManager,
+    ) {
         let topic = data.topic();
         if self.seen_topics.insert(topic) {
             info!("scaffold strategy received its first market data for {topic}");

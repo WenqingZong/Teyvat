@@ -21,7 +21,7 @@ use layline::gnosis::client::GnosisClient;
 use layline::time::RealClock;
 use layline::websocket::{Heartbeat, Keepalive, TungsteniteClient};
 use listen_key::HttpListenKeySource;
-pub(crate) use order_entry::build_session as build_order_entry_session;
+pub(crate) use order_entry::build_connection as build_order_entry_connection;
 use user_data::{FuturesUserDataStream, SpotUserDataStream};
 
 // Binance's Spot WebSocket API documents regular WebSocket ping frames as a valid connectivity

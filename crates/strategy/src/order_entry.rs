@@ -5,12 +5,12 @@ use std::time::Instant;
 
 use anyhow::Result;
 use tokio::sync::mpsc::UnboundedSender;
+use tracing::warn;
 
-use crate::order::Order;
-use layline::types::{Exchange, UnderlyingType};
+use crate::order::{ClientOrderId, Order, RequestId};
+use layline::types::{Exchange, Instrument, UnderlyingType};
 
-// AI TODO: 在这里不要提及Binance, order_entry.rs是交易所无关的, 只需要说有些交易所spot和perp是两个分开的API endpoint, 以此来解释我们为什么需要这个struct就好了.
-/// One physical order entry connection. Binance spot and USDⓈ-M futures are separate connections.
+/// One physical order entry connection. Some exchanges use separate APIs for spot and perps.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct OrderEntryKey {
     pub exchange: Exchange,
@@ -18,8 +18,7 @@ pub(crate) struct OrderEntryKey {
 }
 
 impl OrderEntryKey {
-    // AI TODO: 把这个import写道文件开头去, 不要在文件中出现这种长import
-    pub(crate) fn of(instrument: layline::types::Instrument) -> Self {
+    pub(crate) fn of(instrument: Instrument) -> Self {
         Self {
             exchange: instrument.exchange,
             underlying_type: instrument.underlying_type,
@@ -27,11 +26,24 @@ impl OrderEntryKey {
     }
 }
 
-/// A connected order entry session. It owns the socket once the main thread has installed it.
-pub(crate) trait OrderEntrySession: Send {
-    fn send_place(&mut self, order: &Order, exchange_symbol: &str) -> Result<()>;
+/// A connected order entry connection. It owns the socket once the main thread has installed it.
+///
+/// The connection is built on the background runtime and sent through the session channel to the
+/// strategy main thread, so it must be `Send`. After the handoff only the main thread owns it.
+pub(crate) trait OrderEntryConnection: Send {
+    fn send_place(
+        &mut self,
+        order: &Order,
+        exchange_symbol: &str,
+        request_id: RequestId,
+    ) -> Result<()>;
 
-    fn send_cancel(&mut self, client_order_id: &str, exchange_symbol: &str) -> Result<()>;
+    fn send_cancel(
+        &mut self,
+        client_order_id: &ClientOrderId,
+        exchange_symbol: &str,
+        request_id: RequestId,
+    ) -> Result<()>;
 
     /// Reads and flushes without blocking. An error means the connection is gone.
     fn poll(&mut self, now: Instant) -> Result<()>;
@@ -40,11 +52,11 @@ pub(crate) trait OrderEntrySession: Send {
     fn next_poll_time(&self) -> Instant;
 }
 
-// AI TODO: 为什么这个被叫做OrderEntryEvent? 我感觉它明明是个长连接Stream啊, event是stream, 或session中返回的一条信息的名称吧? 改个名字.
-pub(crate) struct OrderEntryEvent {
+/// A completed order entry session handed from the background service to the main thread.
+pub(crate) struct OrderEntrySession {
     pub key: OrderEntryKey,
     pub generation: u64,
-    pub session: Box<dyn OrderEntrySession>,
+    pub connection: Box<dyn OrderEntryConnection>,
 }
 
 pub(crate) struct OrderEntryConnectRequest {
@@ -68,8 +80,7 @@ impl OrderEntryBackgroundHandle {
             .send(OrderEntryConnectRequest { key, generation })
             .is_err()
         {
-            // AI TODO: 同上, 不要在文件中出现这种长import, 全部放到文件开头去.
-            tracing::warn!("the order entry background service has stopped");
+            warn!("the order entry background service has stopped");
         }
     }
 }

@@ -66,16 +66,16 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
     let mut position_manager = PositionManager::new();
     let gnosis_client = GnosisClient::new(&config.gnosis_client_config)
         .context("failed to create the Gnosis client")?;
-    let (order_entry_background, order_entry_events) =
+    let (order_entry_background, order_entry_session_receiver) =
         spawn_order_entry_service(&non_hot_path_runtime, config.demo, &gnosis_client);
     let mut order_manager = OrderManager::new(
         order_entry_background,
-        order_entry_events,
+        order_entry_session_receiver,
         initial_instrument_rules,
-        configured_order_entry_keys(&config.topics),
+        &configured_order_entry_keys(&config.topics),
     );
-    // AI TODO: 只是提醒下你, 这个链接是给PositionManager用的, 只是我们现在暂时只连上去, 还没开始读取, 解析它的回复.
-    // 之所以这么说, 是因为我们在order entry里, 已经链接过websocket了, 防止你(或者我)之后感到疑惑这里为什么要再链接一次.
+    // These connectors are the private user data streams for PositionManager, not the order entry
+    // connection created above.
     for exchange in configured_exchanges(&config.topics) {
         spawn_exchange_connector(
             &non_hot_path_runtime,
@@ -109,22 +109,23 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
         reader.poll(&mut |data, received_at_nanoseconds| {
-            strategy.on_market_data_with_orders(&data, received_at_nanoseconds, &mut order_manager);
+            strategy.on_market_data(
+                &data,
+                received_at_nanoseconds,
+                &mut order_manager,
+                &position_manager,
+            );
         })?;
     }
 }
 
-// AI TODO: framework.rs是交易所无关的代码, 所以不要提及任何交易所, 只需要说有的交易所spot和perp是不同的API endpoint就好了.
-/// Binance spot and USDⓈ-M futures each need their own order entry connection.
-fn configured_order_entry_keys(topics: &HashSet<Topic>) -> Vec<OrderEntryKey> {
-    let mut keys = HashSet::new();
-    for topic in topics {
-        // AI TODO: 我不认为这里有必要过滤掉其他交易所. 只是我们现在的配置文件里还没有其他交易所而已.
-        if topic.instrument.exchange == Exchange::Binance {
-            keys.insert(OrderEntryKey::of(topic.instrument));
-        }
-    }
-    keys.into_iter().collect()
+/// Some exchanges use separate APIs for spot and perpetuals, so each instrument selects one
+/// order entry connection.
+fn configured_order_entry_keys(topics: &HashSet<Topic>) -> HashSet<OrderEntryKey> {
+    topics
+        .iter()
+        .map(|topic| OrderEntryKey::of(topic.instrument))
+        .collect()
 }
 
 /// Every exchange the strategy subscribes market data from gets one private connector.

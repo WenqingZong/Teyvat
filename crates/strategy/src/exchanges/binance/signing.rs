@@ -8,6 +8,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 use sha2::Sha256;
+use tracing::info;
 
 use layline::time::NANOSECONDS_PER_MILLISECOND;
 
@@ -61,12 +62,23 @@ pub(super) fn signed_request(
         .join("&");
     let signature = sign(secret_key.expose_secret(), &payload);
     params.insert("signature", signature);
+    let mut log_params = params.clone();
+    log_params.insert("apiKey", "[REDACTED]".to_owned());
+    log_params.insert("signature", "[REDACTED]".to_owned());
+    let log_request = json!({
+        "id": request_id.to_string(),
+        "method": method,
+        "params": log_params,
+    });
+    info!(
+        "sending Binance request:\n{}",
+        serde_json::to_string_pretty(&log_request)?
+    );
     let request = json!({
         "id": request_id.to_string(),
         "method": method,
         "params": params,
     });
-    // AI TODO: 还是得把我们向交易所发送的消息打印到日志里, 方便审核的. 打印时注意不要泄露API Key等敏感信息, 这部分可以按照REDACTED打印
     Ok(serde_json::to_string(&request)?)
 }
 

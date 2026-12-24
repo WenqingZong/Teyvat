@@ -14,7 +14,7 @@ use secrecy::SecretString;
 use tokio::net::lookup_host;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
-use tracing::info;
+use tracing::{info, warn};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as TungsteniteError, Message, WebSocket};
 
@@ -23,8 +23,8 @@ use super::endpoint::{
     FUTURES_WS_API_DEMO, FUTURES_WS_API_LIVE, SPOT_WS_API_DEMO, SPOT_WS_API_LIVE,
 };
 use super::signing::signed_request;
-use crate::order::{Order, OrderType};
-use crate::order_entry::{OrderEntryKey, OrderEntrySession};
+use crate::order::{ClientOrderId, Order, OrderType, RequestId};
+use crate::order_entry::{OrderEntryConnection, OrderEntryKey};
 use layline::gnosis::binance::BinanceApiKey;
 use layline::gnosis::client::GnosisClient;
 use layline::time::get_current_timestamp_nanoseconds;
@@ -34,31 +34,20 @@ const RESPONSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Builds a Binance order entry session in the background. The blocking connect runs on a blocking
 /// worker so the strategy main thread never waits for DNS, TLS or the WebSocket handshake.
-pub(crate) async fn build_session(
+pub(crate) async fn build_connection(
     key: OrderEntryKey,
     demo: bool,
     gnosis_client: GnosisClient,
-) -> Result<Box<dyn OrderEntrySession>> {
+) -> Result<Box<dyn OrderEntryConnection>> {
     let api_key: BinanceApiKey = gnosis_client
         .fetch(demo)
         .await
         .context("failed to fetch the Binance trading gnosis for order entry")?;
-    // AI TODO: 这里改成match (key.underlying_type, demo) 更好
-    let url = match key.underlying_type {
-        UnderlyingType::Spot => {
-            if demo {
-                SPOT_WS_API_DEMO
-            } else {
-                SPOT_WS_API_LIVE
-            }
-        }
-        UnderlyingType::Perpetual => {
-            if demo {
-                FUTURES_WS_API_DEMO
-            } else {
-                FUTURES_WS_API_LIVE
-            }
-        }
+    let url = match (key.underlying_type, demo) {
+        (UnderlyingType::Spot, true) => SPOT_WS_API_DEMO,
+        (UnderlyingType::Spot, false) => SPOT_WS_API_LIVE,
+        (UnderlyingType::Perpetual, true) => FUTURES_WS_API_DEMO,
+        (UnderlyingType::Perpetual, false) => FUTURES_WS_API_LIVE,
     };
     let underlying_type = key.underlying_type;
     info!("connecting Binance order entry to {url} for {underlying_type:?}");
@@ -76,8 +65,8 @@ pub(crate) async fn build_session(
         .context("failed to resolve Binance order entry host")?
         .collect::<Vec<_>>();
 
+    // The synchronous tungstenite handshake blocks; it must not run on a tokio worker thread.
     let websocket =
-        // AI TODO: 这里为什么要spawn blocking? 这个操作很费时间吗? 必须用connect blocking吗? 请核查. 也可能是我多虑了.
         spawn_blocking(move || connect_blocking(url, &addresses, HEARTBEAT.connect_timeout))
             .await
             .context("Binance order entry connect task failed")??;
@@ -88,7 +77,7 @@ pub(crate) async fn build_session(
 
     let secret_key = api_key.secret_key();
     let api_key = api_key.api_key();
-    Ok(Box::new(BinanceOrderEntrySession {
+    Ok(Box::new(BinanceOrderEntryConnection {
         websocket,
         api_key,
         secret_key,
@@ -146,7 +135,7 @@ fn configure_tcp_stream(stream: &mut TcpStream) -> Result<()> {
     Ok(())
 }
 
-struct BinanceOrderEntrySession {
+struct BinanceOrderEntryConnection {
     websocket: WebSocket<MaybeTlsStream<TcpStream>>,
     api_key: SecretString,
     secret_key: SecretString,
@@ -157,9 +146,10 @@ struct BinanceOrderEntrySession {
     pending_responses: u32,
 }
 
-impl BinanceOrderEntrySession {
+impl BinanceOrderEntryConnection {
+    /// Sends one order request and counts the response it will produce.
     fn send_request(&mut self, method: &str, request_id: u64, request: String) -> Result<()> {
-        self.write_frame(Message::text(request))?;
+        self.write_message(Message::text(request))?;
         self.pending_responses = self.pending_responses.saturating_add(1);
         self.next_poll_at = Instant::now();
         let underlying_type = self.underlying_type;
@@ -167,25 +157,45 @@ impl BinanceOrderEntrySession {
         Ok(())
     }
 
-    // AI TODO: 这里send request和write frame有什么区别? 我怎么感觉 都是向交易所发送信息?
-    fn write_frame(&mut self, message: Message) -> Result<()> {
+    /// Queues one WebSocket message and flushes what the socket accepts now.
+    ///
+    /// `WouldBlock` is not a send failure: the socket is non-blocking, so it may accept only part
+    /// of the bytes or none at all for the moment. Tungstenite keeps the unsent frame in its write
+    /// buffer, and the next poll flushes it again. Treating this as an error
+    /// would drop or duplicate a request that may already be partially written.
+    fn write_message(&mut self, message: Message) -> Result<()> {
         match self.websocket.write(message) {
             Ok(()) => {}
-            Err(error) if is_would_block(&error) => {}
+            Err(error) if is_would_block(&error) => {
+                warn!(
+                    "Binance order entry write would block; leaving the frame buffered for the next poll"
+                );
+            }
             Err(error) => return Err(error.into()),
         }
         match self.websocket.flush() {
             Ok(()) => {}
-            Err(error) if is_would_block(&error) => {}
+            Err(error) if is_would_block(&error) => {
+                warn!(
+                    "Binance order entry flush would block; leaving the write buffer for the next poll"
+                );
+            }
             Err(error) => return Err(error.into()),
         }
         Ok(())
     }
 
+    /// Flushes pending frames without blocking; `WouldBlock` leaves them buffered for the next
+    /// poll.
     fn flush(&mut self) -> Result<()> {
         match self.websocket.flush() {
             Ok(()) => Ok(()),
-            Err(error) if is_would_block(&error) => Ok(()),
+            Err(error) if is_would_block(&error) => {
+                warn!(
+                    "Binance order entry flush would block; leaving the write buffer for the next poll"
+                );
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -197,7 +207,7 @@ impl BinanceOrderEntrySession {
         }
         let since_ping = now.saturating_duration_since(self.last_ping_sent);
         if silence >= HEARTBEAT.ping_after_idle && since_ping >= HEARTBEAT.ping_after_idle {
-            self.write_frame(Message::Ping(Default::default()))?;
+            self.write_message(Message::Ping(Default::default()))?;
             self.last_ping_sent = now;
             info!("sent a Binance order entry heartbeat ping");
         }
@@ -239,14 +249,18 @@ impl BinanceOrderEntrySession {
     }
 }
 
-impl OrderEntrySession for BinanceOrderEntrySession {
-    fn send_place(&mut self, order: &Order, exchange_symbol: &str) -> Result<()> {
+impl OrderEntryConnection for BinanceOrderEntryConnection {
+    fn send_place(
+        &mut self,
+        order: &Order,
+        exchange_symbol: &str,
+        request_id: RequestId,
+    ) -> Result<()> {
         let now = get_current_timestamp_nanoseconds();
-        let request_id = now.get();
         let params = self.place_params(order, exchange_symbol);
         let request = signed_request(
             "order.place",
-            request_id,
+            request_id.get(),
             params,
             &self.api_key,
             &self.secret_key,
@@ -261,18 +275,22 @@ impl OrderEntrySession for BinanceOrderEntrySession {
         info!(
             "placing Binance {underlying_type:?} order client_order_id={client_order_id} symbol={exchange_symbol} side={side:?} type={order_type:?} price={price} size={size}"
         );
-        self.send_request("order.place", request_id, request)
+        self.send_request("order.place", request_id.get(), request)
     }
 
-    fn send_cancel(&mut self, client_order_id: &str, exchange_symbol: &str) -> Result<()> {
+    fn send_cancel(
+        &mut self,
+        client_order_id: &ClientOrderId,
+        exchange_symbol: &str,
+        request_id: RequestId,
+    ) -> Result<()> {
         let now = get_current_timestamp_nanoseconds();
-        let request_id = now.get();
         let mut params = BTreeMap::new();
         params.insert("symbol", exchange_symbol.to_owned());
         params.insert("origClientOrderId", client_order_id.to_owned());
         let request = signed_request(
             "order.cancel",
-            request_id,
+            request_id.get(),
             params,
             &self.api_key,
             &self.secret_key,
@@ -282,7 +300,7 @@ impl OrderEntrySession for BinanceOrderEntrySession {
         info!(
             "canceling Binance {underlying_type:?} order client_order_id={client_order_id} symbol={exchange_symbol}"
         );
-        self.send_request("order.cancel", request_id, request)
+        self.send_request("order.cancel", request_id.get(), request)
     }
 
     fn poll(&mut self, now: Instant) -> Result<()> {

@@ -8,7 +8,7 @@
 - `crates/strategy/src/server.rs`：策略自己的本地控制 API，只提供 `GET /info` 和 `GET /connected_apis`；绑定 `127.0.0.1:http_port`，运行在背景 runtime 上。
 - `crates/strategy/src/connector.rs`：`ExchangeConnector` 接口、`ExchangeUpdate` 和连接器运行循环；这里不包含任何交易所专属代码。
 - `crates/strategy/src/exchanges/`：各家交易所的连接器实现；`mod.rs` 把交易所映射到具体连接器。`binance/` 包含 Binance user data stream 的端点、签名、listenKey 和连接维护；`okx.rs` 目前是 dummy。具体连接器依赖 `connector.rs` 的接口，所以这个映射留在具体类型旁边，`connector.rs` 不依赖任何交易所。
-- `crates/strategy/src/order_entry.rs`：同步下单连接的 session 接口、连接键和后台移交事件；不包含交易所协议。
+- `crates/strategy/src/order_entry.rs`：同步下单连接的 connection 接口、连接键和后台移交的 session；不包含交易所协议。
 - `crates/strategy/src/exchanges/binance/order_entry.rs`：Binance WebSocket API 下单连接的建立、签名、place/cancel 编码、非阻塞读写和心跳；应答只打印。
 - `crates/strategy/src/order_manager.rs`：`OrderManager` 的订单表、下单连接表、策略直接命令和只读在途订单接口；它接收的 `OrderUpdate` 目前仍只打印。
 - `crates/strategy/src/position_manager.rs`：`PositionManager` 占位状态和它接收的 `PositionUpdate`。
@@ -16,7 +16,7 @@
 - `crates/layline/src/gnosis/client.rs`：MDP 和策略共用的 Phanes Gnosis HTTP 客户端；策略通过它取得 `BinanceApiKey`。
 - `src/bin/strategy_scaffold.rs`：开发用脚手架二进制，加载 `strategy.toml`，订阅行情并打印每个 topic 的第一条行情。
 
-`Strategy` trait 在 `crates/strategy/src/strategy.rs`。不交易的策略只实现 `on_market_data`。需要下单的策略实现 `on_market_data_with_orders`，框架在同一个主线程调用它并传入 `&mut OrderManager`；默认实现把调用转给 `on_market_data`，所以现有策略不受影响。策略通过 `place`、`cancel`、`amend` 直接操作订单，通过 `in_flight_orders` 读取当前在途订单；它不接触连接、请求号或签名。
+`Strategy` trait 在 `crates/strategy/src/strategy_trait.rs`，只有一个入口 `on_market_data`。框架在同一个主线程调用它，并传入 `&mut OrderManager` 和 `&PositionManager`。策略通过 `place`、`cancel`、`amend` 直接操作订单，通过 `in_flight_orders` 读取当前在途订单；它不接触连接、请求号或签名。不交易的策略直接忽略这两个参数。
 
 ## 启动和线程
 
@@ -24,9 +24,9 @@
 
 非热路径 runtime 还拥有连接器任务和下单连接的后台服务。连接器按配置中出现的交易所创建，不接收 instrument 列表：订单更新和仓位更新的私有 WebSocket 都是账户级的，不按 instrument 订阅。配置里的 `topics` 仍由 `ProviderSession` 按完整 topic 订阅行情，并决定哪些交易所需要连接器；`topics` 里出现 Binance 现货或永续时，后台同时为对应的下单连接发起连接。
 
-主循环每轮先更新行情服务发来的 instrument rules，接收后台建立好的下单连接，按各自的截止时间非阻塞读写下单连接，再非阻塞检查一次更新队列，最后调用 `MarketDataReader::poll`，把行情交给策略的 `on_market_data_with_orders`。策略在回调里调用 `place`/`cancel` 时，`OrderManager` 立即把请求交给同线程的下单连接。行情和交易所更新之间没有全局顺序；先处理更新只是为了让策略在下一批行情决策前用上已知状态。`run` 没有正常退出路径，`MarketDataReader` 返回错误时向上返回；非热路径任务随 runtime 一起销毁。
+主循环每轮先更新行情服务发来的 instrument rules，接收后台建立好的下单连接，按各自的截止时间非阻塞读写下单连接，再非阻塞检查一次更新队列，最后调用 `MarketDataReader::poll`，把行情交给策略的 `on_market_data`，同时传入主线程的 `OrderManager` 和 `PositionManager`。策略在回调里调用 `place`/`cancel` 时，`OrderManager` 立即把请求交给同线程的下单连接。行情和交易所更新之间没有全局顺序；先处理更新只是为了让策略在下一批行情决策前用上已知状态。`run` 没有正常退出路径，`MarketDataReader` 返回错误时向上返回；非热路径任务随 runtime 一起销毁。
 
-连接器到主线程使用一个有界的 `tokio::sync::mpsc` 队列，订单和仓位更新都通过 `ExchangeUpdate` 进入，主线程按变体分给对应的管理器。队列满时连接器任务等待，不丢更新。当前 Binance 收到的私有流消息尚未解析，因此还没有更新进入这个队列；这属于下一步解析工作。下单连接的就绪事件走另一条无界 channel，只携带后台建立好的 session。
+连接器到主线程使用一个有界的 `tokio::sync::mpsc` 队列，订单和仓位更新都通过 `ExchangeUpdate` 进入，主线程按变体分给对应的管理器。队列满时连接器任务等待，不丢更新。当前 Binance 收到的私有流消息尚未解析，因此还没有更新进入这个队列；这属于下一步解析工作。下单连接建立完成后走另一条无界 channel，把带 key 和代次的 session 交给主线程。
 
 ## 交易所连接器
 
@@ -56,12 +56,12 @@ OKX 连接器仍是 dummy，`next_update` 持续等待，不打开 socket。OKX 
 
 `OrderManager` 只保存本进程的订单和下单连接。策略显式调用：
 
-- `place`：传入已经填好 `client_order_id` 的 `Order`，策略用纳秒时间戳生成这个 id。`OrderManager` 检查订单、连接和 instrument rule，然后立即尝试写出。
-- `cancel`：按 client order id 找到订单，生成 cancel 请求并尝试写出；请求交给连接后从在途表删除，本轮不解析应答确认结果。
+- `place`：传入已经填好 `client_order_id` 的 `Order`，策略用纳秒时间戳生成这个 id。`OrderManager` 做预检查、连接检查和 instrument rule 检查，建立 place 请求并写入 `waiting_place`，然后立即尝试写出。
+- `cancel`：按 client order id 找到订单，建立 cancel 请求、写入 `waiting_cancel` 和 `desired_state = Canceled`，然后尝试写出。请求交给连接后订单仍在在途表里；本轮不解析应答确认结果。
 - `amend`：接口保留，当前返回未实现。Binance 现货需要 `cancelReplace`，永续需要 `order.modify`，它们的请求和订单号语义不同。
 - `in_flight_orders`：返回当前订单表的只读引用，供策略查看。
 
-请求的 `id` 在发送时取纳秒时间戳，不维护全局 last id，也不保存已完成请求或已完成订单的历史。一个请求一旦交给连接就按“可能已到达交易所”处理，不自动重发。连接不可用时，`place`/`cancel` 返回本地错误，不创建请求；策略可以稍后重试。`Order` 状态机和 `InflightRequestManager` 保持原样，但本轮不应答推进它们。
+预检查失败（包括重复 client order id、订单字段非法、已有在途 cancel）返回 `OrderCommandError::PreCheckRejection`；没有下单连接、订单不存在、缺少 instrument rule 等工程错误用其他变体。请求的 `id` 在发送时取纳秒时间戳，请求放在 `InflightRequestManager` 里，发送后进入 `PendingAck`；不维护 last id，也不保存已完成请求或已完成订单的历史。一个请求一旦交给连接就按“可能已到达交易所”处理，不自动重发。连接不可用时，`place`/`cancel` 返回本地错误，不留下订单或请求；策略可以稍后重试。
 
 同步下单连接直接使用 tungstenite 的同步实现：握手在后台完成，之后把 socket 设为非阻塞；主线程在 `WouldBlock` 时保留 tungstenite 的写缓冲并等下一次轮询。它复用 layline 的 `Heartbeat` 值和日志脱敏约定，但不使用 tokio 的 `WebSocketConnection`，因为那条连接绑定异步 runtime，不能交给没有 tokio runtime 的主线程。
 
@@ -110,6 +110,6 @@ Binance 现货 user data 流会推送余额和订单事件，永续流会推送 
 - `amend` 只有接口，没有交易所实现。
 - `OrderManager` 不保存已完成订单或请求历史；连接不可用时的命令不排队。
 - 仓位流连接时和重连后都没有初始快照，仓位不变时也不周期推送；启动和重连的查询恢复方式仍待定。
-- 策略通过 `on_market_data_with_orders` 可以提交 place/cancel 并读取在途订单；PositionManager 接口尚未接入。
+- 策略在 `on_market_data` 中通过 `OrderManager` 提交 place/cancel 并读取在途订单；`PositionManager` 已经传入，但仍未提供实际仓位数据。
 - `strategy_scaffold` 和 `random_strategy` 只初始化日志并运行框架；`random_strategy` 仅用于 demo 验证下单/撤单和收集交易所应答，不解析应答。
 - `latency_analyzer` 和 `market_data_recorder` 仍使用各自的启动流程，尚未迁移到这个框架。

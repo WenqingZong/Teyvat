@@ -50,6 +50,14 @@ pub enum OrderType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheckPlaceRejectionReason {
     RateLimitExceeds,
+    DuplicateClientOrderId,
+    StatusNotNew,
+    DesiredStateNotLive,
+    OrderIdAlreadyPresent,
+    FilledSizeNotZero,
+    WaitingRequestPresent,
+    NonPositiveSize,
+    NonPositiveLimitPrice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +70,7 @@ pub enum PreCheckAmendRejectionReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheckCancelRejectionReason {
     RateLimitExceeds,
+    CancelAlreadyInFlight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

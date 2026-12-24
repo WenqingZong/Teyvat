@@ -27,6 +27,8 @@ use layline::types::{MarketData, Topic};
 use strategy::Strategy;
 use strategy::client::ProviderSession;
 use strategy::config::StrategyConfig;
+use strategy::order_manager::OrderManager;
+use strategy::position_manager::PositionManager;
 use strategy::server;
 
 const SUCCESS_EXIT_CODE: i32 = 0;
@@ -293,6 +295,8 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     );
     let mut snapshots = DataSnapshots::new(background_runtime.handle(), data_print_mode);
     let reader = MarketDataReader::open(&subscriptions)?;
+    let mut order_manager = OrderManager::default();
+    let position_manager = PositionManager;
     if let Some(cpu) = poller_cpu {
         pin_current_thread(cpu)?;
     }
@@ -300,7 +304,12 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         reader.poll(&mut |data, received_at_nanoseconds| {
             // The latency is recorded before the snapshot check, so neither the check nor the
             // handoff to the printer is measured.
-            strategy.on_market_data(&data, received_at_nanoseconds);
+            strategy.on_market_data(
+                &data,
+                received_at_nanoseconds,
+                &mut order_manager,
+                &position_manager,
+            );
             snapshots.print_if_due(data, received_at_nanoseconds);
         })?;
         if strategy.flush_requested() {
@@ -535,6 +544,8 @@ mod latency_bench {
     use layline::time::get_current_timestamp_nanoseconds;
     use layline::types::{MarketData, RingKey};
     use strategy::Strategy;
+    use strategy::order_manager::OrderManager;
+    use strategy::position_manager::PositionManager;
 
     /// Three figures keep the relative error under 0.1 %, far below what a report needs. The count array
     /// grows with `2 * 10^figures`, so each extra figure multiplies the memory by ten: five figures cost
@@ -866,9 +877,22 @@ mod latency_bench {
     }
 
     impl Strategy for LatencyBench {
-        fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
+        fn on_market_data(
+            &mut self,
+            data: &MarketData,
+            received_at_nanoseconds: NonZeroU64,
+            _order_manager: &mut OrderManager,
+            _position_manager: &PositionManager,
+        ) {
             self.record(data, received_at_nanoseconds);
         }
+    }
+
+    #[cfg(test)]
+    fn on_market_data(bench: &mut LatencyBench, data: &MarketData, now: NonZeroU64) {
+        let mut order_manager = OrderManager::default();
+        let position_manager = PositionManager;
+        bench.on_market_data(data, now, &mut order_manager, &position_manager);
     }
 
     async fn run_window_timer(report_interval: Duration, flush_requested: Arc<AtomicBool>) {
@@ -1139,7 +1163,7 @@ mod latency_bench {
             metric.record_tls_decoded(NonZeroU64::new(3_000).expect("not zero"));
             metric.record_parsed(NonZeroU64::new(4_000).expect("not zero"));
             metric.record_write(NonZeroU64::new(5_000).expect("not zero"));
-            bench.on_market_data(&bbo(metric, None), now);
+            on_market_data(&mut bench, &bbo(metric, None), now);
 
             let report = close_and_receive(&mut bench, &mut receiver);
             let bbo_report = report
@@ -1180,9 +1204,21 @@ mod latency_bench {
             let (reports, mut receiver) = unbounded_channel();
             let mut bench = LatencyBench::with_manual_window(reports);
             let now = now_nanoseconds();
-            bench.on_market_data(&bbo(latency_metric(now.get(), 2_000, 5_000), None), now);
-            bench.on_market_data(&trade(latency_metric(now.get(), 1_000, 3_000), None), now);
-            bench.on_market_data(&order_book(latency_metric(now.get(), 1_000, 2_000)), now);
+            on_market_data(
+                &mut bench,
+                &bbo(latency_metric(now.get(), 2_000, 5_000), None),
+                now,
+            );
+            on_market_data(
+                &mut bench,
+                &trade(latency_metric(now.get(), 1_000, 3_000), None),
+                now,
+            );
+            on_market_data(
+                &mut bench,
+                &order_book(latency_metric(now.get(), 1_000, 2_000)),
+                now,
+            );
             let report = close_and_receive(&mut bench, &mut receiver);
             assert_eq!(3, report.latencies.len());
             assert_eq!(GIT_COMMIT_HASH, report.commit_hash);
@@ -1227,7 +1263,7 @@ mod latency_bench {
                 instrument(),
                 NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
             ));
-            bench.on_market_data(&history, now);
+            on_market_data(&mut bench, &history, now);
 
             let mut live_kline = test_kline(
                 instrument(),
@@ -1235,7 +1271,7 @@ mod latency_bench {
             );
             live_kline.exchange_time_nanoseconds = Some(now);
             live_kline.latency_metric = latency_metric(now.get(), 1_000, 2_000);
-            bench.on_market_data(&MarketData::Kline(live_kline), now);
+            on_market_data(&mut bench, &MarketData::Kline(live_kline), now);
 
             let report = close_and_receive(&mut bench, &mut receiver);
             assert_eq!(1, report.latencies.len());
@@ -1256,9 +1292,13 @@ mod latency_bench {
             let now = now_nanoseconds();
             let mut snapshot_only = test_order_book(instrument(), 3);
             snapshot_only.latency_metric = latency_metric(now.get(), 1_000, 2_000);
-            bench.on_market_data(&MarketData::OrderBook(snapshot_only), now);
+            on_market_data(&mut bench, &MarketData::OrderBook(snapshot_only), now);
 
-            bench.on_market_data(&order_book(latency_metric(now.get(), 1_000, 2_000)), now);
+            on_market_data(
+                &mut bench,
+                &order_book(latency_metric(now.get(), 1_000, 2_000)),
+                now,
+            );
 
             let report = close_and_receive(&mut bench, &mut receiver);
             assert_eq!(1, report.latencies.len());
@@ -1280,9 +1320,9 @@ mod latency_bench {
             let metric = latency_metric(now.get(), 1_000, 2_000);
             let receive_time = metric.kernel_receive_time_nanoseconds.get();
             let exchange_time = NonZeroU64::new(receive_time - 5_000).expect("not zero");
-            bench.on_market_data(&bbo(metric, Some(exchange_time)), now);
+            on_market_data(&mut bench, &bbo(metric, Some(exchange_time)), now);
             // A trade's venue time exists too, but the network metric is BBO-only.
-            bench.on_market_data(&trade(metric, Some(exchange_time)), now);
+            on_market_data(&mut bench, &trade(metric, Some(exchange_time)), now);
 
             let report = close_and_receive(&mut bench, &mut receiver);
             let bbo_report = report
@@ -1311,7 +1351,7 @@ mod latency_bench {
             let receive_time = metric.kernel_receive_time_nanoseconds.get();
             // The venue event is later than the local receive time: the clocks disagree.
             let exchange_time = NonZeroU64::new(receive_time + 5_000).expect("not zero");
-            bench.on_market_data(&bbo(metric, Some(exchange_time)), now);
+            on_market_data(&mut bench, &bbo(metric, Some(exchange_time)), now);
 
             let report = close_and_receive(&mut bench, &mut receiver);
             let bbo_report = report
@@ -1346,7 +1386,7 @@ mod latency_bench {
                 LatencyMetric::new(NonZeroU64::new(2_000).expect("not zero"));
             // Bypass the record methods to exercise the analyzer's defensive check.
             backwards_metric.write_time_nanoseconds = NonZeroU64::new(1_000).expect("not zero");
-            bench.on_market_data(&bbo(backwards_metric, None), now);
+            on_market_data(&mut bench, &bbo(backwards_metric, None), now);
         }
 
         #[test]
@@ -1355,7 +1395,11 @@ mod latency_bench {
             drop(receiver);
             let mut bench = LatencyBench::with_manual_window(reports);
             let now = now_nanoseconds();
-            bench.on_market_data(&bbo(latency_metric(now.get(), 1_000, 2_000), None), now);
+            on_market_data(
+                &mut bench,
+                &bbo(latency_metric(now.get(), 1_000, 2_000), None),
+                now,
+            );
             bench.close_window();
         }
 

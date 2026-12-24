@@ -33,6 +33,8 @@ use strategy::Strategy;
 use strategy::client::ProviderSession;
 use strategy::config::StrategyConfig;
 use strategy::kline_history::{KlineHistories, KlineHistoryClient};
+use strategy::order_manager::OrderManager;
+use strategy::position_manager::PositionManager;
 use strategy::server;
 
 const SUCCESS_EXIT_CODE: i32 = 0;
@@ -191,6 +193,8 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         });
     }
     let mut recorder = Recorder::new(row_sender);
+    let mut order_manager = OrderManager::default();
+    let position_manager = PositionManager;
     if let Some(cpu) = poller_cpu {
         pin_current_thread(cpu)?;
     }
@@ -199,7 +203,12 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
             recorder.on_kline_history(histories);
         }
         reader.poll(&mut |data, received_at_nanoseconds| {
-            recorder.on_market_data(&data, received_at_nanoseconds);
+            recorder.on_market_data(
+                &data,
+                received_at_nanoseconds,
+                &mut order_manager,
+                &position_manager,
+            );
         })?;
     }
 }
@@ -351,7 +360,13 @@ impl KlineMerge {
 }
 
 impl Strategy for Recorder {
-    fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
+    fn on_market_data(
+        &mut self,
+        data: &MarketData,
+        _received_at_nanoseconds: NonZeroU64,
+        _order_manager: &mut OrderManager,
+        _position_manager: &PositionManager,
+    ) {
         match data {
             MarketData::Kline(kline) => self.on_kline(kline),
             MarketData::OrderBook(order_book) => self.on_order_book(order_book),
