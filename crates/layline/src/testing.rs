@@ -5,6 +5,9 @@ use std::fs::{Permissions, set_permissions, write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rust_decimal::{Decimal, dec};
 use secrecy::SecretBox;
@@ -12,7 +15,7 @@ use secrecy::SecretBox;
 use crate::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
 use crate::noise::{StaticKey, generate_keypair};
 use crate::process_metrics::{MemoryUsage, ProcessMetrics, ThreadSample};
-use crate::time::get_current_timestamp_nanoseconds;
+use crate::time::{Clock, get_current_timestamp_nanoseconds};
 use crate::types::{
     Bbo, Currency, Exchange, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
     MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, StrategyName,
@@ -31,6 +34,42 @@ pub fn test_instrument(
         quote,
         underlying_type,
     }
+}
+
+/// Clones share one time, so a test can move the clock it handed to the code under test.
+#[derive(Clone, Debug)]
+pub struct MockClock {
+    now_nanoseconds: Arc<AtomicU64>,
+}
+
+impl MockClock {
+    pub fn new(now_nanoseconds: NonZeroU64) -> Self {
+        Self {
+            now_nanoseconds: Arc::new(AtomicU64::new(now_nanoseconds.get())),
+        }
+    }
+
+    pub fn advance(&self, duration: Duration) {
+        let nanoseconds = u64::try_from(duration.as_nanos()).expect("test durations fit in u64");
+        self.now_nanoseconds
+            .fetch_add(nanoseconds, Ordering::SeqCst);
+    }
+}
+
+impl Clock for MockClock {
+    fn now(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.now_nanoseconds.load(Ordering::SeqCst))
+            .expect("MockClock starts above zero and only moves forward")
+    }
+}
+
+#[test]
+fn mock_clock_clones_share_time() {
+    let start_nanoseconds = NonZeroU64::new(1_000).expect("1000 is not zero");
+    let clock = MockClock::new(start_nanoseconds);
+    let handle = clock.clone();
+    handle.advance(Duration::from_nanos(500));
+    assert_eq!(1_500, clock.now().get());
 }
 
 pub fn test_topic(instrument: Instrument, market_data_type: MarketDataType) -> Topic {

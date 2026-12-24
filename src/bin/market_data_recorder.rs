@@ -12,32 +12,28 @@ use clap::Parser;
 use clickhouse::{Row, RowOwned, RowWrite};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use tokio::runtime::{Builder as RuntimeBuilder, Handle};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use irminsul::{IrminsulClient, IrminsulConfig};
-use layline::affinity::pin_current_thread;
 use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
 use layline::secrets::read_secret_toml;
-use layline::shared_memory::MarketDataReader;
 use layline::time::NANOSECONDS_PER_SECOND;
 use layline::types::{Instrument, Kline, MarketData, MarketDataType, OrderBook};
 use strategy::Strategy;
-use strategy::client::ProviderSession;
 use strategy::config::StrategyConfig;
+use strategy::framework::{self, StrategyNonHotPathRuntime};
 use strategy::kline_history::{KlineHistories, KlineHistoryClient};
+use strategy::order_manager::OrderManager;
+use strategy::position_manager::PositionManager;
 
 const SUCCESS_EXIT_CODE: i32 = 0;
 const FAILURE_EXIT_CODE: i32 = 1;
-/// Everything but the hot path runs as tasks on this one thread: none of it is busy.
-const BACKGROUND_WORKER_THREADS: usize = 1;
-const BACKGROUND_THREAD_NAME: &str = "background";
 /// Every completed live k line opens an order book window of this many seconds after its close.
 const ORDER_BOOK_WINDOW_NANOSECONDS: u64 = 10 * NANOSECONDS_PER_SECOND;
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
@@ -79,6 +75,7 @@ fn main() {
         // `{:?}` keeps the whole context chain.
         exit_with_error(&format!("fatal: {error:?}"));
     }
+    flush_logs_and_exit(SUCCESS_EXIT_CODE);
 }
 
 /// A panic anywhere, the hot path or a background task, stops the whole process: the hook runs
@@ -101,6 +98,10 @@ fn flush_logs_and_exit(code: i32) -> ! {
     exit(code);
 }
 
+fn shutdown() {
+    flush_logs_and_exit(SUCCESS_EXIT_CODE);
+}
+
 fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     let strategy_config = StrategyConfig::load(config_path)?;
     for topic in strategy_config.topics.iter() {
@@ -116,81 +117,38 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     irminsul_config.validate()?;
     let irminsul_config_path = irminsul_config_path.display();
     info!("loaded {irminsul_config_path}: {irminsul_config:#?}");
-    strategy_config.apply_affinity()?;
-    let poller_cpu = strategy_config.poller_cpu();
-    let StrategyConfig {
-        strategy_name,
-        provider_address,
-        demo,
-        topics,
-        celestia_report_interval_seconds,
-        celestia_client_config,
-        affinity: _,
-    } = strategy_config;
-    let reporter_config = ReporterConfig::new(celestia_client_config, strategy_name.clone());
-    let background_runtime = RuntimeBuilder::new_multi_thread()
-        .worker_threads(BACKGROUND_WORKER_THREADS)
-        .thread_name(BACKGROUND_THREAD_NAME)
-        .enable_all()
-        .build()?;
-    let reporting_interval = Duration::from_secs(celestia_report_interval_seconds.get());
-    // The recorder reports process metrics to Phanes in every build; the reporter stops the
-    // process on SIGINT or SIGTERM after telling Phanes why.
-    let (_, reporter) = spawn_reporting(
-        background_runtime.handle(),
-        reporter_config,
-        reporting_interval,
-    );
-    background_runtime.spawn(async {
-        reporter.await.expect("a panic exits through the hook");
-        info!("shutting down");
-        flush_logs_and_exit(SUCCESS_EXIT_CODE);
-    });
-    let row_sender = start_writer(
-        background_runtime.handle(),
-        IrminsulClient::new(&irminsul_config),
-    );
-    let kline_instruments: HashSet<Instrument> = topics
+    let irminsul_client = IrminsulClient::new(&irminsul_config);
+    let kline_instruments: HashSet<Instrument> = strategy_config
+        .topics
         .iter()
         .filter(|topic| topic.market_data_type == MarketDataType::Kline)
         .map(|topic| topic.instrument)
         .collect();
-    let provider_session =
-        ProviderSession::new(provider_address, strategy_name, demo, topics.into())?;
-    let instrument_rules = provider_session.instrument_rules();
-    let subscriptions = background_runtime.block_on(provider_session.subscribe())?;
-    let instrument_count = instrument_rules.borrow().len();
-    info!("received instrument rules for {instrument_count} instruments");
-    background_runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
-    // Open the reader before requesting history: this positions it before the history request, so
-    // a bar that closes before the reader opens is still in the REST answer, and one that closes
-    // afterwards is either in the ring or in both and gets deduplicated.
-    let reader = MarketDataReader::open(&subscriptions)?;
-    let (kline_history_sender, mut kline_history_receiver) = unbounded_channel::<KlineHistories>();
-    if !kline_instruments.is_empty() {
-        let kline_history_client = KlineHistoryClient::new(provider_address, demo)?;
-        let kline_history_instrument_count = kline_instruments.len();
-        info!("fetching k line history for {kline_history_instrument_count} instruments");
-        background_runtime.spawn(async move {
-            let histories = kline_history_client
-                .fetch(&kline_instruments)
-                .await
-                .expect("fetching k line history is expected to succeed");
-            let _ = kline_history_sender.send(histories);
-        });
-    }
-    let mut recorder = Recorder::new(row_sender);
-    if let Some(cpu) = poller_cpu {
-        pin_current_thread(cpu)?;
-    }
-    loop {
-        while let Ok(histories) = kline_history_receiver.try_recv() {
-            recorder.on_kline_history(histories);
-        }
-        reader.poll(&mut |data, received_at_nanoseconds| {
-            recorder.on_market_data(&data, received_at_nanoseconds);
-        })?;
-    }
+    let kline_history_client_option = if kline_instruments.is_empty() {
+        None
+    } else {
+        Some(KlineHistoryClient::new(
+            strategy_config.provider_address,
+            strategy_config.demo,
+        )?)
+    };
+    let (kline_history_sender, kline_history_receiver) = unbounded_channel::<KlineHistories>();
+    let runtime = StrategyNonHotPathRuntime::start(&strategy_config, shutdown)?;
+    let handle = runtime.handle();
+    let row_sender = start_writer(&handle, irminsul_client);
+    let kline_history_fetch = kline_history_client_option.map(|client| KlineHistoryFetch {
+        client,
+        instruments: kline_instruments,
+        sender: kline_history_sender,
+        runtime: handle,
+    });
+    let recorder = Recorder::new(row_sender);
+    let mut strategy = RecorderStrategy {
+        recorder,
+        kline_history_receiver,
+        kline_history_fetch,
+    };
+    framework::run(&strategy_config, &mut strategy, runtime)
 }
 
 struct Recorder {
@@ -340,12 +298,63 @@ impl KlineMerge {
 }
 
 impl Strategy for Recorder {
-    fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
+    fn on_market_data(
+        &mut self,
+        data: &MarketData,
+        _received_at_nanoseconds: NonZeroU64,
+        _order_manager: &mut OrderManager,
+        _position_manager: &PositionManager,
+    ) {
         match data {
             MarketData::Kline(kline) => self.on_kline(kline),
             MarketData::OrderBook(order_book) => self.on_order_book(order_book),
             _ => {}
         }
+    }
+}
+
+struct KlineHistoryFetch {
+    client: KlineHistoryClient,
+    instruments: HashSet<Instrument>,
+    sender: UnboundedSender<KlineHistories>,
+    runtime: Handle,
+}
+
+struct RecorderStrategy {
+    recorder: Recorder,
+    kline_history_receiver: UnboundedReceiver<KlineHistories>,
+    kline_history_fetch: Option<KlineHistoryFetch>,
+}
+
+impl Strategy for RecorderStrategy {
+    fn on_market_data(
+        &mut self,
+        data: &MarketData,
+        received_at_nanoseconds: NonZeroU64,
+        order_manager: &mut OrderManager,
+        position_manager: &PositionManager,
+    ) {
+        while let Ok(histories) = self.kline_history_receiver.try_recv() {
+            self.recorder.on_kline_history(histories);
+        }
+        if let Some(fetch) = self.kline_history_fetch.take() {
+            let instrument_count = fetch.instruments.len();
+            info!("fetching k line history for {instrument_count} instruments");
+            fetch.runtime.spawn(async move {
+                let histories = fetch
+                    .client
+                    .fetch(&fetch.instruments)
+                    .await
+                    .expect("fetching k line history is expected to succeed");
+                let _ = fetch.sender.send(histories);
+            });
+        }
+        self.recorder.on_market_data(
+            data,
+            received_at_nanoseconds,
+            order_manager,
+            position_manager,
+        );
     }
 }
 

@@ -1,10 +1,18 @@
 use std::num::NonZeroU64;
 
+use crate::order_manager::OrderManager;
+use crate::position_manager::PositionManager;
 use layline::types::MarketData;
 
 /// A strategy's entry point: every market data message arrives here, whatever its type.
 pub trait Strategy {
-    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64);
+    fn on_market_data(
+        &mut self,
+        data: &MarketData,
+        received_at_nanoseconds: NonZeroU64,
+        order_manager: &mut OrderManager,
+        position_manager: &PositionManager,
+    );
 }
 
 #[cfg(test)]
@@ -30,7 +38,13 @@ mod tests {
     }
 
     impl Strategy for Recorder {
-        fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
+        fn on_market_data(
+            &mut self,
+            data: &MarketData,
+            _received_at_nanoseconds: NonZeroU64,
+            _order_manager: &mut OrderManager,
+            _position_manager: &PositionManager,
+        ) {
             match data {
                 MarketData::Bbo(bbo) => self.bbo_sequences.push(bbo.sequence),
                 MarketData::Trade(trade) => self.trade_sequences.push(trade.sequence),
@@ -80,21 +94,53 @@ mod tests {
         });
 
         let mut recorder = Recorder::default();
-        recorder.on_market_data(&bbo, now_nanoseconds);
-        recorder.on_market_data(&trade, now_nanoseconds);
+        let mut order_manager = OrderManager::default();
+        let position_manager = PositionManager;
+        recorder.on_market_data(&bbo, now_nanoseconds, &mut order_manager, &position_manager);
+        recorder.on_market_data(
+            &trade,
+            now_nanoseconds,
+            &mut order_manager,
+            &position_manager,
+        );
         let aggregate_trade = MarketData::AggregateTrade(test_trade(instrument(), 3));
-        recorder.on_market_data(&aggregate_trade, now_nanoseconds);
+        recorder.on_market_data(
+            &aggregate_trade,
+            now_nanoseconds,
+            &mut order_manager,
+            &position_manager,
+        );
         let order_book = MarketData::OrderBook(test_order_book(instrument(), 4));
-        recorder.on_market_data(&order_book, now_nanoseconds);
+        recorder.on_market_data(
+            &order_book,
+            now_nanoseconds,
+            &mut order_manager,
+            &position_manager,
+        );
         let mark_price = MarketData::MarkPrice(test_price(instrument()));
-        recorder.on_market_data(&mark_price, now_nanoseconds);
+        recorder.on_market_data(
+            &mark_price,
+            now_nanoseconds,
+            &mut order_manager,
+            &position_manager,
+        );
         let index_price = MarketData::IndexPrice(test_price(instrument()));
-        recorder.on_market_data(&index_price, now_nanoseconds);
+        recorder.on_market_data(
+            &index_price,
+            now_nanoseconds,
+            &mut order_manager,
+            &position_manager,
+        );
         let kline = MarketData::Kline(test_kline(
             instrument(),
             NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero"),
         ));
-        recorder.on_market_data(&kline, now_nanoseconds);
+        recorder.on_market_data(
+            &kline,
+            now_nanoseconds,
+            &mut order_manager,
+            &position_manager,
+        );
         assert_eq!(vec![1], recorder.bbo_sequences);
         assert_eq!(vec![2], recorder.trade_sequences);
         assert_eq!(vec![3], recorder.aggregate_trade_sequences);

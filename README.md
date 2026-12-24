@@ -47,6 +47,8 @@
 | `latency_baseline` | 独立直连 Binance 的 BTCUSDT 永续 BBO 延迟基准 |
 | `affinity_validator` | 在目标机器上检查行情服务和策略的 CPU 亲和性配置 |
 | `market_data_recorder` | 行情采集器：把 K 线和收盘后 10 秒的 orderbook 写入 ClickHouse |
+| `strategy_scaffold` | 开发用策略执行脚手架：订阅行情，连接 Binance 私有回报流，提供本地控制 API，运行占位仓位管理器 |
+| `random_strategy` | 只在 demo 环境运行的随机下单策略，验证 Binance place/cancel 请求并收集交易所应答；不解析应答 |
 | `examples/` | 冒烟测试工具：`bark_push`、`celestia`（模拟上报） |
 
 库在 `crates/`：
@@ -55,7 +57,7 @@
 |---|---|
 | `layline` | 地脉：各 crate 共用的行情类型、共享内存、Phanes 协议、日志、密钥 |
 | `irminsul` | 世界树：ClickHouse 客户端和配置 |
-| `strategy` | 所有策略共用的配置、ProviderSession、KlineHistoryClient、订单状态机与在途请求管理和回调接口 |
+| `strategy` | 所有策略共用的配置、ProviderSession、KlineHistoryClient、订单状态机、在途请求管理、主线程下单连接、回调接口和策略执行脚手架 |
 | `phanes` / `market_data_provider` | 总控和行情服务的实现 |
 | `layline-testing` | 只给测试用的源码检查（模块循环、import 分组、格式串） |
 

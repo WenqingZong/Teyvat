@@ -5,7 +5,7 @@
 - `crates/strategy/src/order.rs`：订单字段、状态转移、预检查拒绝和交易所回报处理。
 - `crates/strategy/src/order_request.rs`：在途交易所请求的 `InflightRequestManager`。
 
-这两部分都是纯内存结构，不做网络 I/O，也不持有订单集合。接受策略命令、生成 `RequestId`、发送请求、接收 HTTP/WS 回报、保存已结束请求历史，以及同步 `Order` 和 `InflightRequestManager`，都属于尚未实现的 OrderManager；它的设计见 [`plan/order_manager.md`](../plan/order_manager.md)。
+这两部分都是纯内存结构，不做网络 I/O，也不持有订单集合。`OrderManager` 已经实现策略的直接 place/cancel 命令、时间戳编号、主线程下单连接和只读订单表，并在发送时写入 `Order.waiting_*`、驱动在途请求到 `PendingAck`；见 [`architecture/strategy_framework.md`](strategy_framework.md)。下单应答和订单回报还没有解析，所以请求不会由网络事件完成；完成这两步的计划见 [`plan/order_manager.md`](../plan/order_manager.md)。
 
 ## 标识
 
@@ -13,7 +13,7 @@
 
 - `OrderId = String`：交易所分配的订单号。只有交易所接受订单之后才有值，`Order.order_id` 因此是 `Option<OrderId>`。
 - `ClientOrderId = String`：我们系统内部的订单号，创建订单时就有，始终存在。
-- `RequestId = NonZeroU64`：本地请求号，由未来的 OrderManager 分配。当前代码没有请求号生成器，也没有自增计数器。
+- `RequestId = NonZeroU64`：本地请求号，`OrderManager` 在发送请求时用纳秒时间戳生成。没有自增计数器，也没有 last request id；请求结束即删除。
 
 请求表用 `ClientOrderId` 关联订单，而不是 `OrderId`；交易所回报只携带客户端订单号时不需要先知道交易所订单号。
 
@@ -53,7 +53,7 @@
 - 交易所最终结果由 Order 处理后清除对应指针；终态不会自动清除无关的 amend/cancel 请求。
 - ack 不改变 Order 的任何字段，也不改变等待指针。
 
-Order 没有单独设置初始 `waiting_place` 的方法；初始订单由调用方构造字段，未来由 OrderManager 在 place request 交给发送时写入。`OrderManager` 尚未实现，因此这个同步流程目前只由测试中的构造辅助函数模拟。
+Order 没有单独设置初始 `waiting_place` 的方法；初始订单由调用方构造字段，`OrderManager` 在 place 请求交给发送时写入它。
 
 ### desired_state
 
@@ -88,9 +88,9 @@ CancelRejected { request_id, reason: PreCheckCancelRejectionReason }
 
 当前原因类型只有以下值：
 
-- `PreCheckPlaceRejectionReason::RateLimitExceeds`
+- `PreCheckPlaceRejectionReason::{RateLimitExceeds, DuplicateClientOrderId, StatusNotNew, DesiredStateNotLive, OrderIdAlreadyPresent, FilledSizeNotZero, WaitingRequestPresent, NonPositiveSize, NonPositiveLimitPrice}`
 - `PreCheckAmendRejectionReason::{RateLimitExceeds, AmendAlreadyInFlight, OrderCanceling}`
-- `PreCheckCancelRejectionReason::RateLimitExceeds`
+- `PreCheckCancelRejectionReason::{RateLimitExceeds, CancelAlreadyInFlight}`
 
 `Order::on_pre_check_rejection` 只判断 `Status` 和等待指针，不检查请求表或请求阶段：
 
@@ -118,7 +118,7 @@ ack 和请求历史由 OrderManager 处理，Order 完全不参与。
 
 ### 最终结果和订单事实
 
-`ExchangeReport` 中不携带 request id。Order 只实现 status 层面的转移；请求阶段不合法、迟到 ack、已完成请求的最终结果、连续同类型请求的归属等规则，仍由未来的 OrderManager 校验和记录。
+`ExchangeReport` 中不携带 request id。Order 只实现 status 层面的转移；请求阶段不合法、迟到 ack、已完成请求的最终结果、连续同类型请求的归属等规则，仍需要在 OrderManager 接入解析时校验和关联。
 
 下表列出 Order 对非 ack 报告的状态处理。`—` 表示 status 不变；`L` 表示打印 warn 且 status 不变；`P` 表示 panic。表中没有把 `OrderManager` 的请求阶段校验算进去。
 
@@ -167,7 +167,7 @@ unexpected order state: ...; input=...; order=Order { ... }
 
 ## InflightRequestManager
 
-`InflightRequestManager` 是一个以 `RequestId` 为键的 newtype，内部只保留仍在途的请求；收到最终结果后请求立刻被移除。它不保留结束历史，历史由未来的 OrderManager 自己保存。
+`InflightRequestManager` 是一个以 `RequestId` 为键的 newtype，内部只保留仍在途的请求；收到最终结果后请求立刻被移除。它不保留结束历史，OrderManager 也不保存完成历史：请求结束后再来的应答只打印 warn。
 
 `RequestRecord` 保存：
 
@@ -190,19 +190,17 @@ unexpected order state: ...; input=...; order=Order { ... }
 
 - `order.rs` 的单元测试覆盖策略命令、终态拒绝、本地撤回、预检查拒绝、交易所报告、成交和所有 `L`/`P` 分支。
 - `order_request.rs` 的单元测试覆盖请求创建、状态推进、完成/作废和重复/缺失 id 的 panic。
-- 因为 OrderManager 尚未实现，以下场景暂不在代码中有测试，测试模块顶部留有说明，等 OrderManager 落地后补回：
+- 因为应答和回报解析尚未接入，以下场景暂不在代码中有测试，测试模块顶部留有说明，等 OrderManager 接入后补回：
   - 请求仍在 `PendingSent` 时收到交易所报告；
-  - 已结束请求的迟到 ack、重复最终结果及其请求归属；
-  - Order 等待指针与请求表在发送、回报路径上的同步；
-  - 本地撤回的完整准入条件；
+  - 回报/应答到达时清除等待指针和请求表；
+  - 迟到 ack、重复最终结果的处理（没有完成历史，只打印 warn）；
   - amend 准入拒绝（已有 amend 或订单正在撤单）。
 
 ## 未实现
 
 以下都是 OrderManager 或交易所接入层的工作，不在当前代码中：
 
-- 生成并分配请求 id、创建 `RequestRecord`、发送 HTTP/WS 请求和接收原始回报。
-- 策略命令准入、`desired_state` 驱动的撤单协调和重试。
-- 已结束请求历史的保存，以及迟到 ack/重复最终结果的归属。
+- 解析下单应答和订单回报，完成请求、清除 `waiting_*`，并处理迟到应答；不保存完成历史。
+- amend 准入、`desired_state` 驱动的撤单协调和重试。
 - 用交易所的 update id 或订单版本合并订单快照，更新价格、数量、成交量和状态；以及把交易所订单号写入 `order_id`。
 - 同一订单上的事件串行化和不同订单的并发调度。

@@ -5,8 +5,16 @@
 
 strategy_name = "latency_analyzer"
 provider_address = "127.0.0.1:6666"                  # 127.0.0.1:<port> of market_data_provider.toml
+http_port = 7777                                      # this strategy's control API on 127.0.0.1
 demo = false                                          # trade on the venues' live accounts; must equal the provider's demo
 celestia_report_interval_seconds = 300                # how often to report to Phanes: process CPU, memory, threads and TCP traffic, plus the latency window
+
+# Where exchange API keys come from. The install copies this whole table from the market data
+# provider's config, which holds this machine's Gnosis key, on every install; leave the placeholders.
+[gnosis_client]
+url = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+client_gnosis_private_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
+phanes_gnosis_public_key = "<copied from /etc/market_data_provider/market_data_provider.toml by the install>"
 
 # Where the process metrics go. The install copies this whole table from the market data provider's
 # config, which holds this machine's Celestia key, on every install; leave the placeholders.

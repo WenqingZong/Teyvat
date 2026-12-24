@@ -1939,8 +1939,6 @@ dependencies = [
  "hex",
  "layline",
  "layline-testing",
- "libc",
- "reqwest",
  "rkyv",
  "rust_decimal",
  "secrecy",
@@ -1951,7 +1949,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
- "toml",
  "tracing",
  "ureq",
  "url",
@@ -3177,16 +3174,22 @@ name = "strategy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "hex",
+ "hmac",
  "layline",
  "layline-testing",
  "reqwest",
  "rust_decimal",
+ "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "tungstenite 0.30.0",
  "url",
 ]
 
@@ -3320,6 +3323,7 @@ dependencies = [
  "libc",
  "market_data_provider",
  "phanes",
+ "rand 0.10.4",
  "rust_decimal",
  "secrecy",
  "serde",
@@ -3709,6 +3713,7 @@ dependencies = [
  "sha1 0.11.0",
  "thiserror",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
-//! The TCP socket under the WebSocket, timestamped at the Linux kernel receive point and at the
-//! moment the read returns to userspace.
+//! The TCP socket under the WebSocket. Every read records when the Linux kernel received its last
+//! byte and when `recvmsg` returned the bytes to this process; readers that do not need the
+//! timestamps ignore them.
 
 use std::io;
 use std::mem::size_of;
@@ -14,7 +15,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
 
-use layline::time::get_current_timestamp_nanoseconds;
+use crate::time::get_current_timestamp_nanoseconds;
 
 /// The two timestamps of the most recent socket read: the kernel's software receive time and when
 /// `recvmsg` returned the bytes to this process.

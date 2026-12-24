@@ -26,6 +26,7 @@ futures.workspace = true
 hdrhistogram.workspace = true
 libc.workspace = true
 rust_decimal.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 secrecy.workspace = true
@@ -54,6 +55,14 @@ path = "src/bin/latency_baseline.rs"
 [[bin]]
 name = "market_data_recorder"
 path = "src/bin/market_data_recorder.rs"
+
+[[bin]]
+name = "strategy_scaffold"
+path = "src/bin/strategy_scaffold.rs"
+
+[[bin]]
+name = "random_strategy"
+path = "src/bin/random_strategy.rs"
 
 [[bin]]
 name = "market_data_provider"
@@ -103,6 +112,7 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 futures = "0.3.32"
 hex = "0.4.3"
 hdrhistogram = "7.5.4"
+hmac = "0.13.0"
 libc = "0.2.190"
 memmap2 = "0.9.9"
 netlink-packet-core = "0.9.0"
@@ -118,6 +128,7 @@ rust_decimal = { version = "1.43.0", features = ["macros", "serde-with-str"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.3"
 snow = "0.10.0"
 strum = { version = "0.28.0", features = ["derive"] }
 syn = { version = "3", features = ["full", "visit"] }
@@ -125,6 +136,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots", "url"] }
+tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots", "url"] }
 toml = "1.1.8"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"

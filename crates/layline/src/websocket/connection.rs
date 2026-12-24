@@ -10,22 +10,22 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 use tracing::{debug, info, trace, warn};
 
-use super::client::{Header, ReceivedFrame, WebSocketClient};
-use crate::utils::Clock;
+use super::client::{Header, ReceivedFrame, WebSocketClient, WebSocketTarget};
+use crate::time::Clock;
 
 /// A decoded venue message with the provider timestamps up to decoding.
 #[derive(Debug)]
-pub(crate) struct ReceivedMessage {
-    pub(crate) message: Message,
-    pub(crate) kernel_receive_time_nanoseconds: NonZeroU64,
-    pub(crate) user_space_receive_time_nanoseconds: NonZeroU64,
-    pub(crate) decode_start_time_nanoseconds: NonZeroU64,
-    pub(crate) tls_decoded_time_nanoseconds: NonZeroU64,
+pub struct ReceivedMessage {
+    pub message: Message,
+    pub kernel_receive_time_nanoseconds: NonZeroU64,
+    pub user_space_receive_time_nanoseconds: NonZeroU64,
+    pub decode_start_time_nanoseconds: NonZeroU64,
+    pub tls_decoded_time_nanoseconds: NonZeroU64,
 }
 
 /// How an idle connection is kept alive: a websocket control frame, or venue-level text.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Keepalive {
+pub enum Keepalive {
     PingFrame,
     /// For venues that ping in application text, such as OKX; its connector lands next.
     #[cfg_attr(
@@ -40,19 +40,19 @@ pub(crate) enum Keepalive {
 
 /// When to ping an idle connection and when to give it up; each venue picks its own.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Heartbeat {
-    pub(crate) ping_after_idle: Duration,
-    pub(crate) dead_after_silence: Duration,
+pub struct Heartbeat {
+    pub ping_after_idle: Duration,
+    pub dead_after_silence: Duration,
     /// How long a graceful close waits for the peer's Close.
-    pub(crate) close_timeout: Duration,
+    pub close_timeout: Duration,
     /// How long opening a connection may take, so a hung handshake cannot hold the control plane.
-    pub(crate) connect_timeout: Duration,
-    pub(crate) keepalive: Keepalive,
+    pub connect_timeout: Duration,
+    pub keepalive: Keepalive,
 }
 
 /// One websocket with its heartbeat, connected and closed in place. Replies to Ping and Close are sent
 /// explicitly; on tungstenite they replace the replies it queued itself, so nothing is sent twice.
-pub(crate) struct WebSocketConnection<Client> {
+pub struct WebSocketConnection<Client> {
     client: Client,
     heartbeat: Heartbeat,
     connected: bool,
@@ -70,7 +70,7 @@ pub(crate) struct WebSocketConnection<Client> {
 
 impl<Client: WebSocketClient> WebSocketConnection<Client> {
     /// Must run inside a tokio runtime, which owns the heartbeat timer.
-    pub(crate) fn new(client: Client, heartbeat: Heartbeat) -> Self {
+    pub fn new(client: Client, heartbeat: Heartbeat) -> Self {
         let now = Instant::now();
         Self {
             client,
@@ -84,16 +84,21 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         }
     }
 
-    pub(crate) async fn connect(&mut self, url: &str, header_option: Option<Header>) -> Result<()> {
+    pub async fn connect(
+        &mut self,
+        target: &WebSocketTarget,
+        header_option: Option<Header>,
+    ) -> Result<()> {
         let connect_timeout = self.heartbeat.connect_timeout;
-        timeout(connect_timeout, self.client.connect(url, header_option))
+        let log_url = target.log_url();
+        timeout(connect_timeout, self.client.connect(target, header_option))
             .await
             .with_context(|| {
-                format!("connecting to {url} timed out after {connect_timeout:?}")
+                format!("connecting to {log_url} timed out after {connect_timeout:?}")
             })??;
         let now = Instant::now();
         self.connected = true;
-        self.url = url.to_owned();
+        self.url = target.log_url().to_owned();
         self.last_received = now;
         self.last_ping_sent = now;
         self.flush_pending = false;
@@ -101,18 +106,18 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         Ok(())
     }
 
-    pub(crate) fn is_connected(&self) -> bool {
+    pub fn is_connected(&self) -> bool {
         self.connected
     }
 
-    pub(crate) fn url(&self) -> &str {
+    pub fn url(&self) -> &str {
         &self.url
     }
 
     /// The next Text or Binary frame. An error means the connection is gone, and it is disconnected by then:
     /// the peer closed it, it failed, or nothing arrived for `dead_after_silence`.
     /// Cancel-safe: reads are, deadlines are absolute, and an interrupted send is flushed on the next call.
-    pub(crate) async fn next_message(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
+    pub async fn next_message(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
         let message_result = self.receive(clock).await;
         if message_result.is_err() {
             self.disconnect();
@@ -120,6 +125,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         message_result
     }
 
+    /// Reconnection belongs to the venue connector: this type has no stream names, credentials or
+    /// restore plan to reconnect with. A read failure disconnects it and returns the error; the
+    /// Binance connector's user data streams reconnect in
+    /// `crates/strategy/src/exchanges/binance/user_data.rs`.
     async fn receive(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
         if !self.connected {
             bail!("not connected");
@@ -218,11 +227,12 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         self.heartbeat_timer.as_mut().reset(deadline);
     }
 
-    /// A failure means the connection is gone, and it is disconnected by then.
-    pub(crate) async fn send_text(&mut self, text: String) -> Result<()> {
-        if !self.connected {
-            bail!("not connected");
-        }
+    /// A failure means the connection is gone, and it is disconnected by then. Sending while not
+    /// connected is a caller bug and panics.
+    pub async fn send_text(&mut self, text: String) -> Result<()> {
+        assert!(self.connected, "send_text called while not connected");
+        // Application messages are logged by their callers with credentials redacted; logging the
+        // raw text here would leak the spot subscription's API key and signature.
         let send_result = self.send(Message::text(text)).await;
         if send_result.is_err() {
             self.disconnect();
@@ -230,7 +240,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         send_result.context("send failed")
     }
 
+    /// Sends a frame after callers have logged application messages; heartbeats are deliberately
+    /// not logged.
     async fn send(&mut self, message: Message) -> Result<()> {
+        assert!(self.connected, "send called while not connected");
         self.flush_pending = true;
         self.client.send(message).await?;
         self.flush_pending = false;
@@ -258,11 +271,9 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
     }
 
     /// Sends Close, waits for the peer's Close so the handshake completes, then drops the connection.
-    /// Does nothing while not connected.
-    pub(crate) async fn close(&mut self) {
-        if !self.connected {
-            return;
-        }
+    /// Closing while not connected is a caller bug and panics.
+    pub async fn close(&mut self) {
+        assert!(self.connected, "close called while not connected");
         let frame = CloseFrame {
             code: CloseCode::Normal,
             reason: Utf8Bytes::from_static(""),
@@ -311,10 +322,10 @@ mod tests {
     use tokio::task::yield_now;
 
     use super::*;
-    use crate::exchanges::websocket::tests::{
+    use crate::testing::MockClock;
+    use crate::websocket::testing::{
         MockVenue, MockVenueConnection, MockWebSocketClient, mock_websocket,
     };
-    use crate::utils::tests::MockClock;
 
     const URL: &str = "wss://venue.example/stream";
     const HEARTBEAT: Heartbeat = Heartbeat {
@@ -359,7 +370,7 @@ mod tests {
         ) -> Self {
             let mut connection = WebSocketConnection::new(client, HEARTBEAT);
             connection
-                .connect(URL, None)
+                .connect(&WebSocketTarget::new(URL), None)
                 .await
                 .expect("the mock venue is expected to accept");
             let venue_connection = venue.expect_connection();
@@ -409,7 +420,11 @@ mod tests {
     struct HangingClient;
 
     impl WebSocketClient for HangingClient {
-        async fn connect(&mut self, _url: &str, _header: Option<Header>) -> Result<()> {
+        async fn connect(
+            &mut self,
+            _target: &WebSocketTarget,
+            _header: Option<Header>,
+        ) -> Result<()> {
             pending().await
         }
 
@@ -436,7 +451,11 @@ mod tests {
     }
 
     impl WebSocketClient for ControlFrameThenDataClient {
-        async fn connect(&mut self, _url: &str, _header: Option<Header>) -> Result<()> {
+        async fn connect(
+            &mut self,
+            _target: &WebSocketTarget,
+            _header: Option<Header>,
+        ) -> Result<()> {
             Ok(())
         }
 
@@ -479,7 +498,7 @@ mod tests {
         let (client, venue) = mock_websocket(clock.clone());
         let mut connection = WebSocketConnection::new(client, heartbeat);
         connection
-            .connect(URL, None)
+            .connect(&WebSocketTarget::new(URL), None)
             .await
             .expect("the mock venue is expected to accept");
         let mut venue_connection = venue.expect_connection();
@@ -511,7 +530,7 @@ mod tests {
         let mut connection = WebSocketConnection::new(HangingClient, HEARTBEAT);
         let started = Instant::now();
         let error = connection
-            .connect(URL, None)
+            .connect(&WebSocketTarget::new(URL), None)
             .await
             .expect_err("a hanging connect is expected to time out");
         assert!(format!("{error:#}").contains("timed out"), "{error:#}");
@@ -580,7 +599,7 @@ mod tests {
         };
         let mut connection = WebSocketConnection::new(client, HEARTBEAT);
         connection
-            .connect(URL, None)
+            .connect(&WebSocketTarget::new(URL), None)
             .await
             .expect("the mock connection is expected to connect");
 
@@ -696,11 +715,14 @@ mod tests {
             .expect_err("a hang-up is expected to fail the send");
         assert!(format!("{error:#}").contains("send failed"), "{error:#}");
         assert!(!connection.is_connected());
-        let error = connection
-            .send_text("request".to_owned())
-            .await
-            .expect_err("a lost connection is expected to refuse sends");
-        assert_eq!("not connected", error.to_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "send_text called while not connected")]
+    async fn send_text_while_not_connected_panics() {
+        let mut fixture = ConnectionFixture::new().await;
+        fixture.connection.disconnect();
+        let _ = fixture.connection.send_text("request".to_owned()).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -736,7 +758,7 @@ mod tests {
 
         fixture
             .connection
-            .connect(URL, None)
+            .connect(&WebSocketTarget::new(URL), None)
             .await
             .expect("the mock venue is expected to accept again");
         let venue_connection = fixture.venue.expect_connection();
@@ -760,9 +782,14 @@ mod tests {
             Message::Close(Some(close_frame(CloseCode::Normal, ""))),
             fixture.venue_connection.expect_received()
         );
+    }
 
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "close called while not connected")]
+    async fn closing_a_closed_connection_panics() {
+        let mut fixture = ConnectionFixture::new().await;
         fixture.connection.close().await;
-        fixture.venue_connection.expect_nothing_received();
+        fixture.connection.close().await;
     }
 
     #[tokio::test(start_paused = true)]

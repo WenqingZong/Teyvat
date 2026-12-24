@@ -1,3 +1,5 @@
+use std::fmt::{Display, Formatter, Result as FormatResult};
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -14,41 +16,87 @@ use tracing::info;
 
 use super::transport::{TimestampedTcpStream, TransportTimes};
 
+/// A WebSocket URL and the URL to use in logs. They differ only when the real URL contains a
+/// credential, such as a Binance listenKey.
+#[derive(Clone, Debug)]
+pub struct WebSocketTarget {
+    url: SecretString,
+    log_url: String,
+}
+
+impl WebSocketTarget {
+    pub fn new(url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            log_url: url.clone(),
+            url: SecretString::from(url),
+        }
+    }
+
+    pub fn redacted(url: impl Into<String>, log_url: impl Into<String>) -> Self {
+        Self {
+            url: SecretString::from(url.into()),
+            log_url: log_url.into(),
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        self.url.expose_secret()
+    }
+
+    pub fn log_url(&self) -> &str {
+        &self.log_url
+    }
+}
+
+impl Display for WebSocketTarget {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
+        formatter.write_str(&self.log_url)
+    }
+}
+
 /// A decoded WebSocket message and the timestamps of the socket read that delivered it.
 #[derive(Debug)]
-pub(crate) struct ReceivedFrame {
-    pub(crate) message: Message,
-    pub(crate) kernel_receive_time_nanoseconds: NonZeroU64,
-    pub(crate) user_space_receive_time_nanoseconds: NonZeroU64,
+pub struct ReceivedFrame {
+    pub message: Message,
+    pub kernel_receive_time_nanoseconds: NonZeroU64,
+    pub user_space_receive_time_nanoseconds: NonZeroU64,
 }
 
 /// An optional request header, such as an API key.
-pub(crate) struct Header {
-    pub(crate) name: &'static str,
-    pub(crate) value: SecretString,
+pub struct Header {
+    pub name: &'static str,
+    pub value: SecretString,
 }
 
 /// One websocket at a time, connected and dropped in place, so tests can swap the venue for a mock.
 /// Heartbeat and close logic live in `WebSocketConnection`.
-pub(crate) trait WebSocketClient {
+pub trait WebSocketClient: Send {
     /// Replaces any previous connection.
-    async fn connect(&mut self, url: &str, header_option: Option<Header>) -> Result<()>;
+    fn connect(
+        &mut self,
+        target: &WebSocketTarget,
+        header_option: Option<Header>,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Writes and flushes.
-    async fn send(&mut self, message: Message) -> Result<()>;
+    fn send(&mut self, message: Message) -> impl Future<Output = Result<()>> + Send;
     /// Writes what an interrupted `send` left buffered.
-    async fn flush(&mut self) -> Result<()>;
+    fn flush(&mut self) -> impl Future<Output = Result<()>> + Send;
     /// `None` once the peer has gone, or while not connected.
-    async fn next(&mut self) -> Option<Result<ReceivedFrame>>;
+    fn next(&mut self) -> impl Future<Output = Option<Result<ReceivedFrame>>> + Send;
     /// Drops the connection without a closing handshake.
     fn disconnect(&mut self);
 }
 
 struct ActiveConnection {
     stream: WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>,
+    /// The socket reader records every read's timestamps here. Tungstenite owns the socket inside
+    /// the TLS stream, so this is the only handle left after a read; `next` copies the latest
+    /// values into each `ReceivedFrame`. Multiple frames decoded from one read share its time.
     times: Arc<TransportTimes>,
 }
 
-pub(crate) struct TungsteniteClient {
+pub struct TungsteniteClient {
     /// Set while connected.
     connection: Option<ActiveConnection>,
     /// The provider's background runtime. Hostnames are resolved there so the blocking DNS lookup
@@ -57,7 +105,7 @@ pub(crate) struct TungsteniteClient {
 }
 
 impl TungsteniteClient {
-    pub(crate) fn with_background_runtime(background_runtime: Handle) -> Self {
+    pub fn with_background_runtime(background_runtime: Handle) -> Self {
         Self {
             connection: None,
             background_runtime,
@@ -70,10 +118,16 @@ impl TungsteniteClient {
 }
 
 impl WebSocketClient for TungsteniteClient {
-    async fn connect(&mut self, url: &str, header_option: Option<Header>) -> Result<()> {
+    async fn connect(
+        &mut self,
+        target: &WebSocketTarget,
+        header_option: Option<Header>,
+    ) -> Result<()> {
+        let url = target.url();
+        let log_url = target.log_url();
         let mut request = url
             .into_client_request()
-            .with_context(|| format!("invalid websocket url {url}"))?;
+            .with_context(|| format!("invalid websocket url {log_url}"))?;
         if let Some(header) = header_option {
             let mut value = HeaderValue::from_str(header.value.expose_secret())
                 .with_context(|| format!("invalid {} header value", header.name))?;
@@ -83,14 +137,14 @@ impl WebSocketClient for TungsteniteClient {
         let host = request
             .uri()
             .host()
-            .with_context(|| format!("websocket url {url} has no host"))?
+            .with_context(|| format!("websocket url {log_url} has no host"))?
             .to_owned();
         let port = match request.uri().port_u16() {
             Some(port) => port,
             None => match request.uri().scheme_str() {
                 Some("wss") => 443,
                 Some("ws") => 80,
-                _ => bail!("unsupported websocket url {url}"),
+                _ => bail!("unsupported websocket url {log_url}"),
             },
         };
         // Resolve on the background runtime: Tokio creates the blocking DNS thread from this caller,
@@ -102,20 +156,21 @@ impl WebSocketClient for TungsteniteClient {
         });
         let addresses = lookup_task
             .await
-            .with_context(|| format!("the host lookup task for {url} failed"))?
-            .with_context(|| format!("failed to resolve {url}"))?;
+            .with_context(|| format!("the host lookup task for {log_url} failed"))?
+            .with_context(|| format!("failed to resolve {log_url}"))?;
         let tcp_stream = TcpStream::connect(addresses.as_slice())
             .await
-            .with_context(|| format!("failed to connect to {url}"))?;
+            .with_context(|| format!("failed to connect to {log_url}"))?;
         let times = Arc::new(TransportTimes::default());
-        let transport: TimestampedTcpStream =
-            TimestampedTcpStream::new(tcp_stream, Arc::clone(&times))
-                .with_context(|| format!("failed to enable kernel receive timestamps on {url}"))?;
+        let transport = TimestampedTcpStream::new(tcp_stream, Arc::clone(&times))
+            .with_context(|| format!("failed to enable kernel receive timestamps on {log_url}"))?;
+        // None selects tungstenite's default WebSocketConfig; this connection has no custom limits.
+        // None for the connector selects its default TLS connector.
         let (stream, response) = client_async_tls_with_config(request, transport, None, None)
             .await
-            .with_context(|| format!("failed to connect to {url}"))?;
+            .with_context(|| format!("failed to connect to {log_url}"))?;
         let status = response.status();
-        info!("connected to {url}, status {status}");
+        info!("connected to {log_url}, status {status}");
         self.connection = Some(ActiveConnection { stream, times });
         Ok(())
     }
@@ -216,7 +271,7 @@ mod tests {
         };
         let mut client = TungsteniteClient::with_background_runtime(Handle::current());
         client
-            .connect(&url, Some(api_key))
+            .connect(&WebSocketTarget::new(&url), Some(api_key))
             .await
             .expect("connecting is expected to not fail");
         assert_eq!(
@@ -272,11 +327,34 @@ mod tests {
         let mut client = TungsteniteClient::with_background_runtime(Handle::current());
         assert!(
             client
-                .connect(&format!("ws://{address}"), None)
+                .connect(&WebSocketTarget::new(format!("ws://{address}")), None)
                 .await
                 .is_err()
         );
-        assert!(client.connect("not a url", None).await.is_err());
+        assert!(
+            client
+                .connect(&WebSocketTarget::new("not a url"), None)
+                .await
+                .is_err()
+        );
         assert!(client.next().await.is_none());
+    }
+
+    #[test]
+    fn target_logs_the_redacted_url() {
+        let target = WebSocketTarget::redacted(
+            "wss://venue.example/private/ws/secret",
+            "wss://venue.example/private/ws/<redacted>",
+        );
+        assert_eq!(
+            "wss://venue.example/private/ws/secret",
+            target.url(),
+            "the connection still uses the real URL"
+        );
+        assert_eq!(
+            "wss://venue.example/private/ws/<redacted>",
+            target.to_string()
+        );
+        assert!(!format!("{target:?}").contains("secret"));
     }
 }
