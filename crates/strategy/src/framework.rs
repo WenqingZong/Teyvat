@@ -13,6 +13,7 @@ use crate::connector::ExchangeUpdate;
 use crate::exchanges::spawn_exchange_connector;
 use crate::order_manager::OrderManager;
 use crate::position_manager::PositionManager;
+use crate::server;
 use layline::affinity::pin_current_thread;
 use layline::gnosis::client::GnosisClient;
 use layline::shared_memory::MarketDataReader;
@@ -37,6 +38,13 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
         .enable_all()
         .build()
         .context("failed to start the non-hot-path runtime")?;
+    server::spawn(
+        non_hot_path_runtime.handle(),
+        config.strategy_name.clone(),
+        config.demo,
+        config.http_port,
+        crate::exchanges::connected_apis(),
+    )?;
 
     let provider_session = ProviderSession::new(
         config.provider_address,

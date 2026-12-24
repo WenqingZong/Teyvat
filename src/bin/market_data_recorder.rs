@@ -24,6 +24,7 @@ use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
+use layline::provider_api::ConnectedApis;
 use layline::secrets::read_secret_toml;
 use layline::shared_memory::MarketDataReader;
 use layline::time::NANOSECONDS_PER_SECOND;
@@ -32,6 +33,7 @@ use strategy::Strategy;
 use strategy::client::ProviderSession;
 use strategy::config::StrategyConfig;
 use strategy::kline_history::{KlineHistories, KlineHistoryClient};
+use strategy::server;
 
 const SUCCESS_EXIT_CODE: i32 = 0;
 const FAILURE_EXIT_CODE: i32 = 1;
@@ -121,6 +123,7 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     let StrategyConfig {
         strategy_name,
         provider_address,
+        http_port,
         demo,
         topics,
         celestia_report_interval_seconds,
@@ -134,6 +137,13 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         .thread_name(BACKGROUND_THREAD_NAME)
         .enable_all()
         .build()?;
+    server::spawn(
+        background_runtime.handle(),
+        strategy_name.clone(),
+        demo,
+        http_port,
+        ConnectedApis::new(),
+    )?;
     let reporting_interval = Duration::from_secs(celestia_report_interval_seconds.get());
     // The recorder reports process metrics to Phanes in every build; the reporter stops the
     // process on SIGINT or SIGTERM after telling Phanes why.

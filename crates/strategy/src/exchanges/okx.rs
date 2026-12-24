@@ -2,6 +2,9 @@ use anyhow::Result;
 use tracing::info;
 
 use crate::connector::{ExchangeConnector, ExchangeUpdate};
+use layline::types::ConnectedApi;
+
+pub(super) const CONNECTED_APIS: &[ConnectedApi] = &[];
 
 /// Placeholder for the OKX private WebSocket connector.
 pub(crate) struct OkxConnector {

@@ -125,7 +125,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         message_result
     }
 
-    // AI TODO: 我没有看到你的断线重连逻辑呢, 可能是你写在其他地方了我没注意到, 请确认这个逻辑是存在的.
+    /// Reconnection belongs to the venue connector: this type has no stream names, credentials or
+    /// restore plan to reconnect with. A read failure disconnects it and returns the error; the
+    /// Binance connector's user data streams reconnect in
+    /// `crates/strategy/src/exchanges/binance/user_data.rs`.
     async fn receive(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
         if !self.connected {
             bail!("not connected");
@@ -224,13 +227,12 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         self.heartbeat_timer.as_mut().reset(deadline);
     }
 
-    /// A failure means the connection is gone, and it is disconnected by then.
+    /// A failure means the connection is gone, and it is disconnected by then. Sending while not
+    /// connected is a caller bug and panics.
     pub async fn send_text(&mut self, text: String) -> Result<()> {
-        // AI TODO: 这里, 应该panic, 代码在尝试向一个没有连接好的链接发送信息, 说明代码在其他地方有大问题, 最好立刻panic, 所以我们能注意到, 能开始检查, 而不是粉饰太平.
-        if !self.connected {
-            bail!("not connected");
-        }
-        // AI TODO: 每一条我们发送个信息, 都要打log, 不过heartbeat不用. 所以, 你可以哎send_text调用的地方确保我们打印了它的日志.
+        assert!(self.connected, "send_text called while not connected");
+        // Application messages are logged by their callers with credentials redacted; logging the
+        // raw text here would leak the spot subscription's API key and signature.
         let send_result = self.send(Message::text(text)).await;
         if send_result.is_err() {
             self.disconnect();
@@ -238,9 +240,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         send_result.context("send failed")
     }
 
-    // AI TODO: 同上, 请确保每一条我们发送的信息都会被打印到日志里.
+    /// Sends a frame after callers have logged application messages; heartbeats are deliberately
+    /// not logged.
     async fn send(&mut self, message: Message) -> Result<()> {
-        // AI TODO: 这里, 你没有检查是否connected, 如果不是, 立刻panic
+        assert!(self.connected, "send called while not connected");
         self.flush_pending = true;
         self.client.send(message).await?;
         self.flush_pending = false;
@@ -268,12 +271,9 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
     }
 
     /// Sends Close, waits for the peer's Close so the handshake completes, then drops the connection.
-    /// Does nothing while not connected.
+    /// Closing while not connected is a caller bug and panics.
     pub async fn close(&mut self) {
-        // AI TODO: 这里, 不要not connected就return, panic, 我们尝试close一条本就没连接好的链接, 说明代码其他地方出了大问题, 最好立刻panic, 查验修复, 而不是粉饰太平
-        if !self.connected {
-            return;
-        }
+        assert!(self.connected, "close called while not connected");
         let frame = CloseFrame {
             code: CloseCode::Normal,
             reason: Utf8Bytes::from_static(""),
@@ -715,11 +715,14 @@ mod tests {
             .expect_err("a hang-up is expected to fail the send");
         assert!(format!("{error:#}").contains("send failed"), "{error:#}");
         assert!(!connection.is_connected());
-        let error = connection
-            .send_text("request".to_owned())
-            .await
-            .expect_err("a lost connection is expected to refuse sends");
-        assert_eq!("not connected", error.to_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "send_text called while not connected")]
+    async fn send_text_while_not_connected_panics() {
+        let mut fixture = ConnectionFixture::new().await;
+        fixture.connection.disconnect();
+        let _ = fixture.connection.send_text("request".to_owned()).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -779,9 +782,14 @@ mod tests {
             Message::Close(Some(close_frame(CloseCode::Normal, ""))),
             fixture.venue_connection.expect_received()
         );
+    }
 
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "close called while not connected")]
+    async fn closing_a_closed_connection_panics() {
+        let mut fixture = ConnectionFixture::new().await;
         fixture.connection.close().await;
-        fixture.venue_connection.expect_nothing_received();
+        fixture.connection.close().await;
     }
 
     #[tokio::test(start_paused = true)]

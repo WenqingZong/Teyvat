@@ -475,7 +475,10 @@ where
         }
         if self.endpoint_state_mut(endpoint).topics_by_key.is_empty() {
             self.endpoint_set.clear_restore(endpoint);
-            self.endpoint_state_mut(endpoint).connection.close().await;
+            let state = self.endpoint_state_mut(endpoint);
+            if state.connection.is_connected() {
+                state.connection.close().await;
+            }
             return Ok(());
         }
         if !self.endpoint_state_mut(endpoint).connection.is_connected() {
@@ -490,7 +493,10 @@ where
 
     /// Closes the connection and, if streams remain, schedules their restore with backoff.
     async fn fail(&mut self, endpoint: BinanceEndpoint) {
-        self.endpoint_state_mut(endpoint).connection.close().await;
+        let state = self.endpoint_state_mut(endpoint);
+        if state.connection.is_connected() {
+            state.connection.close().await;
+        }
         self.endpoint_set
             .schedule_restore(endpoint, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
     }

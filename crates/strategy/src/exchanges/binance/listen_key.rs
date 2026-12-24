@@ -8,15 +8,11 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tracing::info;
+use url::Url;
 
+use super::endpoint::{FUTURES_LISTEN_KEY_DEMO, FUTURES_LISTEN_KEY_LIVE};
 use layline::http::REQUEST_TIMEOUT;
 
-// AI TODO: mdp中有一个connected APIs, 里面为用到的每一个API端点, 都有它的链接, 简洁, 文档链接, 我觉得那个非常好, 非常方便我们快速查询当前实现里都连接了什么端点, 请
-// 把ConnectedAPI放到layline中, 并且在这里也使用它们吧. 记得, strategy也是需要一个本地http server的, 暂时只实现/info endpoint和/connected apis就好了
-// info里面包含git commit hash, strategy name, demo, server_time (in UTC), 和build是否为release
-const FUTURES_REST_LIVE: &str = "https://fapi.binance.com";
-const FUTURES_REST_DEMO: &str = "https://demo-fapi.binance.com";
-const LISTEN_KEY_PATH: &str = "/fapi/v1/listenKey";
 const API_KEY_HEADER_NAME: &str = "x-mbx-apikey";
 
 /// Creates and renews the futures listenKey used by the private user data stream.
@@ -28,25 +24,21 @@ pub(super) trait ListenKeySource: Send + Sync {
 
 pub(super) struct HttpListenKeySource {
     client: Client,
-    // AI TODO: 这里rest base的类型还是用Url吧, 这样读起来更清晰.
-    rest_base: &'static str,
+    listen_key_url: Url,
 }
 
 impl HttpListenKeySource {
     pub(super) fn new(demo: bool) -> Self {
+        let listen_key_url = if demo {
+            FUTURES_LISTEN_KEY_DEMO
+        } else {
+            FUTURES_LISTEN_KEY_LIVE
+        };
         Self {
             client: Client::new(),
-            rest_base: if demo {
-                FUTURES_REST_DEMO
-            } else {
-                FUTURES_REST_LIVE
-            },
+            listen_key_url: Url::parse(listen_key_url)
+                .expect("the hard-coded Binance listenKey URL is valid"),
         }
-    }
-
-    fn url(&self) -> String {
-        let rest_base = self.rest_base;
-        format!("{rest_base}{LISTEN_KEY_PATH}")
     }
 }
 
@@ -60,7 +52,7 @@ impl ListenKeySource for HttpListenKeySource {
     async fn create(&self, api_key: &SecretString) -> Result<SecretString> {
         let response = self
             .client
-            .post(self.url())
+            .post(self.listen_key_url.clone())
             .headers(api_key_headers(api_key)?)
             .timeout(REQUEST_TIMEOUT)
             .send()
@@ -81,7 +73,7 @@ impl ListenKeySource for HttpListenKeySource {
     async fn renew(&self, api_key: &SecretString) -> Result<()> {
         let response = self
             .client
-            .put(self.url())
+            .put(self.listen_key_url.clone())
             .headers(api_key_headers(api_key)?)
             .timeout(REQUEST_TIMEOUT)
             .send()
@@ -121,8 +113,14 @@ mod tests {
     }
 
     #[test]
-    fn rest_base_follows_demo() {
-        assert_eq!(FUTURES_REST_DEMO, HttpListenKeySource::new(true).rest_base);
-        assert_eq!(FUTURES_REST_LIVE, HttpListenKeySource::new(false).rest_base);
+    fn listen_key_url_follows_demo() {
+        assert_eq!(
+            FUTURES_LISTEN_KEY_DEMO,
+            HttpListenKeySource::new(true).listen_key_url.as_str()
+        );
+        assert_eq!(
+            FUTURES_LISTEN_KEY_LIVE,
+            HttpListenKeySource::new(false).listen_key_url.as_str()
+        );
     }
 }

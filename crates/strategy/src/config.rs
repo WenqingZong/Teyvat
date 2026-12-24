@@ -24,6 +24,8 @@ pub struct StrategyConfig {
     pub strategy_name: StrategyName,
     /// Where the market data provider's HTTP API listens.
     pub provider_address: SocketAddr,
+    /// The strategy's own control HTTP API listens on `127.0.0.1:http_port`.
+    pub http_port: u16,
     /// Trade on the venues' demo accounts instead of live ones, on their demo market data; the
     /// provider refuses a strategy whose `demo` differs from its own.
     pub demo: bool,
@@ -87,6 +89,7 @@ impl StrategyConfig {
         let config: Self = read_secret_toml(path)?;
         config.gnosis_client_config.validate()?;
         config.celestia_client_config.validate()?;
+        ensure!(config.http_port != 0, "http_port must not be zero");
         ensure!(
             !config.topics.is_empty(),
             "{} subscribes to no topics",
@@ -98,7 +101,7 @@ impl StrategyConfig {
             topic.instrument.underlying_type == UnderlyingType::Spot
                 && topic.market_data_type == MarketDataType::MarkPrice
         }) {
-            panic!("{topic} is invalid: spot has no mark price");
+            bail!("{topic} is invalid: spot has no mark price");
         }
         let path = path.display();
         info!("loaded {path}: {config:#?}");
@@ -137,6 +140,7 @@ mod tests {
     const MINIMAL_CONFIG: &str = r#"
 strategy_name = "test_strategy"
 provider_address = "127.0.0.1:6666"
+http_port = 7777
 demo = true
 celestia_report_interval_seconds = 10
 
@@ -171,6 +175,7 @@ ETH-USDC-PERP = ["TRADE"]
                 .expect("the address is valid"),
             config.provider_address
         );
+        assert_eq!(7777, config.http_port);
         assert!(config.demo);
         assert_eq!(10, config.celestia_report_interval_seconds.get());
         assert_eq!(
@@ -201,6 +206,7 @@ ETH-USDC-PERP = ["TRADE"]
         let expected = r#"StrategyConfig {
     strategy_name: "test_strategy",
     provider_address: 127.0.0.1:6666,
+    http_port: 7777,
     demo: true,
     topics: [
         Binance/BTC-USDT-PERP/BBO,
@@ -279,5 +285,12 @@ ETH-USDC-PERP = ["TRADE"]
         let without_topics = MINIMAL_CONFIG.replace("ETH-USDC-PERP = [\"TRADE\"]", "");
         let error = load(&without_topics).expect_err("no topics is refused");
         assert!(error.to_string().contains("no topics"), "{error}");
+    }
+
+    #[test]
+    fn zero_http_port_is_refused() {
+        let zero_port = MINIMAL_CONFIG.replace("http_port = 7777", "http_port = 0");
+        let error = load(&zero_port).expect_err("port zero is refused");
+        assert_eq!("http_port must not be zero", error.to_string());
     }
 }

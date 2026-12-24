@@ -5,6 +5,7 @@
 ## 代码分布
 
 - `crates/strategy/src/framework.rs`：`run` 创建非热路径 runtime、订阅行情服务、按交易所创建连接器，并在调用线程上运行主循环。
+- `crates/strategy/src/server.rs`：策略自己的本地控制 API，只提供 `GET /info` 和 `GET /connected_apis`；绑定 `127.0.0.1:http_port`，运行在背景 runtime 上。
 - `crates/strategy/src/connector.rs`：`ExchangeConnector` 接口、`ExchangeUpdate` 和连接器运行循环；这里不包含任何交易所专属代码。
 - `crates/strategy/src/exchanges/`：各家交易所的连接器实现；`mod.rs` 把交易所映射到具体连接器。`binance/` 包含 Binance user data stream 的端点、签名、listenKey 和连接维护；`okx.rs` 目前是 dummy。具体连接器依赖 `connector.rs` 的接口，所以这个映射留在具体类型旁边，`connector.rs` 不依赖任何交易所。
 - `crates/strategy/src/order_manager.rs`：`OrderManager` 占位状态和它接收的 `OrderUpdate`。
@@ -17,7 +18,7 @@
 
 ## 启动和线程
 
-`framework::run` 在调用线程上运行，先应用配置里的 CPU 亲和性，再创建一个只有一个 worker、名为 `non-hot-path` 的多线程 tokio runtime。它用 `ProviderSession` 向行情服务订阅配置里的全部 topic，启动 `/resubscribe` 后台任务，打开共享内存 ring，然后才进入主循环。如果配置了 `[affinity]` 的 `poller`，主线程在进入循环前绑定到那个 CPU；非热路径任务在 housekeeping CPU 上。
+`framework::run` 在调用线程上运行，先应用配置里的 CPU 亲和性，再创建一个只有一个 worker、名为 `non-hot-path` 的多线程 tokio runtime。它在 runtime 上启动控制 API，然后用 `ProviderSession` 向行情服务订阅配置里的全部 topic，启动 `/resubscribe` 后台任务，打开共享内存 ring，然后才进入主循环。如果配置了 `[affinity]` 的 `poller`，主线程在进入循环前绑定到那个 CPU；非热路径任务在 housekeeping CPU 上。
 
 非热路径 runtime 还拥有连接器任务。连接器按配置中出现的交易所创建，不接收 instrument 列表：下单、订单更新和仓位更新的私有 WebSocket 都是账户级的，不按 instrument 订阅。配置里的 `topics` 仍由 `ProviderSession` 按完整 topic 订阅行情，并决定哪些交易所需要连接器。
 
@@ -41,6 +42,8 @@
 
 连接建立后，两条流各有一个维护任务，在非热路径 runtime 上持续读取并丢弃收到的 Text/Binary 消息；连接断开时按指数退避重连，现货重连后重新订阅，永续重连时取新的 listenKey。两个任务都不解析事件，也还不把任何更新交给框架。Binance 连接器自己的 `next_update` 因此只等待，不返回更新。
 
+连接尝试、握手成功、订阅成功、断开、重连尝试和重连成功都会记日志；现货订阅请求只打印 method 和 request id，API key、签名和 listenKey 不出现在日志里。心跳和 Pong 不逐条打印。
+
 OKX 连接器仍是 dummy，`next_update` 持续等待，不打开 socket。当前没有连接在下单端点；下单连接由主线程独占，按 [`plan/strategy_execution.md`](../plan/strategy_execution.md) 尚未实现。
 
 ## 共享 WebSocket 层
@@ -51,7 +54,7 @@ OKX 连接器仍是 dummy，`next_update` 持续等待，不打开 socket。当�
 - `WebSocketConnection`、`Heartbeat`、`Keepalive`、`ReceivedMessage`，负责 ping/pong、Close、心跳、超时、取消安全和重连所需的连接生命周期；
 - `layline::websocket::testing` 的 mock venue，供 MDP 和策略测试共用。
 
-`TungsteniteClient` 有两种模式：MDP 使用启用 `SO_TIMESTAMPING` 的模式，保留内核和用户态接收时间、解码时间；策略的私有流使用 `with_background_runtime_without_receive_timestamps`，不启用内核时间戳，也不记录延迟指标。共享连接仍返回 `ReceivedMessage` 的 timing 字段供 MDP 使用，策略忽略它们。MDP 的 `EndpointSet`、topic 订阅和恢复计划仍在 MDP 的 `exchanges/websocket/endpoint_set.rs`，没有进入共享层。
+每个 `TimestampedTcpStream` 都启用 `SO_TIMESTAMPING` 并在每次读取时记录内核和用户态接收时间；`ReceivedMessage` 总是带这些字段，MDP 用来算延迟，策略的私有流忽略它们。`WebSocketConnection` 不自己重连：它读失败时断开并返回错误，由交易所连接器带上自己的订阅或 listenKey 重新连接；Binance 的重连在 `exchanges/binance/user_data.rs`。MDP 的 `EndpointSet`、topic 订阅和恢复计划仍在 MDP 的 `exchanges/websocket/endpoint_set.rs`，没有进入共享层。
 
 `Header` 的值和 `WebSocketTarget` 的 URL 都放在 `secrecy::SecretString` 里；`WebSocketTarget` 另外保存一个日志用 URL，启动日志、错误和关闭日志只使用日志 URL。Binance 永续流把 listenKey 放在实际 URL 的路径中，日志 URL 是 `.../private/ws/<redacted>`，listenKey 和 API key 都不出现在日志里。
 
@@ -65,15 +68,18 @@ Binance 现货 user data 流会推送余额和订单事件，永续流会推送 
 
 ## 配置和路由
 
-配置使用 `strategy.toml`。`topics` 决定行情服务的订阅，以及需要为哪些交易所创建私有连接器；instrument 列表不传给连接器，因为私有连接不按 instrument 订阅。`demo` 决定连接器使用 demo 还是实盘端点，也决定 Gnosis 请求的 `binance_{demo,real}` id；`strategy_name` 用于行情订阅。`[gnosis_client]` 必须配置，部署脚本从行情服务配置复制这台机器的 Gnosis 客户端密钥；策略用它向 Phanes 取得 `BinanceApiKey`。当前实现按一个策略绑定每个交易所的一个账户处理，不发送账户字段。
+配置使用 `strategy.toml`。`topics` 决定行情服务的订阅，以及需要为哪些交易所创建私有连接器；instrument 列表不传给连接器，因为私有连接不按 instrument 订阅。`demo` 决定连接器使用 demo 还是实盘端点，也决定 Gnosis 请求的 `binance_{demo,real}` id；`strategy_name` 用于行情订阅和控制 API；`http_port` 决定控制 API 在 `127.0.0.1` 上的端口。`[gnosis_client]` 必须配置，部署脚本从行情服务配置复制这台机器的 Gnosis 客户端密钥；策略用它向 Phanes 取得 `BinanceApiKey`。当前实现按一个策略绑定每个交易所的一个账户处理，不发送账户字段。
+
+控制 API 的 `/info` 返回 git commit、策略名、`demo`、UTC 服务器时间和构建类型（`release` 或 `debug`）；`/connected_apis` 返回策略连接器直接调用的交易所端点。新框架里的策略通过 `exchanges::connected_apis()` 返回 Binance 的私有流端点；`latency_analyzer` 和 `market_data_recorder` 不直接连接交易所，所以它们的列表为空。服务只绑定回环地址。
 
 ## 测试
 
 单元测试覆盖：
 
 - 配置里的 topic 决定需要哪些交易所的连接器；
-- 共享 WebSocket 层：握手请求头和帧传输、心跳、Ping/Pong、Close、超时、连接丢失、内核时间戳和无时间戳模式、重连客户端；
-- Binance 私有流：请求签名、请求 id 和参数、敏感 URL 的日志脱敏、API key 请求头的敏感性、rest 基础地址、现货订阅请求、永续 listenKey 连接和 mock venue；
+- 共享 WebSocket 层：握手请求头和帧传输、心跳、Ping/Pong、Close、超时、连接丢失、内核时间戳；
+- Binance 私有流：请求签名、请求 id 和参数、敏感 URL 的日志脱敏、API key 请求头的敏感性、listenKey URL、现货订阅请求、永续 listenKey 连接和 mock venue；
+- 策略控制 API：`/info` 的字段和 UTC 时间、`/connected_apis` 的 JSON；
 - OKX dummy 连接器保持等待，不自行结束。
 
 ## 当前边界

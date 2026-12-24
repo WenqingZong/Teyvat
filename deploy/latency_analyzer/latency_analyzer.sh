@@ -74,8 +74,8 @@ print_toml_table() {
     done
 }
 
-# The strategy has no HTTP API; it counts as started if it is still running a few seconds later,
-# past loading the config, which is where a bad config stops it.
+# The strategy counts as started if it is still running a few seconds later, past loading the config
+# and binding its HTTP API, which is where a bad config or a taken http_port stops it.
 check_running() {
     sleep "$STARTUP_CHECK_SECONDS"
     if systemctl is-active --quiet "$SERVICE"; then

@@ -5,6 +5,7 @@
 
 strategy_name = "market_data_recorder"
 provider_address = "127.0.0.1:6666"                  # 127.0.0.1:<port> of market_data_provider.toml
+http_port = 7778                                      # this strategy's control API on 127.0.0.1
 demo = false                                          # trade on the venues' live accounts; must equal the provider's demo
 celestia_report_interval_seconds = 300                # how often to report process CPU, memory, threads and TCP traffic to Phanes
 

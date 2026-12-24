@@ -8,10 +8,10 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 use sha2::Sha256;
 
+use layline::time::NANOSECONDS_PER_MILLISECOND;
+
 const RECV_WINDOW_MILLISECONDS: u64 = 5_000;
-// AI TODO: 这个NANO PER MILLI, 应该在layline, time.rs中定义, 然后在这里import. 不要把同一个概念到处定义.
-const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
-const SPOT_SUBSCRIBE_METHOD: &str = "userDataStream.subscribe.signature";
+pub(super) const SPOT_SUBSCRIBE_METHOD: &str = "userDataStream.subscribe.signature";
 pub(super) const SPOT_SUBSCRIBE_REQUEST_ID: &str = "1";
 
 type HmacSha256 = Hmac<Sha256>;

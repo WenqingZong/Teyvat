@@ -1,6 +1,7 @@
 //! Binance private user data streams. The WebSocket connection itself is shared through
 //! `layline::websocket`; Binance-specific endpoints, signing and listenKey handling live here.
 
+mod endpoint;
 mod listen_key;
 mod signing;
 mod user_data;
@@ -13,14 +14,19 @@ use tokio::runtime::Handle;
 use tracing::info;
 
 use super::super::connector::{ExchangeConnector, ExchangeUpdate};
+pub(crate) use endpoint::CONNECTED_APIS;
 use layline::gnosis::binance::BinanceApiKey;
 use layline::gnosis::client::GnosisClient;
 use layline::time::RealClock;
 use layline::websocket::{Heartbeat, Keepalive, TungsteniteClient};
 use listen_key::HttpListenKeySource;
-use user_data::{FuturesUserData, SpotUserData};
+use user_data::{FuturesUserDataStream, SpotUserDataStream};
 
-// AI TODO: 这里, 你选的keep alive方式是ping frame, 请在注释里添加相应的文档链接, 否则我无法相信这是正确的.
+// Binance's Spot WebSocket API documents regular WebSocket ping frames as a valid connectivity
+// check and sends its own ping every 20 seconds:
+// https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md
+// The USDⓈ-M user data stream uses the same WebSocket control frames:
+// https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/user-data-streams
 const HEARTBEAT: Heartbeat = Heartbeat {
     ping_after_idle: Duration::from_secs(10),
     dead_after_silence: Duration::from_secs(30),
@@ -52,37 +58,33 @@ impl ExchangeConnector for BinanceConnector {
         info!("fetched the Binance trading gnosis");
 
         let background_runtime = Handle::current();
-        // AI TODO: 这里需要改名成spot user data, 否则读起来完全看不懂
-        let mut spot = SpotUserData::new(
-            TungsteniteClient::with_background_runtime_without_receive_timestamps(
-                background_runtime.clone(),
-            ),
+        let mut spot_user_data_stream = SpotUserDataStream::new(
+            TungsteniteClient::with_background_runtime(background_runtime.clone()),
             HEARTBEAT,
             api_key.clone(),
             self.demo,
             RealClock,
         );
-        spot.connect()
+        spot_user_data_stream
+            .connect()
             .await
             .context("failed to subscribe to the Binance spot user data stream")?;
 
-        let mut futures = FuturesUserData::new(
-            TungsteniteClient::with_background_runtime_without_receive_timestamps(
-                background_runtime,
-            ),
+        let mut futures_user_data_stream = FuturesUserDataStream::new(
+            TungsteniteClient::with_background_runtime(background_runtime),
             HEARTBEAT,
             HttpListenKeySource::new(self.demo),
             api_key.api_key(),
             self.demo,
             RealClock,
         );
-        futures
+        futures_user_data_stream
             .connect()
             .await
             .context("failed to connect to the Binance futures user data stream")?;
 
-        tokio::spawn(spot.run());
-        tokio::spawn(futures.run());
+        tokio::spawn(spot_user_data_stream.run());
+        tokio::spawn(futures_user_data_stream.run());
         Ok(())
     }
 

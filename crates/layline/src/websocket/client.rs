@@ -90,7 +90,9 @@ pub trait WebSocketClient: Send {
 
 struct ActiveConnection {
     stream: WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>,
-    // AI TODO: 我没有看懂你使用TransportTimes的方式, 直觉上, 应该是每条ws收到的信息, 都会自带一个TransportTimes, 但现在看来, 你的使用方式是, 每条收到的ws 信息都带有一个Arc, 指向最后一条收到的ws message的timestamp? 为什么要做的这么奇怪?
+    /// The socket reader records every read's timestamps here. Tungstenite owns the socket inside
+    /// the TLS stream, so this is the only handle left after a read; `next` copies the latest
+    /// values into each `ReceivedFrame`. Multiple frames decoded from one read share its time.
     times: Arc<TransportTimes>,
 }
 
@@ -100,25 +102,13 @@ pub struct TungsteniteClient {
     /// The provider's background runtime. Hostnames are resolved there so the blocking DNS lookup
     /// and its thread stay off the pinned exchange worker thread.
     background_runtime: Handle,
-    /// Whether the transport records the kernel's receive timestamp. Strategy connections read
-    /// private account streams for correctness, not latency measurement, and disable it.
-    receive_timestamps: bool,
 }
 
 impl TungsteniteClient {
     pub fn with_background_runtime(background_runtime: Handle) -> Self {
-        Self::new(background_runtime, true)
-    }
-
-    pub fn with_background_runtime_without_receive_timestamps(background_runtime: Handle) -> Self {
-        Self::new(background_runtime, false)
-    }
-
-    fn new(background_runtime: Handle, receive_timestamps: bool) -> Self {
         Self {
             connection: None,
             background_runtime,
-            receive_timestamps,
         }
     }
 
@@ -172,15 +162,10 @@ impl WebSocketClient for TungsteniteClient {
             .await
             .with_context(|| format!("failed to connect to {log_url}"))?;
         let times = Arc::new(TransportTimes::default());
-        // AI TODO: 你看看你自己写了些什么垃圾, 类型名字叫TimestampedTcpStream, 结果里面又区分是否记录timestamp, 完全没有道理. 我建议, 所有的websocket流都记录timestamp, 让读取方决定是否读取timestamp, 这样可以简化逻辑.
-        let transport: TimestampedTcpStream = if self.receive_timestamps {
-            TimestampedTcpStream::new(tcp_stream, Arc::clone(&times)).with_context(|| {
-                format!("failed to enable kernel receive timestamps on {log_url}")
-            })?
-        } else {
-            TimestampedTcpStream::without_receive_timestamps(tcp_stream, Arc::clone(&times))
-        };
-        // AI TODO: 这里, 我们用了with_config方法, 结果config却填了None? 请额外核对下, 看看是不是我们真正想用的.
+        let transport = TimestampedTcpStream::new(tcp_stream, Arc::clone(&times))
+            .with_context(|| format!("failed to enable kernel receive timestamps on {log_url}"))?;
+        // None selects tungstenite's default WebSocketConfig; this connection has no custom limits.
+        // None for the connector selects its default TLS connector.
         let (stream, response) = client_async_tls_with_config(request, transport, None, None)
             .await
             .with_context(|| format!("failed to connect to {log_url}"))?;
@@ -353,33 +338,6 @@ mod tests {
                 .is_err()
         );
         assert!(client.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn plain_client_records_no_kernel_receive_timestamp() {
-        let (url, _header) = spawn_echo_server().await;
-        let mut client = TungsteniteClient::with_background_runtime_without_receive_timestamps(
-            Handle::current(),
-        );
-        client
-            .connect(&WebSocketTarget::new(url), None)
-            .await
-            .expect("connecting is expected to not fail");
-        let text = Message::Text(Utf8Bytes::from_static("plain"));
-        client
-            .send(text.clone())
-            .await
-            .expect("sending is expected to not fail");
-        let echoed = client
-            .next()
-            .await
-            .expect("the server is expected to echo")
-            .expect("the echo is expected to be readable");
-        assert_eq!(text, echoed.message);
-        assert_eq!(
-            echoed.kernel_receive_time_nanoseconds,
-            echoed.user_space_receive_time_nanoseconds
-        );
     }
 
     #[test]

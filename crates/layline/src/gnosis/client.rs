@@ -3,6 +3,7 @@
 //! service that reports to Celestia.
 
 use std::fmt::{Debug, Formatter, Result as FormatResult};
+use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -16,7 +17,7 @@ use crate::build::RELEASE_BUILD;
 use crate::config::transport_is_acceptable;
 use crate::http::REQUEST_TIMEOUT;
 use crate::noise::{StaticKey, deserialize_key};
-use crate::time::{Clock, RealClock};
+use crate::time::get_current_timestamp_nanoseconds;
 
 /// The `[gnosis_client]` table of the config. Like Phanes itself, each service has its own key
 /// pair. The client's public key is not needed: Noise derives it from the private key.
@@ -55,41 +56,41 @@ impl GnosisClientConfig {
     }
 }
 
-// AI TODO: 这里的代码写的简直就是一滩屎, 充斥着过度复杂化, 完全不是人能维护的样子, 恶心的我完全不想看. 我理解我们的sruct要同时支持真正的HTTPClient和MockHttpClient, 但是这不就是一个Http Generic type就能解决的吗? 你搞这么多, 只让我看着恶心.
-/// The one HTTP round trip of Gnosis, so tests can answer it in process.
-trait GnosisHttp {
-    async fn post(&self, url: Url, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)>;
+/// The one HTTP round trip of Gnosis. Production uses `reqwest::Client`; tests substitute an
+/// in-process implementation.
+pub trait GnosisHttp: Send + Sync {
+    fn post(
+        &self,
+        url: Url,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<(StatusCode, Vec<u8>)>> + Send;
 }
 
-#[derive(Clone)]
-struct ReqwestGnosisHttp {
-    client: Client,
-}
-
-impl GnosisHttp for ReqwestGnosisHttp {
+impl GnosisHttp for Client {
     async fn post(&self, url: Url, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)> {
-        let response = self.client.post(url).body(body).send().await?;
+        let response = self.post(url).body(body).send().await?;
         let status = response.status();
         Ok((status, response.bytes().await?.to_vec()))
     }
 }
 
-/// The generic implementation used by the public client and by in-process tests.
+/// Client of Phanes Gnosis, which releases gnoses (API keys) over an end-to-end encrypted HTTP
+/// round trip. Clones share the keys.
 #[derive(Clone)]
-struct GnosisClientCore<Http = ReqwestGnosisHttp, TimeSource = RealClock> {
+pub struct GnosisClient<Http = Client> {
     url: Url,
     client_gnosis_private_key: Arc<SecretBox<StaticKey>>,
     phanes_gnosis_public_key: Arc<SecretBox<StaticKey>>,
     http: Http,
-    clock: TimeSource,
 }
 
-impl<Http: GnosisHttp, TimeSource: Clock> GnosisClientCore<Http, TimeSource> {
-    async fn fetch<Key: Gnosis>(&self, demo: bool) -> Result<Key> {
+impl<Http: GnosisHttp> GnosisClient<Http> {
+    /// The live or demo gnosis of `Key`, whose type picks the gnosis id.
+    pub async fn fetch<Key: Gnosis>(&self, demo: bool) -> Result<Key> {
         let (initiator, first_message) = Initiator::write_request(
             &self.client_gnosis_private_key,
             &self.phanes_gnosis_public_key,
-            &Request::new(Key::gnosis_id(demo), self.clock.now()),
+            &Request::new(Key::gnosis_id(demo), get_current_timestamp_nanoseconds()),
         )?;
         let (status, second_message) = self
             .http
@@ -105,35 +106,20 @@ impl<Http: GnosisHttp, TimeSource: Clock> GnosisClientCore<Http, TimeSource> {
     }
 }
 
-/// Client of Phanes Gnosis, which releases gnoses (API keys) over an end-to-end encrypted HTTP
-/// round trip. Clones share the keys.
-#[derive(Clone)]
-pub struct GnosisClient {
-    core: GnosisClientCore,
-}
-
-impl GnosisClient {
+impl GnosisClient<Client> {
     /// Both keys were checked when the config was parsed.
     pub fn new(config: &GnosisClientConfig) -> Result<Self> {
         let client = Client::builder().timeout(REQUEST_TIMEOUT).build()?;
         Ok(Self {
-            core: GnosisClientCore {
-                url: config.url.clone(),
-                client_gnosis_private_key: Arc::new(SecretBox::new(Box::new(
-                    *config.client_gnosis_private_key.expose_secret(),
-                ))),
-                phanes_gnosis_public_key: Arc::new(SecretBox::new(Box::new(
-                    *config.phanes_gnosis_public_key.expose_secret(),
-                ))),
-                http: ReqwestGnosisHttp { client },
-                clock: RealClock,
-            },
+            url: config.url.clone(),
+            client_gnosis_private_key: Arc::new(SecretBox::new(Box::new(
+                *config.client_gnosis_private_key.expose_secret(),
+            ))),
+            phanes_gnosis_public_key: Arc::new(SecretBox::new(Box::new(
+                *config.phanes_gnosis_public_key.expose_secret(),
+            ))),
+            http: client,
         })
-    }
-
-    /// The live or demo gnosis of `Key`, whose type picks the gnosis id.
-    pub async fn fetch<Key: Gnosis>(&self, demo: bool) -> Result<Key> {
-        self.core.fetch(demo).await
     }
 }
 
@@ -157,11 +143,9 @@ impl Debug for GnosisClientConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::fmt::Debug;
-    use std::num::NonZeroU64;
-    use std::time::Duration;
+    use std::sync::Mutex;
 
     use secrecy::ExposeSecret;
     use serde_json::{Value, from_str};
@@ -170,7 +154,8 @@ mod tests {
     use super::*;
     use crate::gnosis::binance::{BinanceApiKey, BinanceSbeApiKey};
     use crate::gnosis::{GnosisId, Responder};
-    use crate::testing::{MockClock, test_keypair};
+    use crate::testing::test_keypair;
+    use crate::time::NANOSECONDS_PER_SECOND;
 
     /// Any 32 bytes, base64-encoded, make a valid X25519 key for parsing.
     const DUMMY_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
@@ -227,10 +212,6 @@ mod tests {
     /// The live trading gnosis, never granted.
     const DENIED_GNOSIS_ID: GnosisId = GnosisId::BinanceReal;
     const DENIAL_REASON: &str = "gnosis not allowed";
-    /// 2026-10-24 00:00:00 UTC.
-    const NOW_NANOSECONDS: NonZeroU64 =
-        NonZeroU64::new(1_792_800_000_000_000_000).expect("not zero");
-
     /// `GRANTED_GNOSIS_ID` as Phanes sends it.
     fn granted_gnosis() -> String {
         format!(r#"{{"api_key": "{GRANTED_SECRET}"}}"#)
@@ -251,7 +232,7 @@ mod tests {
         client_gnosis_public_key: SecretBox<StaticKey>,
         grants: HashMap<GnosisId, String>,
         behaviour: PhanesBehaviour,
-        requests: RefCell<Vec<Request>>,
+        requests: Mutex<Vec<Request>>,
     }
 
     impl GnosisHttp for GnosisHttpMock {
@@ -280,7 +261,10 @@ mod tests {
                     reason: DENIAL_REASON.to_owned(),
                 },
             };
-            self.requests.borrow_mut().push(request);
+            self.requests
+                .lock()
+                .expect("no test panics while holding the request log")
+                .push(request);
             if self.behaviour == PhanesBehaviour::Garbage {
                 return Ok((StatusCode::OK, b"garbage".to_vec()));
             }
@@ -288,32 +272,29 @@ mod tests {
         }
     }
 
-    /// A client wired to an in-process Phanes that grants `GRANTED_GNOSIS_ID`, and a mock clock.
+    /// A client wired to an in-process Phanes that grants `GRANTED_GNOSIS_ID`.
     struct GnosisClientFixture {
-        client: GnosisClientCore<GnosisHttpMock, MockClock>,
-        clock: MockClock,
+        client: GnosisClient<GnosisHttpMock>,
     }
 
     impl GnosisClientFixture {
         fn new() -> Self {
             let (phanes_gnosis_private_key, phanes_gnosis_public_key) = test_keypair();
             let (client_gnosis_private_key, client_gnosis_public_key) = test_keypair();
-            let clock = MockClock::new(NOW_NANOSECONDS);
             let phanes = GnosisHttpMock {
                 phanes_gnosis_private_key,
                 client_gnosis_public_key,
                 grants: HashMap::from([(GRANTED_GNOSIS_ID, granted_gnosis())]),
                 behaviour: PhanesBehaviour::Normal,
-                requests: RefCell::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
             };
-            let client = GnosisClientCore {
+            let client = GnosisClient {
                 url: Url::parse(PHANES_URL).expect("PHANES_URL is a valid URL"),
                 client_gnosis_private_key: Arc::new(client_gnosis_private_key),
                 phanes_gnosis_public_key: Arc::new(phanes_gnosis_public_key),
                 http: phanes,
-                clock: clock.clone(),
             };
-            Self { client, clock }
+            Self { client }
         }
 
         fn phanes_behaves(&mut self, behaviour: PhanesBehaviour) {
@@ -321,7 +302,13 @@ mod tests {
         }
 
         fn expect_phanes_received(&self, gnosis_ids: &[GnosisId]) -> Vec<Request> {
-            let requests = self.client.http.requests.borrow().clone();
+            let requests = self
+                .client
+                .http
+                .requests
+                .lock()
+                .expect("no test panics while holding the request log")
+                .clone();
             let received: Vec<GnosisId> =
                 requests.iter().map(|request| request.gnosis_id).collect();
             assert_eq!(gnosis_ids, received);
@@ -341,17 +328,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn granted_gnosis_is_returned_and_request_carries_clock_time() {
+    async fn granted_gnosis_is_returned_and_request_carries_current_time() {
         let fixture = GnosisClientFixture::new();
-        fixture.clock.advance(Duration::from_secs(5));
+        let before = get_current_timestamp_nanoseconds().get() / NANOSECONDS_PER_SECOND;
         let sbe_api_key: BinanceSbeApiKey = fixture
             .client
             .fetch(false)
             .await
             .expect("Phanes is expected to grant the gnosis");
+        let after = get_current_timestamp_nanoseconds().get() / NANOSECONDS_PER_SECOND;
         assert_eq!(GRANTED_SECRET, sbe_api_key.api_key().expose_secret());
         let requests = fixture.expect_phanes_received(&[GRANTED_GNOSIS_ID]);
-        assert_eq!(1_792_800_005, requests[0].timestamp);
+        let request_timestamp = requests[0].timestamp;
+        assert!(
+            before <= request_timestamp && request_timestamp <= after,
+            "the request timestamp is between {before} and {after}, got {request_timestamp}"
+        );
     }
 
     #[tokio::test]

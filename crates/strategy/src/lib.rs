@@ -11,6 +11,7 @@ pub mod order;
 pub mod order_manager;
 pub mod order_request;
 pub mod position_manager;
+pub mod server;
 mod strategy;
 
 pub use strategy::Strategy;

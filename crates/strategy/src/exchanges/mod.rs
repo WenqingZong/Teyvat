@@ -9,6 +9,7 @@ use tokio::sync::mpsc::Sender;
 use crate::connector::{ExchangeUpdate, spawn_connector};
 use binance::BinanceConnector;
 use layline::gnosis::client::GnosisClient;
+use layline::provider_api::ConnectedApis;
 use layline::types::Exchange;
 use okx::OkxConnector;
 
@@ -36,6 +37,13 @@ pub(crate) fn spawn_exchange_connector(
             update_sender,
         ),
     }
+}
+
+pub(crate) fn connected_apis() -> ConnectedApis {
+    ConnectedApis::from([
+        (Exchange::Binance, binance::CONNECTED_APIS),
+        (Exchange::Okx, okx::CONNECTED_APIS),
+    ])
 }
 
 #[cfg(test)]

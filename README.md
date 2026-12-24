@@ -47,7 +47,7 @@
 | `latency_baseline` | 独立直连 Binance 的 BTCUSDT 永续 BBO 延迟基准 |
 | `affinity_validator` | 在目标机器上检查行情服务和策略的 CPU 亲和性配置 |
 | `market_data_recorder` | 行情采集器：把 K 线和收盘后 10 秒的 orderbook 写入 ClickHouse |
-| `strategy_scaffold` | 开发用策略执行脚手架：订阅行情，连接 Binance 私有回报流，运行占位订单/仓位管理器 |
+| `strategy_scaffold` | 开发用策略执行脚手架：订阅行情，连接 Binance 私有回报流，提供本地控制 API，运行占位订单/仓位管理器 |
 | `examples/` | 冒烟测试工具：`bark_push`、`celestia`（模拟上报） |
 
 库在 `crates/`：

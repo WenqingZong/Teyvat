@@ -14,7 +14,7 @@
 
 ## 配置
 
-- 策略的 `strategy.toml`：和 latency_analyzer 共用 `crates/strategy` 的 `StrategyConfig`，包含 `strategy_name`、`provider_address`、`demo`、`topics`、`celestia_report_interval_seconds` 和 `[celestia_client]`。加载时拒绝 `K_LINE`、`ORDER_BOOK` 之外的 topic，避免订阅不收集的数据。
+- 策略的 `strategy.toml`：和 latency_analyzer 共用 `crates/strategy` 的 `StrategyConfig`，包含 `strategy_name`、`provider_address`、`http_port`（本地控制 API）、`demo`、`topics`、`celestia_report_interval_seconds`、`[gnosis_client]` 和 `[celestia_client]`。加载时拒绝 `K_LINE`、`ORDER_BOOK` 之外的 topic，避免订阅不收集的数据。
 - ClickHouse 连接单独放在一个 TOML 文件里（`url`、`database`、`user`、`password`，即 `irminsul::IrminsulConfig`），经命令行 `--irminsul-config <文件>` 传入；文件同样要求 chmod 600，解析错误不引用原文。`--config` 默认是 `strategy.toml`。
 - 不论 release 还是 debug 构建，都把进程监控（CPU、内存、线程、TCP）经 Celestia 上报给 Phanes。recorder 不做延迟统计，也不发送延迟报告。
 

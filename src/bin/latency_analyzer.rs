@@ -20,12 +20,14 @@ use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::celestia::client::{ReporterConfig, spawn_reporting};
 use layline::logging::init_tracing;
 use layline::process_metrics::{ProcessMetrics, run_process_monitor};
+use layline::provider_api::ConnectedApis;
 use layline::shared_memory::MarketDataReader;
 use layline::shutdown::shutdown_signal;
 use layline::types::{MarketData, Topic};
 use strategy::Strategy;
 use strategy::client::ProviderSession;
 use strategy::config::StrategyConfig;
+use strategy::server;
 
 const SUCCESS_EXIT_CODE: i32 = 0;
 const FAILURE_EXIT_CODE: i32 = 1;
@@ -220,6 +222,7 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     let StrategyConfig {
         strategy_name,
         provider_address,
+        http_port,
         demo,
         topics,
         celestia_report_interval_seconds,
@@ -236,6 +239,13 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         .thread_name(BACKGROUND_THREAD_NAME)
         .enable_all()
         .build()?;
+    server::spawn(
+        background_runtime.handle(),
+        strategy_name.clone(),
+        demo,
+        http_port,
+        ConnectedApis::new(),
+    )?;
     let reporting_interval = Duration::from_secs(celestia_report_interval_seconds.get());
     // A release build is the measurement probe: it reports to Celestia, and the numbers it produces
     // are the ones compared across machines. A debug build reports nothing, because its numbers

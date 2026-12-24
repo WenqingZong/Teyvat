@@ -197,7 +197,9 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
         for state in &mut self.endpoints {
             state.topics_by_key.clear();
             state.restore_plan = None;
-            state.connection.close().await;
+            if state.connection.is_connected() {
+                state.connection.close().await;
+            }
         }
     }
 }
