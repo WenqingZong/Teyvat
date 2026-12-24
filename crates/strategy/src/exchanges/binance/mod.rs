@@ -3,6 +3,7 @@
 
 mod endpoint;
 mod listen_key;
+mod order_entry;
 mod signing;
 mod user_data;
 
@@ -20,6 +21,7 @@ use layline::gnosis::client::GnosisClient;
 use layline::time::RealClock;
 use layline::websocket::{Heartbeat, Keepalive, TungsteniteClient};
 use listen_key::HttpListenKeySource;
+pub(crate) use order_entry::build_session as build_order_entry_session;
 use user_data::{FuturesUserDataStream, SpotUserDataStream};
 
 // Binance's Spot WebSocket API documents regular WebSocket ping frames as a valid connectivity
@@ -27,7 +29,7 @@ use user_data::{FuturesUserDataStream, SpotUserDataStream};
 // https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md
 // The USDⓈ-M user data stream uses the same WebSocket control frames:
 // https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/user-data-streams
-const HEARTBEAT: Heartbeat = Heartbeat {
+pub(super) const HEARTBEAT: Heartbeat = Heartbeat {
     ping_after_idle: Duration::from_secs(10),
     dead_after_silence: Duration::from_secs(30),
     close_timeout: Duration::from_secs(2),

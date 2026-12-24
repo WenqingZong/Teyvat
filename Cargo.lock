@@ -3189,6 +3189,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tungstenite 0.30.0",
  "url",
 ]
 
@@ -3322,6 +3323,7 @@ dependencies = [
  "libc",
  "market_data_provider",
  "phanes",
+ "rand 0.10.4",
  "rust_decimal",
  "secrecy",
  "serde",
@@ -3711,6 +3713,7 @@ dependencies = [
  "sha1 0.11.0",
  "thiserror",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

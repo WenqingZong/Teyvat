@@ -1,5 +1,6 @@
 //! Binance spot WebSocket API request signing.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use anyhow::Result;
@@ -37,6 +38,35 @@ pub(super) fn spot_subscribe_request(
             "recvWindow": RECV_WINDOW_MILLISECONDS,
         },
     });
+    Ok(serde_json::to_string(&request)?)
+}
+
+pub(super) fn signed_request(
+    method: &str,
+    request_id: u64,
+    mut params: BTreeMap<&'static str, String>,
+    api_key: &SecretString,
+    secret_key: &SecretString,
+    now_nanoseconds: NonZeroU64,
+) -> Result<String> {
+    let timestamp_milliseconds = now_nanoseconds.get() / NANOSECONDS_PER_MILLISECOND;
+    let api_key = api_key.expose_secret();
+    params.insert("apiKey", api_key.to_owned());
+    params.insert("recvWindow", RECV_WINDOW_MILLISECONDS.to_string());
+    params.insert("timestamp", timestamp_milliseconds.to_string());
+    let payload = params
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let signature = sign(secret_key.expose_secret(), &payload);
+    params.insert("signature", signature);
+    let request = json!({
+        "id": request_id.to_string(),
+        "method": method,
+        "params": params,
+    });
+    // AI TODO: 还是得把我们向交易所发送的消息打印到日志里, 方便审核的. 打印时注意不要泄露API Key等敏感信息, 这部分可以按照REDACTED打印
     Ok(serde_json::to_string(&request)?)
 }
 
@@ -81,5 +111,35 @@ mod tests {
             }),
             value
         );
+    }
+
+    #[test]
+    fn signs_an_order_place_request_with_sorted_parameters() {
+        let mut params = BTreeMap::new();
+        params.insert("symbol", "BTCUSDT".to_owned());
+        params.insert("side", "BUY".to_owned());
+        params.insert("type", "LIMIT".to_owned());
+        params.insert("timeInForce", "GTC".to_owned());
+        params.insert("price", "101.5".to_owned());
+        params.insert("quantity", "1".to_owned());
+        params.insert("newClientOrderId", "1792800000000000000".to_owned());
+        let request = signed_request(
+            "order.place",
+            1_792_800_000_000_000_000,
+            params,
+            &SecretString::from(API_KEY.to_owned()),
+            &SecretString::from(SECRET_KEY.to_owned()),
+            NOW_NANOSECONDS,
+        )
+        .expect("the request serializes");
+        let value: Value = from_str(&request).expect("the request is JSON");
+        assert_eq!("order.place", value["method"]);
+        assert_eq!("1792800000000000000", value["id"]);
+        assert_eq!(
+            "4499126aeb43fac460af62dd474e343d2bd7cfb8ff218aa215ff4436c7e00d69",
+            value["params"]["signature"]
+        );
+        assert_eq!("1792800000000", value["params"]["timestamp"]);
+        assert_eq!("BTCUSDT", value["params"]["symbol"]);
     }
 }

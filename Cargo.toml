@@ -26,6 +26,7 @@ futures.workspace = true
 hdrhistogram.workspace = true
 libc.workspace = true
 rust_decimal.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 secrecy.workspace = true
@@ -58,6 +59,10 @@ path = "src/bin/market_data_recorder.rs"
 [[bin]]
 name = "strategy_scaffold"
 path = "src/bin/strategy_scaffold.rs"
+
+[[bin]]
+name = "random_strategy"
+path = "src/bin/random_strategy.rs"
 
 [[bin]]
 name = "market_data_provider"
@@ -131,6 +136,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots", "url"] }
+tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots", "url"] }
 toml = "1.1.8"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"

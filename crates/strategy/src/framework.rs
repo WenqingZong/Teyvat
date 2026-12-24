@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashSet};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use tokio::runtime::Builder as RuntimeBuilder;
@@ -10,7 +11,8 @@ use crate::Strategy;
 use crate::client::ProviderSession;
 use crate::config::StrategyConfig;
 use crate::connector::ExchangeUpdate;
-use crate::exchanges::spawn_exchange_connector;
+use crate::exchanges::{spawn_exchange_connector, spawn_order_entry_service};
+use crate::order_entry::OrderEntryKey;
 use crate::order_manager::OrderManager;
 use crate::position_manager::PositionManager;
 use crate::server;
@@ -55,14 +57,25 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
     let subscriptions = non_hot_path_runtime.block_on(provider_session.subscribe())?;
     let subscription_count = subscriptions.len();
     info!("subscribed to {subscription_count} market data topics");
+    let mut instrument_rules = provider_session.instrument_rules();
+    let initial_instrument_rules = instrument_rules.borrow_and_update().clone();
     non_hot_path_runtime.spawn(provider_session.resubscribe_forever(subscriptions.clone()));
     let reader = MarketDataReader::open(&subscriptions)?;
 
     let (update_sender, mut update_receiver) = channel(UPDATE_QUEUE_CAPACITY);
-    let mut order_manager = OrderManager::new();
     let mut position_manager = PositionManager::new();
     let gnosis_client = GnosisClient::new(&config.gnosis_client_config)
         .context("failed to create the Gnosis client")?;
+    let (order_entry_background, order_entry_events) =
+        spawn_order_entry_service(&non_hot_path_runtime, config.demo, &gnosis_client);
+    let mut order_manager = OrderManager::new(
+        order_entry_background,
+        order_entry_events,
+        initial_instrument_rules,
+        configured_order_entry_keys(&config.topics),
+    );
+    // AI TODO: 只是提醒下你, 这个链接是给PositionManager用的, 只是我们现在暂时只连上去, 还没开始读取, 解析它的回复.
+    // 之所以这么说, 是因为我们在order entry里, 已经链接过websocket了, 防止你(或者我)之后感到疑惑这里为什么要再链接一次.
     for exchange in configured_exchanges(&config.topics) {
         spawn_exchange_connector(
             &non_hot_path_runtime,
@@ -85,15 +98,33 @@ pub fn run(config: &StrategyConfig, strategy: &mut impl Strategy) -> Result<()> 
     }
     info!("strategy execution framework running");
     loop {
+        if instrument_rules.has_changed().unwrap_or(false) {
+            order_manager.update_instrument_rules(instrument_rules.borrow_and_update().clone());
+        }
+        order_manager.poll_background();
+        order_manager.poll_connections(Instant::now());
         match update_receiver.try_recv() {
             Ok(ExchangeUpdate::Order(update)) => order_manager.on_order_update(update),
             Ok(ExchangeUpdate::Position(update)) => position_manager.on_position_update(update),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
         reader.poll(&mut |data, received_at_nanoseconds| {
-            strategy.on_market_data(&data, received_at_nanoseconds);
+            strategy.on_market_data_with_orders(&data, received_at_nanoseconds, &mut order_manager);
         })?;
     }
+}
+
+// AI TODO: framework.rs是交易所无关的代码, 所以不要提及任何交易所, 只需要说有的交易所spot和perp是不同的API endpoint就好了.
+/// Binance spot and USDⓈ-M futures each need their own order entry connection.
+fn configured_order_entry_keys(topics: &HashSet<Topic>) -> Vec<OrderEntryKey> {
+    let mut keys = HashSet::new();
+    for topic in topics {
+        // AI TODO: 我不认为这里有必要过滤掉其他交易所. 只是我们现在的配置文件里还没有其他交易所而已.
+        if topic.instrument.exchange == Exchange::Binance {
+            keys.insert(OrderEntryKey::of(topic.instrument));
+        }
+    }
+    keys.into_iter().collect()
 }
 
 /// Every exchange the strategy subscribes market data from gets one private connector.

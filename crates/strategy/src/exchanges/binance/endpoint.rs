@@ -4,6 +4,8 @@ use layline::types::ConnectedApi;
 
 pub(super) const SPOT_WS_API_LIVE: &str = "wss://ws-api.binance.com:443/ws-api/v3";
 pub(super) const SPOT_WS_API_DEMO: &str = "wss://demo-ws-api.binance.com/ws-api/v3";
+pub(super) const FUTURES_WS_API_LIVE: &str = "wss://ws-fapi.binance.com/ws-fapi/v1";
+pub(super) const FUTURES_WS_API_DEMO: &str = "wss://testnet.binancefuture.com/ws-fapi/v1";
 pub(super) const FUTURES_STREAM_LIVE: &str = "wss://fstream.binance.com/private/ws/";
 pub(super) const FUTURES_STREAM_DEMO: &str = "wss://demo-fstream.binance.com/private/ws/";
 pub(super) const FUTURES_LISTEN_KEY_LIVE: &str = "https://fapi.binance.com/fapi/v1/listenKey";
@@ -12,6 +14,27 @@ const SPOT_WS_API_DOC: &str = "https://developers.binance.com/en/docs/catalog/co
 const FUTURES_USER_DATA_DOC: &str = "https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/user-data-streams";
 
 pub(crate) const CONNECTED_APIS: &[ConnectedApi] = &[
+    ConnectedApi {
+        // AI TODO: 这里, spot ws api live, 用的和spot user data 微博socket一摸一样, 所以不许呀单独再给一element, 修改之前的description, 添加order entry的描述就好了
+        description: "Spot order entry WebSocket API, live",
+        api: SPOT_WS_API_LIVE,
+        doc: SPOT_WS_API_DOC,
+    },
+    ConnectedApi {
+        description: "Spot order entry WebSocket API, demo",
+        api: SPOT_WS_API_DEMO,
+        doc: SPOT_WS_API_DOC,
+    },
+    ConnectedApi {
+        description: "USDⓈ-M futures order entry WebSocket API, live",
+        api: FUTURES_WS_API_LIVE,
+        doc: FUTURES_USER_DATA_DOC,
+    },
+    ConnectedApi {
+        description: "USDⓈ-M futures order entry WebSocket API, demo",
+        api: FUTURES_WS_API_DEMO,
+        doc: FUTURES_USER_DATA_DOC,
+    },
     ConnectedApi {
         description: "Spot user data WebSocket API, live",
         api: SPOT_WS_API_LIVE,

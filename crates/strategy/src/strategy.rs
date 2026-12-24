@@ -1,10 +1,29 @@
 use std::num::NonZeroU64;
 
+use crate::order_manager::OrderManager;
 use layline::types::MarketData;
 
 /// A strategy's entry point: every market data message arrives here, whatever its type.
+///
+/// Strategies that do not trade implement only `on_market_data`. A strategy that places or cancels
+/// orders overrides `on_market_data_with_orders`; the framework calls that method on the main
+/// thread and passes the order manager that owns its order entry connections.
+// AI TODO: 不要为Strategy trait新增方法, strategy trait只有一个on_market_data方法, 你需要增加的是on market data方法的参数
+// 预计只需要新增两个参数: OrderManager的可变引用(毕竟涉及下单, 撤单, 改单), 和position manager的不可变引用.
+// 我知道这会导致另外两个dummy strategy也跟着一起改动, 改就改呗, 这是为了代码更简单易懂, 为了代码的一致性. 而且, 另外两个
+// dummy strategy, 只需要接收新参数就好了, 又没有真正的调用什么的, 改起来也很快.
+// 另外, 这整个文件改名成strategy_trait.rs吧, 否则读起来又要产生歧义了.
 pub trait Strategy {
-    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64);
+    fn on_market_data(&mut self, _data: &MarketData, _received_at_nanoseconds: NonZeroU64) {}
+
+    fn on_market_data_with_orders(
+        &mut self,
+        data: &MarketData,
+        received_at_nanoseconds: NonZeroU64,
+        _orders: &mut OrderManager,
+    ) {
+        self.on_market_data(data, received_at_nanoseconds);
+    }
 }
 
 #[cfg(test)]

@@ -45,6 +45,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 | bin `latency_baseline` | `src/bin/latency_baseline.rs` | 不部署；开发机/基准机运行 |
 | bin `market_data_recorder` | `src/bin/market_data_recorder.rs` | Tokyo |
 | bin `strategy_scaffold` | `src/bin/strategy_scaffold.rs` | 不部署；开发用策略执行脚手架，已连接 Binance 私有回报流但不解析事件 |
+| bin `random_strategy` | `src/bin/random_strategy.rs` | 不部署；只在 demo 环境运行的随机下单策略，验证 place/cancel 请求并收集应答 |
 | bin `affinity_validator` | `src/bin/affinity_validator.rs` | 不部署；在要验证的目标裸机上运行 |
 | example `bark_push` / `celestia` | `examples/`：发一条 Bark 推送、Celestia 上报的冒烟测试 | 在 RedmiBook 编译，按需拷贝 |
 
@@ -54,7 +55,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 |---|---|---|
 | `phanes` | 总控：Gnosis 发放 API Key，Celestia 接收进程监控数据和策略延迟报告 | [`phanes.md`](phanes.md) |
 | `market_data_provider` | 连接交易所，标准化行情，经共享内存发布给策略 | [`market_data_provider.md`](market_data_provider.md) |
-| `strategy` | 所有策略共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、订单状态机、`Strategy` trait、策略执行脚手架、本地控制 API 和 Binance 私有回报流 | [`order.md`](order.md)、[`strategy_framework.md`](strategy_framework.md) |
+| `strategy` | 所有策略共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、订单状态机、`Strategy` trait、策略执行脚手架、主线程下单连接、本地控制 API 和 Binance 私有回报流 | [`order.md`](order.md)、[`strategy_framework.md`](strategy_framework.md) |
 | `layline-testing` | 只给测试用的源码检查：模块循环、import 分组、格式串；不是生产依赖 | — |
 | `irminsul` | 世界树：ClickHouse 客户端和配置 | 本文下一节 |
 | `layline` | 地脉：各 crate 共用的代码 | 本文下一节 |
