@@ -5,12 +5,12 @@ use anyhow::Result;
 use strum::IntoEnumIterator;
 
 use super::binance::HttpDepthSnapshots;
-use super::websocket::TungsteniteClient;
 use super::worker::{WorkerHandle, failed_reply, spawn_worker};
 use super::{BinanceConnector, ConnectorContext, OkxConnector};
 use crate::utils::RealClock;
 use layline::affinity::CoreId;
 use layline::types::{Exchange, StrategyName, Topic};
+use layline::websocket::TungsteniteClient;
 
 /// Routes each topic to the worker of its exchange. A worker starts with its first topic and stops with its last.
 pub(crate) struct ExchangeRouter {

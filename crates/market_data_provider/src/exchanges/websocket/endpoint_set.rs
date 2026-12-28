@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::client::WebSocketClient;
-use super::connection::{Heartbeat, WebSocketConnection};
 use layline::backoff::exponential_backoff;
 use layline::types::Topic;
+use layline::websocket::{Heartbeat, WebSocketClient, WebSocketConnection};
 
 /// A venue's websocket endpoint enum.
 pub(crate) trait EndpointId: Copy + Eq + Ord + Display {
@@ -198,7 +197,9 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
         for state in &mut self.endpoints {
             state.topics_by_key.clear();
             state.restore_plan = None;
-            state.connection.close().await;
+            if state.connection.is_connected() {
+                state.connection.close().await;
+            }
         }
     }
 }

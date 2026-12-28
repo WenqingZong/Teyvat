@@ -1,5 +1,6 @@
-//! The TCP socket under the WebSocket, timestamped at the Linux kernel receive point and at the
-//! moment the read returns to userspace.
+//! The TCP socket under the WebSocket. Every read records when the Linux kernel received its last
+//! byte and when `recvmsg` returned the bytes to this process; readers that do not need the
+//! timestamps ignore them.
 
 use std::io;
 use std::mem::size_of;
@@ -13,8 +14,9 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
+use tracing::warn;
 
-use layline::time::get_current_timestamp_nanoseconds;
+use crate::time::get_current_timestamp_nanoseconds;
 
 /// The two timestamps of the most recent socket read: the kernel's software receive time and when
 /// `recvmsg` returned the bytes to this process.
@@ -150,10 +152,17 @@ fn recv_with_timestamp(
         return Ok(());
     }
     let user_space_receive_time_nanoseconds = get_current_timestamp_nanoseconds();
-    let kernel_receive_time_nanoseconds = software_receive_timestamp(
+    let kernel_receive_time_nanoseconds = match software_receive_timestamp(
         &control.bytes[..message.msg_controllen],
-    )
-    .expect("SO_TIMESTAMPING reports a software receive timestamp for every received packet");
+    ) {
+        Some(timestamp) => timestamp,
+        None => {
+            warn!(
+                "missing SO_TIMESTAMPING software receive timestamp; using userspace receive time"
+            );
+            user_space_receive_time_nanoseconds
+        }
+    };
     times.record(
         kernel_receive_time_nanoseconds,
         user_space_receive_time_nanoseconds,
@@ -262,6 +271,9 @@ mod tests {
         let times = Arc::new(TransportTimes::default());
         let mut stream = TimestampedTcpStream::new(client, Arc::clone(&times))
             .expect("Linux enables software receive timestamps");
+        // Allow Linux's asynchronous CONFIG_JUMP_LABEL static key for RX software timestamping to
+        // flip on before sending the loopback packet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         server
             .write_all(b"x")

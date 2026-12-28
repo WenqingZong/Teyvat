@@ -13,5 +13,6 @@
 | [`latency_baseline.md`](latency_baseline.md) | 独立直连 Binance 的 BTC BBO 延迟基准，用来对比 provider 的额外开销 |
 | [`latency_progress.md`](latency_progress.md) | 开发机上的延迟优化记录：测试平台、三阶段结果、限制和下一步 |
 | [`market_data_recorder.md`](market_data_recorder.md) | 行情采集器：K 线和收盘后 10 秒的 orderbook 写 ClickHouse |
+| [`strategy_framework.md`](strategy_framework.md) | 策略执行脚手架：主线程、后台订阅、共享 WebSocket 层和 Binance 私有回报流订阅 |
 
 `overview.md` 里的「公共约定」适用于所有组件；组件文档只写自己的设计，不重复总览和部署步骤。

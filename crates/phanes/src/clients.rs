@@ -89,6 +89,24 @@ pub fn identify<'a>(
     }
 }
 
+/// One reporting process: the client its key belongs to and the process its `Hello` named.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Reporter {
+    pub client: ClientName,
+    pub process_name: String,
+}
+
+/// `Osaka/market_data_provider`, as every log line about the reporter names it.
+impl Display for Reporter {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
+        let Self {
+            client,
+            process_name,
+        } = self;
+        write!(formatter, "{client}/{process_name}")
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -137,23 +155,5 @@ pub(crate) mod tests {
             Err(IdentificationError::UnknownPublicKey),
             identified_name(Service::Celestia, None)
         );
-    }
-}
-
-/// One reporting process: the client its key belongs to and the process its `Hello` named.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Reporter {
-    pub client: ClientName,
-    pub process_name: String,
-}
-
-/// `Osaka/market_data_provider`, as every log line about the reporter names it.
-impl Display for Reporter {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        let Self {
-            client,
-            process_name,
-        } = self;
-        write!(formatter, "{client}/{process_name}")
     }
 }

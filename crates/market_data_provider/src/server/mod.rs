@@ -61,7 +61,7 @@ pub async fn serve(
         .map(|affinity| affinity.exchange_workers.clone())
         .unwrap_or_default();
     let context = ConnectorContext {
-        gnosis_client: GnosisClient::new(config.gnosis_client_config)?,
+        gnosis_client: GnosisClient::new(&config.gnosis_client_config)?,
         notifier: Notifier::new(RELEASE_BUILD, config.bark)?,
         rest_client: rest.clone(),
         background_runtime: Handle::current(),

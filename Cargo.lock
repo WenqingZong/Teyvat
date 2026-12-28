@@ -1939,8 +1939,6 @@ dependencies = [
  "hex",
  "layline",
  "layline-testing",
- "libc",
- "reqwest",
  "rkyv",
  "rust_decimal",
  "secrecy",
@@ -1951,7 +1949,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
- "toml",
  "tracing",
  "ureq",
  "url",
@@ -2702,6 +2699,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtrb"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
+
+[[package]]
 name = "rust_decimal"
 version = "1.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3177,16 +3180,23 @@ name = "strategy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "hex",
+ "hmac",
  "layline",
  "layline-testing",
  "reqwest",
+ "rtrb",
  "rust_decimal",
+ "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-appender",
  "url",
 ]
 
@@ -3320,6 +3330,7 @@ dependencies = [
  "libc",
  "market_data_provider",
  "phanes",
+ "rand 0.10.4",
  "rust_decimal",
  "secrecy",
  "serde",
