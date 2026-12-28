@@ -18,7 +18,7 @@ use layline::logging::init_tracing;
 use layline::types::{MarketData, Topic};
 use strategy::MarketDataConsumer;
 use strategy::config::StrategyConfig;
-use strategy::framework::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 
 /// How many market data snapshots may wait for the printer; a burst beyond that is dropped and
 /// counted, so a slow printer can never slow the polling thread.
@@ -215,7 +215,7 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     let bench = LatencyBench::new(reporting_interval, &runtime.handle(), sample_sender_option);
     let snapshots = DataSnapshots::new(&runtime.handle(), data_print_mode);
     let mut consumer = LatencyConsumer { bench, snapshots };
-    framework::run_consumer(&strategy_config, &mut consumer, runtime)
+    launch::run_consumer(&strategy_config, &mut consumer, runtime)
 }
 
 #[cfg(test)]

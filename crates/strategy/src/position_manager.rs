@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use rust_decimal::Decimal;
 use tracing::info;
 
+use crate::protocol::PositionUpdate;
 use layline::types::{Currency, Exchange, Instrument};
 
 /// A spot currency balance with free and locked quantities.
@@ -10,23 +11,6 @@ use layline::types::{Currency, Exchange, Instrument};
 pub struct SpotBalance {
     pub available: Decimal,
     pub locked: Decimal,
-}
-
-/// One normalized position or balance update from an exchange.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PositionUpdate {
-    /// A perpetual or futures position; short positions have a negative size.
-    Perpetual {
-        instrument: Instrument,
-        size: Decimal,
-    },
-    /// A spot balance; spot has no per-instrument position.
-    Balance {
-        exchange: Exchange,
-        currency: Currency,
-        available: Decimal,
-        locked: Decimal,
-    },
 }
 
 /// Owns the latest positions and balances of one strategy on Hot Core 1.

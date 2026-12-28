@@ -4,8 +4,6 @@
 //! directly: market data arrives through [`MarketDataSource`] and execution events arrive through
 //! lock-free SPSC rings, keeping the steady-state hot loop 100% userspace and 100% unit-testable.
 
-// AI TODO: 我对文件内容, 逻辑实现没有异议, 但是文件名我不喜欢, 当前我们有engine.rs和framework.rs, 这两个读起来几乎是一样的, 我建议
-// 把engine.rs改名成hot cores.rs, framework.rs改名成launch.rs
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -265,8 +263,7 @@ mod tests {
         ClientOrderId, DesiredState, ExchangeReport, Order, OrderStatus, OrderType,
     };
     use crate::order_manager::{OrderEvent, OrderEventKind};
-    use crate::position_manager::PositionUpdate;
-    use crate::protocol::{OrderCommand, OrderUpdate, VenueMarketKey};
+    use crate::protocol::{OrderCommand, OrderUpdate, PositionUpdate, VenueMarketKey};
     use crate::spsc::spsc_channel;
     use layline::testing::{MockClock, test_bbo, test_instrument};
     use layline::types::{Currency, Exchange, Instrument, InstrumentRule, Side, UnderlyingType};

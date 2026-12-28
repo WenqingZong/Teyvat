@@ -12,21 +12,23 @@ mod signing;
 mod user_data;
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use anyhow::Result;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use super::BinanceKeyProvider;
 use crate::protocol::{ExecutionEvent, OrderCommand};
 pub(crate) use endpoint::CONNECTED_APIS;
 use layline::backoff::exponential_backoff;
 use layline::gnosis::binance::BinanceApiKey;
+use layline::gnosis::client::GnosisClient;
 use layline::time::RealClock;
 use layline::types::UnderlyingType;
 use layline::websocket::{Heartbeat, Keepalive, TungsteniteClient};
@@ -34,8 +36,19 @@ use listen_key::HttpListenKeySource;
 pub(crate) use order_entry::BinanceOrderEntry;
 use user_data::{FuturesUserDataStream, SpotUserDataStream};
 
-const KEY_FETCH_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
-const KEY_FETCH_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Abstraction over Phanes Gnosis key retrieval so Core 2 startup is testable without HTTP/Noise.
+pub(crate) trait BinanceKeyProvider: Send + Sync + 'static {
+    fn fetch_binance_key(&self, demo: bool) -> impl Future<Output = Result<BinanceApiKey>> + Send;
+}
+
+impl BinanceKeyProvider for GnosisClient {
+    async fn fetch_binance_key(&self, demo: bool) -> Result<BinanceApiKey> {
+        self.fetch(demo).await
+    }
+}
+
+pub(super) const RECONNECT_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+pub(super) const RECONNECT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 // Binance's Spot WebSocket API documents regular WebSocket ping frames as a valid connectivity
 // check and sends its own ping every 20 seconds:
@@ -52,7 +65,6 @@ pub(super) const HEARTBEAT: Heartbeat = Heartbeat {
 
 /// Fetches the Binance trading Gnosis from Phanes, retrying with exponential backoff if Phanes is
 /// temporarily unreachable at startup.
-// AI TODO: 这里应该改名成 fetch binance key from phanes with retry
 pub(crate) async fn fetch_binance_key_with_retry(
     key_provider: &impl BinanceKeyProvider,
     demo: bool,
@@ -68,8 +80,8 @@ pub(crate) async fn fetch_binance_key_with_retry(
                 attempts = attempts.saturating_add(1);
                 let delay = exponential_backoff(
                     attempts,
-                    KEY_FETCH_FIRST_RETRY_DELAY,
-                    KEY_FETCH_MAX_RETRY_DELAY,
+                    RECONNECT_FIRST_RETRY_DELAY,
+                    RECONNECT_MAX_RETRY_DELAY,
                 );
                 warn!("failed to fetch Binance trading gnosis, retrying in {delay:?}: {error:#}");
                 sleep(delay).await;
@@ -85,7 +97,6 @@ pub(crate) fn spawn_user_data_streams(
     demo: bool,
     api_key: &BinanceApiKey,
     housekeeping_runtime: &Handle,
-    // AI TODO: 这里换成返回HashSet<JoinHandle>会不会更好? Vec隐含着返回值要有序的语义, 但是对这个任务而言, 返回值并不需要有序吧?
 ) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
     for underlying_type in underlying_types {

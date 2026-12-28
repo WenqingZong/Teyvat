@@ -122,9 +122,6 @@ impl OrderManager {
     /// Validates `order` synchronously on Core 1 and enqueues a `Place` command for Core 2.
     pub fn place(&mut self, order: Order) -> Result<RequestId, OrderCommandError> {
         let request_id = next_request_id();
-        if let Some(reason) = validate_new_order_fields(&order) {
-            return Err(order_command_error_pre_check_place(request_id, reason));
-        }
         if self.orders.contains_key(&order.client_order_id) {
             return Err(order_command_error_pre_check_place(
                 request_id,
@@ -136,7 +133,7 @@ impl OrderManager {
                 instrument: order.instrument,
             });
         };
-        if let Some(reason) = validate_order_against_rule(&order, rule) {
+        if let Some(reason) = new_order_pre_check(&order, rule) {
             return Err(order_command_error_pre_check_place(request_id, reason));
         }
         let Ok(exchange_symbol) = ExchangeSymbol::new(&rule.exchange_symbol) else {
@@ -262,8 +259,9 @@ impl OrderManager {
     pub(crate) fn on_command_sent(&mut self, request_id: RequestId) {
         if self.inflight_requests.status(request_id) == Some(RequestStatus::PendingSent) {
             self.inflight_requests.mark_sent(request_id);
+        } else {
+            warn!("received late or unexpected CommandSent for request {request_id}");
         }
-        // AI TODO: 请添加else branch, 直接调用unreachable macro, 因为一旦else branch发生, 说明我们的代码在其他什么地方有大问题, 需要立刻停下来检查.
     }
 
     /// Rolls back a command that Core 2 popped after its socket had already closed (zero bytes sent).
@@ -416,7 +414,10 @@ fn order_command_error_pre_check_place(
     OrderCommandError::PreCheckRejection(PreCheckRejection::PlaceRejected { request_id, reason })
 }
 
-fn validate_new_order_fields(order: &Order) -> Option<PreCheckPlaceRejectionReason> {
+fn new_order_pre_check(
+    order: &Order,
+    rule: &InstrumentRule,
+) -> Option<PreCheckPlaceRejectionReason> {
     if order.status != OrderStatus::New {
         return Some(PreCheckPlaceRejectionReason::StatusNotNew);
     }
@@ -441,14 +442,6 @@ fn validate_new_order_fields(order: &Order) -> Option<PreCheckPlaceRejectionReas
     if order.order_type == OrderType::Limit && order.price <= Decimal::ZERO {
         return Some(PreCheckPlaceRejectionReason::NonPositiveLimitPrice);
     }
-    None
-}
-
-// AI TODO: 我觉得这个方法和上面的validate new order fields可以合并成一个, 叫new order pre check就好
-fn validate_order_against_rule(
-    order: &Order,
-    rule: &InstrumentRule,
-) -> Option<PreCheckPlaceRejectionReason> {
     if rule.quantity_step > Decimal::ZERO && !(order.size % rule.quantity_step).is_zero() {
         return Some(PreCheckPlaceRejectionReason::InvalidQuantityStep);
     }

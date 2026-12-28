@@ -24,8 +24,8 @@ use layline::time::NANOSECONDS_PER_SECOND;
 use layline::types::{Instrument, Kline, MarketData, MarketDataType, OrderBook};
 use strategy::MarketDataConsumer;
 use strategy::config::StrategyConfig;
-use strategy::framework::{self, StrategyNonHotPathRuntime, install_panic_hook};
 use strategy::kline_history::{KlineHistories, KlineHistoryClient};
+use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 
 /// Every completed live k line opens an order book window of this many seconds after its close.
 const ORDER_BOOK_WINDOW_NANOSECONDS: u64 = 10 * NANOSECONDS_PER_SECOND;
@@ -113,7 +113,7 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         kline_history_receiver,
         kline_history_fetch_option,
     };
-    framework::run_consumer(&strategy_config, &mut consumer, runtime)
+    launch::run_consumer(&strategy_config, &mut consumer, runtime)
 }
 
 struct Recorder {

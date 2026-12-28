@@ -13,7 +13,7 @@ use layline::logging::init_tracing;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{Exchange, Instrument, InstrumentRule, MarketData, Side, UnderlyingType};
 use strategy::config::StrategyConfig;
-use strategy::framework::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 use strategy::order::{ClientOrderId, DesiredState, Order, OrderStatus, OrderType};
 use strategy::order_manager::OrderManager;
 use strategy::{ExecutionContext, Strategy};
@@ -265,7 +265,7 @@ fn main() -> ExitCode {
         }
     };
     let mut strategy = RandomStrategy::default();
-    match framework::run_trading(&config, &mut strategy, runtime) {
+    match launch::run_trading(&config, &mut strategy, runtime) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!("fatal: {error:#}");
@@ -284,7 +284,7 @@ mod tests {
     use super::*;
     use layline::testing::{MockClock, test_bbo, test_instrument, test_trade};
     use layline::types::{Currency, InstrumentRules};
-    use strategy::engine::{MarketDataSource, TradingCore};
+    use strategy::poller_hot_core::{MarketDataSource, TradingCore};
     use strategy::position_manager::PositionManager;
     use strategy::protocol::{ExecutionEvent, VenueMarketKey};
     use strategy::spsc::spsc_channel;

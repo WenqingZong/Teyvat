@@ -14,6 +14,7 @@ use super::endpoint::{
 };
 use super::listen_key::ListenKeySource;
 use super::signing::{SPOT_SUBSCRIBE_METHOD, SPOT_SUBSCRIBE_REQUEST_ID, spot_subscribe_request};
+use super::{RECONNECT_FIRST_RETRY_DELAY, RECONNECT_MAX_RETRY_DELAY};
 use layline::backoff::exponential_backoff;
 use layline::gnosis::binance::BinanceApiKey;
 use layline::http::REQUEST_TIMEOUT;
@@ -22,8 +23,6 @@ use layline::websocket::{
     Heartbeat, Message, WebSocketClient, WebSocketConnection, WebSocketTarget,
 };
 
-const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const LISTEN_KEY_RENEWAL_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 fn spot_ws_api_url(demo: bool) -> &'static str {
@@ -129,7 +128,9 @@ where
                         info!("received Binance spot user data binary message: {byte_count} bytes");
                     }
                     _ => {
-                        // AI TODO: 同理, 这里应该添加unreachable macro, 因为其他的类型按理说应该已经被layline中的websocket处理过了.
+                        unreachable!(
+                            "WebSocketConnection::next_message returns only Text or Binary frames"
+                        );
                     }
                 },
                 Err(error) => return error,
@@ -139,28 +140,32 @@ where
 
     /// Connects (retrying on startup failures) and maintains the stream across disconnections.
     pub(super) async fn run(mut self) {
-        self.connect_with_retry(0).await;
+        self.connect_with_retry(true).await;
         loop {
             let error = self.read_until_lost().await;
             warn!("Binance spot user data stream disconnected: {error:#}; reconnecting");
-            self.connect_with_retry(1).await;
+            self.connect_with_retry(false).await;
         }
     }
 
-    async fn connect_with_retry(&mut self, initial_attempts: u32) {
-        // AI TODO: 这里的initial attempts也改成bool吧
-        let mut attempts = initial_attempts;
-        if attempts == 0 {
+    async fn connect_with_retry(&mut self, is_initial: bool) {
+        let mut attempts = if is_initial {
             match self.connect().await {
                 Ok(()) => return,
                 Err(error) => {
                     warn!("initial Binance spot user data connect failed: {error:#}");
-                    attempts = 1;
+                    1
                 }
             }
-        }
+        } else {
+            1
+        };
         loop {
-            let delay = exponential_backoff(attempts, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
+            let delay = exponential_backoff(
+                attempts,
+                RECONNECT_FIRST_RETRY_DELAY,
+                RECONNECT_MAX_RETRY_DELAY,
+            );
             info!("reconnecting Binance spot user data stream (attempt {attempts}) in {delay:?}");
             sleep(delay).await;
             match self.connect().await {
@@ -240,7 +245,9 @@ where
                         );
                     }
                     _ => {
-                        // AI TODO: 同理, 添加unreachable macro的调用
+                        unreachable!(
+                            "WebSocketConnection::next_message returns only Text or Binary frames"
+                        );
                     }
                 },
                 Some(Err(error)) => return Err(error),
@@ -251,19 +258,24 @@ where
         }
     }
 
-    async fn connect_with_retry(&mut self, initial_attempts: u32) {
-        let mut attempts = initial_attempts;
-        if attempts == 0 {
+    async fn connect_with_retry(&mut self, is_initial: bool) {
+        let mut attempts = if is_initial {
             match self.connect().await {
                 Ok(()) => return,
                 Err(error) => {
                     warn!("initial Binance futures user data connect failed: {error:#}");
-                    attempts = 1;
+                    1
                 }
             }
-        }
+        } else {
+            1
+        };
         loop {
-            let delay = exponential_backoff(attempts, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
+            let delay = exponential_backoff(
+                attempts,
+                RECONNECT_FIRST_RETRY_DELAY,
+                RECONNECT_MAX_RETRY_DELAY,
+            );
             info!(
                 "reconnecting Binance futures user data stream (attempt {attempts}) in {delay:?}"
             );
@@ -283,7 +295,7 @@ where
 
     /// Connects (retrying on startup failures) and maintains the stream across disconnections.
     pub(super) async fn run(mut self) {
-        self.connect_with_retry(0).await;
+        self.connect_with_retry(true).await;
         loop {
             let mut renewal = interval(LISTEN_KEY_RENEWAL_INTERVAL);
             renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -291,7 +303,7 @@ where
             if let Err(error) = self.read_or_renew(&mut renewal).await {
                 warn!("Binance futures user data stream disconnected: {error:#}; reconnecting");
             }
-            self.connect_with_retry(1).await;
+            self.connect_with_retry(false).await;
         }
     }
 }

@@ -1,13 +1,13 @@
 use std::num::NonZeroU64;
 
 use crate::order_manager::{OrderEvent, OrderManager};
-use crate::position_manager::{PositionManager, PositionUpdate};
+use crate::position_manager::PositionManager;
+use crate::protocol::PositionUpdate;
 use layline::types::MarketData;
 
 /// Read-only market data consumer interface (`latency_analyzer`, `market_data_recorder`).
 ///
 /// Runs on Hot Core 1 without trading credentials, order manager or private venue streams.
-// AI TODO: 这里我没有看懂为什么需要额外定义MDConsumer trait, 直接复用Strategy trait不可以吗? 不操作order manager和position manager不就行了?
 pub trait MarketDataConsumer {
     /// Invoked once on the polling thread right before the ring polling loop begins.
     fn on_start(&mut self) {}

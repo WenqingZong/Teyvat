@@ -10,7 +10,7 @@ use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::logging::init_tracing;
 use layline::types::{MarketData, Topic};
 use strategy::config::StrategyConfig;
-use strategy::framework::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 use strategy::{ExecutionContext, Strategy};
 
 #[derive(Parser)]
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
         }
     };
     let mut strategy = ScaffoldStrategy::default();
-    match framework::run_trading(&config, &mut strategy, runtime) {
+    match launch::run_trading(&config, &mut strategy, runtime) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!("fatal: {error:#}");

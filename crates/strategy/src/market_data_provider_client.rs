@@ -1,7 +1,6 @@
 //! The strategy's side of the provider's HTTP API: subscribe once, then keep the lease by
 //! resubscribing periodically. Both run on the strategy's background runtime.
 
-// AI TODO: 这整个文件应该改名叫market data provider client.
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Duration;

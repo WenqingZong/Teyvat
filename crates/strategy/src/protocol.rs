@@ -11,8 +11,7 @@ use std::str::from_utf8;
 use rust_decimal::Decimal;
 
 use crate::order::{ClientOrderId, ExchangeReport, OrderId, OrderType, RequestId};
-use crate::position_manager::PositionUpdate;
-use layline::types::{Exchange, Instrument, Side, UnderlyingType};
+use layline::types::{Currency, Exchange, Instrument, Side, UnderlyingType};
 
 /// Maximum length of a venue-native instrument symbol (for example `ZHONGJIUSDT` or
 /// `BTC-USDT-SWAP`).
@@ -153,6 +152,23 @@ pub struct OrderUpdate {
     pub exchange_report: ExchangeReport,
 }
 
+/// One normalized position or balance update from an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionUpdate {
+    /// A perpetual or futures position; short positions have a negative size.
+    Perpetual {
+        instrument: Instrument,
+        size: Decimal,
+    },
+    /// A spot balance; spot has no per-instrument position.
+    Balance {
+        exchange: Exchange,
+        currency: Currency,
+        available: Decimal,
+        locked: Decimal,
+    },
+}
+
 /// Inbound event sent from Hot Core 2 (`ExecutionWorker`) back to Hot Core 1 (`TradingCore`).
 ///
 /// Using a single SPSC event ring preserves strict FIFO causal ordering across connection status
@@ -174,7 +190,6 @@ pub enum ExecutionEvent {
         request_id: RequestId,
     },
     Order(OrderUpdate),
-    // AI TODO: PositionUpdate的定义也放在这个文件里吧
     Position(PositionUpdate),
 }
 

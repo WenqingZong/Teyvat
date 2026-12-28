@@ -5,6 +5,7 @@
 
 use std::fmt::Write;
 use std::num::NonZeroU64;
+use std::str::from_utf8;
 
 use anyhow::Result;
 use hmac::{Hmac, KeyInit, Mac};
@@ -20,6 +21,7 @@ use layline::types::{Side, UnderlyingType};
 const RECV_WINDOW_MILLISECONDS: u64 = 5_000;
 pub(super) const SPOT_SUBSCRIBE_METHOD: &str = "userDataStream.subscribe.signature";
 pub(super) const SPOT_SUBSCRIBE_REQUEST_ID: &str = "1";
+const QUERY_BUFFER_CAPACITY: usize = 384;
 const WIRE_BUFFER_CAPACITY: usize = 512;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -58,7 +60,7 @@ pub(super) fn encode_place_request(
     let client_order_id = command.client_order_id.as_str();
     let price = command.price;
     let quantity = command.size;
-    // AI TODO: 这个 include reduce only是什么意思? SPOT就不能有reduce only的订单吗?
+    // Only USDⓈ-M perpetual/futures support `reduceOnly`; Binance's spot WS API rejects it.
     let include_reduce_only = command.reduce_only
         && command.venue_market_key.underlying_type == UnderlyingType::Perpetual;
     let side = side_str(command.side);
@@ -69,8 +71,9 @@ pub(super) fn encode_place_request(
     // Parameters MUST appear in exact ASCII key order for Binance's WebSocket API signature:
     // apiKey, newClientOrderId, [price], quantity, recvWindow, [reduceOnly], side, symbol,
     // [timeInForce], timestamp, type.
-    // AI TODO: 请确认256长度足够, 我有点担心太短了
-    let mut query = String::with_capacity(256);
+    // Worst-case length (64-char apiKey + 36-char clientOrderId + 32-char symbol + decimals) is
+    // ~305 bytes; 384 avoids reallocations.
+    let mut query = String::with_capacity(QUERY_BUFFER_CAPACITY);
     write!(
         &mut query,
         "apiKey={api_key_str}&newClientOrderId={client_order_id}"
@@ -205,8 +208,7 @@ struct HexSignature([u8; 64]);
 
 impl HexSignature {
     fn as_str(&self) -> &str {
-        // AI TODO: 在文件开头import std str, 在这里只写str from utf8
-        std::str::from_utf8(&self.0).expect("hex encoding produces ASCII bytes")
+        from_utf8(&self.0).expect("hex encoding produces ASCII bytes")
     }
 }
 

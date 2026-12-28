@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use anyhow::Result;
 use secrecy::SecretString;
@@ -14,23 +13,19 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use super::HEARTBEAT;
 use super::endpoint::{
     FUTURES_WS_API_DEMO, FUTURES_WS_API_LIVE, SPOT_WS_API_DEMO, SPOT_WS_API_LIVE,
 };
 use super::signing::{
     encode_cancel_request, encode_place_request, log_sent_cancel, log_sent_place,
 };
+use super::{HEARTBEAT, RECONNECT_FIRST_RETRY_DELAY, RECONNECT_MAX_RETRY_DELAY};
 use crate::protocol::{ExecutionEvent, OrderCommand, VenueMarketKey};
 use layline::backoff::exponential_backoff;
 use layline::gnosis::binance::BinanceApiKey;
 use layline::time::Clock;
 use layline::types::{Exchange, UnderlyingType};
 use layline::websocket::{Message, WebSocketClient, WebSocketConnection, WebSocketTarget};
-
-// AI TODO: 我已经看到好几次类似的定义了, 我们真的有必要每一个文件都写一次这两个HardCode的值? 真的不能拥有一个更加统一的定义吗?
-const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 pub(super) fn order_entry_url(underlying_type: UnderlyingType, demo: bool) -> &'static str {
     match (underlying_type, demo) {
@@ -126,8 +121,7 @@ where
         let mut is_initial = true;
         loop {
             if !self
-                // AI TODO: 这里initial attempts的处理非常不好, 从调用方的视角看, 这就是个bool, 那直接传initial不就好了? 干嘛弄的这么麻烦?
-                .connect_until_ready(if is_initial { 0 } else { 1 }, &mut commands, &emit_event)
+                .connect_until_ready(is_initial, &mut commands, &emit_event)
                 .await
             {
                 return;
@@ -155,26 +149,31 @@ where
     /// Returns `true` when connected, or `false` if the command channel closed (worker shutdown).
     async fn connect_until_ready(
         &mut self,
-        initial_attempts: u32,
+        is_initial: bool,
         commands: &mut UnboundedReceiver<OrderCommand>,
         emit_event: &impl Fn(ExecutionEvent),
     ) -> bool {
         let underlying_type = self.underlying_type;
-        let mut attempts = initial_attempts;
-        if attempts == 0 {
+        let mut attempts = if is_initial {
             match self.connect().await {
                 Ok(()) => return true,
                 Err(error) => {
                     warn!(
                         "initial Binance {underlying_type:?} order entry connect failed: {error:#}"
                     );
-                    attempts = 1;
+                    1
                 }
             }
-        }
+        } else {
+            1
+        };
         loop {
             drain_unsent_commands(commands, emit_event);
-            let delay = exponential_backoff(attempts, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
+            let delay = exponential_backoff(
+                attempts,
+                RECONNECT_FIRST_RETRY_DELAY,
+                RECONNECT_MAX_RETRY_DELAY,
+            );
             info!(
                 "reconnecting Binance {underlying_type:?} order entry (attempt {attempts}) in {delay:?}"
             );
@@ -243,7 +242,9 @@ where
                                 );
                             }
                             _ => {
-                                // AI TODO: 这里应该添加unreachable macro, 应为其他类型的消息按理说, 已经被layline中的websocket实现处理过了.
+                                unreachable!(
+                                    "WebSocketConnection::next_message returns only Text or Binary frames"
+                                );
                             }
                         },
                         Err(error) => {
@@ -261,7 +262,6 @@ fn drain_unsent_commands(
     commands: &mut UnboundedReceiver<OrderCommand>,
     emit_event: &impl Fn(ExecutionEvent),
 ) {
-    // AI TODO: 这里用recv many会不会更好? 节省每次调用try recv的开销
     while let Ok(command) = commands.try_recv() {
         emit_event(ExecutionEvent::CommandNotSent {
             request_id: command.request_id(),
@@ -273,6 +273,7 @@ fn drain_unsent_commands(
 mod tests {
     use std::num::NonZeroU64;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use rust_decimal::dec;
     use serde_json::{Value, from_str};

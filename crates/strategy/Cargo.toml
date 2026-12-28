@@ -12,6 +12,7 @@ hex.workspace = true
 hmac.workspace = true
 layline.workspace = true
 reqwest.workspace = true
+rtrb.workspace = true
 rust_decimal.workspace = true
 secrecy.workspace = true
 serde.workspace = true

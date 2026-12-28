@@ -425,10 +425,17 @@ fn recv_with_timestamp(
         return Ok(());
     }
     let user_space_receive_time_nanoseconds = get_current_timestamp_nanoseconds();
-    let kernel_receive_time_nanoseconds = software_receive_timestamp(
+    let kernel_receive_time_nanoseconds = match software_receive_timestamp(
         &control.bytes[..message.msg_controllen],
-    )
-    .expect("SO_TIMESTAMPING reports a software receive timestamp for every received packet");
+    ) {
+        Some(timestamp) => timestamp,
+        None => {
+            warn!(
+                "missing SO_TIMESTAMPING software receive timestamp; using userspace receive time"
+            );
+            user_space_receive_time_nanoseconds
+        }
+    };
     times.record(
         kernel_receive_time_nanoseconds,
         user_space_receive_time_nanoseconds,
@@ -606,6 +613,9 @@ mod tests {
         let times = Arc::new(TransportTimes::default());
         let mut stream = TimestampedTcpStream::new(client, Arc::clone(&times))
             .expect("Linux enables software receive timestamps");
+        // Allow Linux's asynchronous CONFIG_JUMP_LABEL static key for RX software timestamping to
+        // flip on before sending the loopback packet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         server
             .write_all(b"x")

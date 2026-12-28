@@ -1,7 +1,7 @@
 //! Process lifecycle and bootstrap for read-only market data consumers (`run_consumer`) and
 //! two-hot-core trading strategies (`run_trading`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::panic::set_hook;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,11 +15,11 @@ use tokio::sync::watch;
 use tracing::{error, info};
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::client::ProviderSession;
 use crate::config::StrategyConfig;
-use crate::engine::{ConsumerCore, TradingCore};
 use crate::exchanges::{ExecutionWorkerInit, connected_apis_for, spawn_execution_worker};
+use crate::market_data_provider_client::ProviderSession;
 use crate::order_manager::OrderManager;
+use crate::poller_hot_core::{ConsumerCore, TradingCore};
 use crate::position_manager::PositionManager;
 use crate::protocol::VenueMarketKey;
 use crate::server;
@@ -85,7 +85,7 @@ impl StrategyNonHotPathRuntime {
     /// process monitoring and the Celestia reporter. When SIGINT/SIGTERM stops the reporter,
     /// `shutdown_flag` is set so Hot Core 1 exits its loop cleanly.
     pub fn start(config: &StrategyConfig) -> Result<Self> {
-        config.apply_affinity()?;
+        config.validate_and_apply_housekeeping_affinity()?;
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(NON_HOT_PATH_WORKER_THREADS)
             .thread_name(NON_HOT_PATH_THREAD_NAME)
@@ -278,8 +278,7 @@ fn configured_markets(topics: &HashSet<Topic>) -> HashSet<VenueMarketKey> {
 }
 
 /// Every exchange appearing in the configured topics.
-// AI TODO: 这里为什么要返回BTreeMap? 我没想到任何理由需要保持有序, 改成HashMap吧
-fn configured_exchanges(topics: &HashSet<Topic>) -> BTreeSet<Exchange> {
+fn configured_exchanges(topics: &HashSet<Topic>) -> HashSet<Exchange> {
     topics
         .iter()
         .map(|topic| topic.instrument.exchange)
@@ -388,7 +387,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            BTreeSet::from([Exchange::Binance, Exchange::Okx]),
+            HashSet::from([Exchange::Binance, Exchange::Okx]),
             configured_exchanges(&topics)
         );
         assert_eq!(

@@ -2699,6 +2699,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtrb"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
+
+[[package]]
 name = "rust_decimal"
 version = "1.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3180,6 +3186,7 @@ dependencies = [
  "layline",
  "layline-testing",
  "reqwest",
+ "rtrb",
  "rust_decimal",
  "secrecy",
  "serde",

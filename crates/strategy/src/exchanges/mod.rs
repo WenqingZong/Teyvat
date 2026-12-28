@@ -9,8 +9,7 @@
 pub(crate) mod binance;
 mod okx;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::future::Future;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
@@ -24,27 +23,14 @@ use tracing::{info, warn};
 
 use crate::protocol::{ExecutionEvent, OrderCommand, VenueMarketKey};
 use crate::spsc::{SpscReceiver, SpscSender};
+use binance::BinanceKeyProvider;
 use layline::affinity::{CoreId, pin_current_thread};
-use layline::gnosis::binance::BinanceApiKey;
-use layline::gnosis::client::GnosisClient;
 use layline::provider_api::ConnectedApis;
 use layline::types::Exchange;
 
 const EXECUTION_THREAD_NAME: &str = "execution";
 const BUSY_POLL_EVENT_INTERVAL: u32 = 1;
 const COMMAND_DRAIN_BATCH_LIMIT: usize = 64;
-
-// AI TODO: 这份mod.rs代码理应是交易所无关的, 所以这个trait和它的实现应该放入binance目录, 而不是留在这里.
-/// Abstraction over Phanes Gnosis key retrieval so Core 2 startup is testable without HTTP/Noise.
-pub(crate) trait BinanceKeyProvider: Send + Sync + 'static {
-    fn fetch_binance_key(&self, demo: bool) -> impl Future<Output = Result<BinanceApiKey>> + Send;
-}
-
-impl BinanceKeyProvider for GnosisClient {
-    async fn fetch_binance_key(&self, demo: bool) -> Result<BinanceApiKey> {
-        self.fetch(demo).await
-    }
-}
 
 /// Handle held by Hot Core 1 / framework bootstrap to stop and join Hot Core 2 cleanly on exit.
 pub(crate) struct ExecutionWorkerHandle {
@@ -316,7 +302,7 @@ async fn wait_for_shutdown(shutdown_receiver: &mut watch::Receiver<bool>) {
 }
 
 /// The venue APIs contacted by a trading strategy whose topics span `exchanges`.
-pub(crate) fn connected_apis_for(exchanges: &BTreeSet<Exchange>) -> ConnectedApis {
+pub(crate) fn connected_apis_for(exchanges: &HashSet<Exchange>) -> ConnectedApis {
     let mut apis = ConnectedApis::new();
     for exchange in exchanges {
         match exchange {
@@ -410,6 +396,8 @@ mod tests {
 
     #[tokio::test]
     async fn unpinned_execution_worker_spawns_processes_commands_and_shuts_down_cleanly() {
+        use layline::gnosis::binance::BinanceApiKey;
+
         struct UnusedKeyProvider;
         impl BinanceKeyProvider for UnusedKeyProvider {
             async fn fetch_binance_key(&self, _demo: bool) -> Result<BinanceApiKey> {
@@ -463,16 +451,18 @@ mod tests {
 
     #[test]
     fn connected_apis_include_only_requested_exchanges() {
-        let binance_only = connected_apis_for(&BTreeSet::from([Exchange::Binance]));
+        let binance_only = connected_apis_for(&HashSet::from([Exchange::Binance]));
         assert!(binance_only.contains_key(&Exchange::Binance));
         assert!(!binance_only.contains_key(&Exchange::Okx));
 
-        let both = connected_apis_for(&BTreeSet::from([Exchange::Binance, Exchange::Okx]));
+        let both = connected_apis_for(&HashSet::from([Exchange::Binance, Exchange::Okx]));
         assert_eq!(2, both.len());
     }
 
     #[tokio::test]
     async fn busy_poll_command_ring_and_binance_shutdown_during_key_fetch_exit_cleanly() {
+        use layline::gnosis::binance::BinanceApiKey;
+
         struct PendingKeyProvider;
         impl BinanceKeyProvider for PendingKeyProvider {
             async fn fetch_binance_key(&self, _demo: bool) -> Result<BinanceApiKey> {

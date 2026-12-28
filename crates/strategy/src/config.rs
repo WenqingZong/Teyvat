@@ -148,9 +148,7 @@ impl StrategyConfig {
     /// Validates the configured affinity against this host and confines all existing threads to
     /// its housekeeping set. Once the background runtime has been created, the caller narrows the
     /// hot threads to [`StrategyConfig::poller_cpu`] and [`StrategyConfig::execution_cpu`].
-    // AI TODO: 如果这个方法只检查并应用housekeeping affinity的话, 就不应该叫apply affinity, 太有迷惑性了, 应该叫
-    // validate and apply housekeeping affinity
-    pub fn apply_affinity(&self) -> Result<()> {
+    pub fn validate_and_apply_housekeeping_affinity(&self) -> Result<()> {
         let Some(affinity) = &self.affinity else {
             return Ok(());
         };
@@ -314,7 +312,7 @@ ETH-USDC-PERP = ["TRADE"]
         assert_eq!(Some(1), config.poller_cpu().map(|cpu| cpu.id));
         assert_eq!(Some(2), config.execution_cpu().map(|cpu| cpu.id));
         config
-            .apply_affinity()
+            .validate_and_apply_housekeeping_affinity()
             .expect_err("non-existent NUMA node is refused before moving any thread");
         let affinity = config.affinity.expect("the affinity table is parsed");
         assert_eq!(9999, affinity.numa_node);
@@ -337,7 +335,7 @@ ETH-USDC-PERP = ["TRADE"]
         );
         let unpinned = load(MINIMAL_CONSUMER_CONFIG).expect("unpinned config parses");
         unpinned
-            .apply_affinity()
+            .validate_and_apply_housekeeping_affinity()
             .expect("no affinity table is a no-op");
     }
 
