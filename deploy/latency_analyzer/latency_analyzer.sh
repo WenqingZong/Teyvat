@@ -2,8 +2,7 @@
 # Deploy / redeploy / remove the latency analyzer on the trading host, beside the market data provider.
 #
 #   deploy/latency_analyzer/latency_analyzer.sh install      build and (re)deploy; keeps the existing config,
-#                                                        but copies [gnosis_client] and [celestia_client]
-#                                                        from the provider's again
+#                                                        but copies [celestia_client] from the provider's again
 #   deploy/latency_analyzer/latency_analyzer.sh uninstall    remove everything the strategy put on this machine
 #   deploy/latency_analyzer/latency_analyzer.sh reinstall    uninstall, then install (config back to the example)
 #
@@ -29,15 +28,14 @@ install_service() {
     check_running
 }
 
-# Replaces the header and the `key = value` lines of the strategy config's [gnosis_client] and
-# [celestia_client] tables with the provider's; comments and blank lines stay where they are. Done on
-# every install, so the strategy picks up the keys of a reinstalled provider. The keys only pass
-# through bash builtins and variables, never a command line or another file.
+# Replaces the header and the `key = value` lines of the strategy config's [celestia_client] table
+# with the provider's; comments and blank lines stay where they are. Done on every install, so the
+# consumer picks up the key of a reinstalled provider.
 copy_client_tables() {
     [[ -f $PROVIDER_CONFIG_FILE ]] \
         || die "install the market data provider first: $PROVIDER_CONFIG_FILE holds this machine's client keys"
     local table provider_table line in_table strategy_lines=()
-    for table in gnosis_client celestia_client; do
+    for table in celestia_client; do
         provider_table=$(print_toml_table "$table" <"$PROVIDER_CONFIG_FILE")
         [[ -n $provider_table ]] || die "$PROVIDER_CONFIG_FILE has no [$table] table"
         [[ $provider_table != *"<"* ]] || die "fill in [$table] of $PROVIDER_CONFIG_FILE first"

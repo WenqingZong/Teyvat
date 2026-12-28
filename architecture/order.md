@@ -12,8 +12,8 @@
 三个 ID 类型都定义在 `order.rs`：
 
 - `OrderId = String`：交易所分配的订单号。只有交易所接受订单之后才有值，`Order.order_id` 因此是 `Option<OrderId>`。
-- `ClientOrderId = String`：我们系统内部的订单号，创建订单时就有，始终存在。
-- `RequestId = NonZeroU64`：本地请求号，`OrderManager` 在发送请求时用纳秒时间戳生成。没有自增计数器，也没有 last request id；请求结束即删除。
+- `ClientOrderId`：最多 36 个 ASCII 字符（字母、数字、`-`、`_`）的定长栈内联标识，实现 `Copy`、零堆分配，可直接从纳秒时间戳在栈上格式化（`ClientOrderId::from_nanoseconds`）。创建订单时就有，始终存在。
+- `RequestId = NonZeroU64`：本地请求号，`OrderManager` 在创建请求时用纳秒时间戳生成。没有自增计数器，也没有 last request id；请求结束即删除。
 
 请求表用 `ClientOrderId` 关联订单，而不是 `OrderId`；交易所回报只携带客户端订单号时不需要先知道交易所订单号。
 
@@ -88,7 +88,7 @@ CancelRejected { request_id, reason: PreCheckCancelRejectionReason }
 
 当前原因类型只有以下值：
 
-- `PreCheckPlaceRejectionReason::{RateLimitExceeds, DuplicateClientOrderId, StatusNotNew, DesiredStateNotLive, OrderIdAlreadyPresent, FilledSizeNotZero, WaitingRequestPresent, NonPositiveSize, NonPositiveLimitPrice}`
+- `PreCheckPlaceRejectionReason::{RateLimitExceeds, DuplicateClientOrderId, StatusNotNew, DesiredStateNotLive, OrderIdAlreadyPresent, FilledSizeNotZero, WaitingRequestPresent, NonPositiveSize, NonPositiveLimitPrice, InvalidPriceStep, InvalidQuantityStep, BelowMinimumQuantity, BelowMinimumNotional}`
 - `PreCheckAmendRejectionReason::{RateLimitExceeds, AmendAlreadyInFlight, OrderCanceling}`
 - `PreCheckCancelRejectionReason::{RateLimitExceeds, CancelAlreadyInFlight}`
 

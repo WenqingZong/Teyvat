@@ -17,17 +17,18 @@ Binance = 1
 ```
 
 ```toml
-# strategy.toml
+# strategy.toml（交易策略；只读消费者仅配置 poller，不配置 execution）
 [affinity]
 numa_node = 0
 housekeeping = "0,4-13,28,32-41"
 poller = 2
+execution = 3
 ```
 
 - `numa_node` 必填；配置里的全部 CPU（housekeeping 和热线程）必须在这个 node 上。
-- `housekeeping` 必填，语法和 `taskset` 的 CPU 列表相同（`0-3,8,10-12`），不能为空。它是本进程普通线程（tokio 线程、日志线程和 tokio 按需创建的 blocking 线程）的默认集合；配置的 worker 和 poller 会在启动后再收窄到自己的 CPU。首次订阅 SBE 时由 worker 发起的 key HTTP 请求是例外，见下文。
+- `housekeeping` 必填，语法和 `taskset` 的 CPU 列表相同（`0-3,8,10-12`），不能为空。它是本进程普通线程（tokio 线程、日志线程和 tokio 按需创建的 blocking 线程）的默认集合；配置的 worker、poller 和 execution 会在启动后再收窄到自己的 CPU。首次订阅 SBE 时由 worker 发起的 key HTTP 请求是例外，见下文。
 - provider 的 `exchange_workers` 把交易所名映射到一个逻辑 CPU。出现这一项表示该 worker 绑到这个 CPU，并且在 worker 线程存在期间忙轮询。没有“只绑不忙”的模式；需要正常睡眠的交易所 worker 不写进 `exchange_workers`，让它留在 housekeeping 里。
-- 策略的 `poller` 是忙轮询 ring 的主线程要独占的逻辑 CPU；这个线程本来就是自旋循环，只需绑核。
+- 策略或消费者的 `poller` 是热核心 1（忙轮询共享内存行情 ring 并运行策略状态机的主线程）独占的逻辑 CPU；交易策略另可配置 `execution` 为热核心 2（运行下单连接与私有回报流并忙轮询 SPSC 命令队列的执行网关线程）独占的逻辑 CPU。只读消费者（`latency_analyzer`、`market_data_recorder`）没有执行网关线程，配置 `execution` 会在启动时被拒绝。未配置 `execution` 时，交易策略的执行线程留在 housekeeping 中并在空闲时挂起等待通知。
 - 一个热 CPU 不能出现在 `housekeeping` 里，它的 SMT 兄弟也不能；两个热角色不能共享一个物理核；配置的 CPU 必须是该 node 上的在线 CPU，并且在该进程当前允许的 CPU 集合（`sched_getaffinity`）里（例如服务被 systemd 的 `CPUAffinity` 或 `taskset` 收窄后，把热核排除在外就会在这里拒绝启动）。校验在每次服务启动时做，失败时服务拒绝启动。
 - 同一台机器上 provider 和所有策略必须使用同一个 `numa_node`，各自的热 CPU 不能重叠，任何服务的 `housekeeping` 不能包含其它服务热 CPU 的兄弟核。这些跨进程规则单份配置校验不了，由 `affinity_validator` 检查。
 

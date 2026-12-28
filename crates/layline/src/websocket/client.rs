@@ -161,6 +161,9 @@ impl WebSocketClient for TungsteniteClient {
         let tcp_stream = TcpStream::connect(addresses.as_slice())
             .await
             .with_context(|| format!("failed to connect to {log_url}"))?;
+        tcp_stream
+            .set_nodelay(true)
+            .with_context(|| format!("failed to enable TCP_NODELAY on {log_url}"))?;
         let times = Arc::new(TransportTimes::default());
         let transport = TimestampedTcpStream::new(tcp_stream, Arc::clone(&times))
             .with_context(|| format!("failed to enable kernel receive timestamps on {log_url}"))?;
@@ -234,6 +237,9 @@ mod tests {
                 .accept()
                 .await
                 .expect("accepting is expected to not fail");
+            socket
+                .set_nodelay(true)
+                .expect("enabling TCP_NODELAY on the test server socket is expected to not fail");
             #[expect(
                 clippy::result_large_err,
                 reason = "tungstenite's callback signature fixes the error type"

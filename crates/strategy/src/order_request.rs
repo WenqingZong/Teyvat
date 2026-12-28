@@ -64,6 +64,11 @@ impl InflightRequestManager {
         self.0.get(&request_id).map(|request| request.status)
     }
 
+    /// Returns the in-flight request record if `request_id` is still active.
+    pub fn get(&self, request_id: RequestId) -> Option<&RequestRecord> {
+        self.0.get(&request_id)
+    }
+
     /// Marks a request as handed to the transport.
     pub fn mark_sent(&mut self, request_id: RequestId) {
         let Some(request) = self.0.get_mut(&request_id) else {
@@ -160,16 +165,19 @@ mod tests {
         assert_eq!(request_manager_before, format!("{request_manager:?}"));
     }
 
+    fn client_id(text: &str) -> ClientOrderId {
+        ClientOrderId::new(text).expect("test client order id is valid")
+    }
+
     #[test]
     fn start_tracks_the_request_by_client_order_id() {
         let mut request_manager = InflightRequestManager::default();
         let first_request_id = request_id(1);
-        request_manager.start(first_request_id, "client-1".to_owned(), RequestKind::Amend);
+        request_manager.start(first_request_id, client_id("client-1"), RequestKind::Amend);
         let request = request_manager
-            .0
-            .get(&first_request_id)
+            .get(first_request_id)
             .expect("the started request is in flight");
-        assert_eq!("client-1", request.client_order_id);
+        assert_eq!("client-1", request.client_order_id.as_str());
         assert_eq!(RequestKind::Amend, request.kind);
         assert_eq!(RequestStatus::PendingSent, request.status);
         assert_eq!(
@@ -182,12 +190,12 @@ mod tests {
     fn start_refuses_to_replace_an_in_flight_request() {
         let mut request_manager = InflightRequestManager::default();
         let first_request_id = request_id(1);
-        request_manager.start(first_request_id, "client-1".to_owned(), RequestKind::Place);
+        request_manager.start(first_request_id, client_id("client-1"), RequestKind::Place);
         assert_request_manager_panics_without_change(
             &mut request_manager,
             "is already in flight for client_order_id=client-2",
             |request_manager| {
-                request_manager.start(first_request_id, "client-2".to_owned(), RequestKind::Amend);
+                request_manager.start(first_request_id, client_id("client-2"), RequestKind::Amend);
             },
         );
     }
@@ -199,7 +207,7 @@ mod tests {
         assert_eq!(None, request_manager.status(finished_request_id));
         request_manager.start(
             finished_request_id,
-            "client-1".to_owned(),
+            client_id("client-1"),
             RequestKind::Place,
         );
         request_manager.complete(finished_request_id);
@@ -210,7 +218,7 @@ mod tests {
     fn mark_sent_requires_a_pending_sent_request() {
         let mut request_manager = InflightRequestManager::default();
         let first_request_id = request_id(1);
-        request_manager.start(first_request_id, "client-1".to_owned(), RequestKind::Place);
+        request_manager.start(first_request_id, client_id("client-1"), RequestKind::Place);
         request_manager.mark_sent(first_request_id);
         assert_eq!(
             Some(RequestStatus::PendingAck),
@@ -234,7 +242,7 @@ mod tests {
     fn acknowledge_requires_a_pending_ack_request() {
         let mut request_manager = InflightRequestManager::default();
         let first_request_id = request_id(1);
-        request_manager.start(first_request_id, "client-1".to_owned(), RequestKind::Amend);
+        request_manager.start(first_request_id, client_id("client-1"), RequestKind::Amend);
         assert_request_manager_panics_without_change(
             &mut request_manager,
             "can receive an ack only while PendingAck",
@@ -266,12 +274,12 @@ mod tests {
         let aborted_request_id = request_id(2);
         request_manager.start(
             completed_request_id,
-            "client-1".to_owned(),
+            client_id("client-1"),
             RequestKind::Place,
         );
         request_manager.start(
             aborted_request_id,
-            "client-2".to_owned(),
+            client_id("client-2"),
             RequestKind::Cancel,
         );
         request_manager.complete(completed_request_id);

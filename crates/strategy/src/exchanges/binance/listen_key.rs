@@ -34,10 +34,16 @@ impl HttpListenKeySource {
         } else {
             FUTURES_LISTEN_KEY_LIVE
         };
+        Self::with_url(
+            Client::new(),
+            Url::parse(listen_key_url).expect("the hard-coded Binance listenKey URL is valid"),
+        )
+    }
+
+    pub(super) fn with_url(client: Client, listen_key_url: Url) -> Self {
         Self {
-            client: Client::new(),
-            listen_key_url: Url::parse(listen_key_url)
-                .expect("the hard-coded Binance listenKey URL is valid"),
+            client,
+            listen_key_url,
         }
     }
 }
@@ -99,10 +105,39 @@ fn api_key_headers(api_key: &SecretString) -> Result<HeaderMap> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread::spawn as spawn_thread;
+
+    use secrecy::ExposeSecret;
+
     use super::*;
 
+    fn answer_once(listener: &TcpListener, status_line: &str, body: &str) -> String {
+        let (mut stream, _) = listener.accept().expect("accept succeeds");
+        let mut reader = BufReader::new(&stream);
+        let mut request_line = String::new();
+        reader
+            .read_line(&mut request_line)
+            .expect("request line is readable");
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("header is readable");
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let content_length = body.len();
+        write!(
+            stream,
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
+        )
+        .expect("writing HTTP response succeeds");
+        request_line
+    }
+
     #[test]
-    fn api_key_header_is_sensitive() {
+    fn api_key_header_is_sensitive_and_url_follows_demo() {
         let headers = api_key_headers(&SecretString::from("dummy-key".to_owned()))
             .expect("the header is valid");
         let value = headers
@@ -110,10 +145,7 @@ mod tests {
             .expect("the API key header is set");
         assert!(value.is_sensitive());
         assert_eq!("dummy-key", value.to_str().expect("the header is ASCII"));
-    }
 
-    #[test]
-    fn listen_key_url_follows_demo() {
         assert_eq!(
             FUTURES_LISTEN_KEY_DEMO,
             HttpListenKeySource::new(true).listen_key_url.as_str()
@@ -122,5 +154,33 @@ mod tests {
             FUTURES_LISTEN_KEY_LIVE,
             HttpListenKeySource::new(false).listen_key_url.as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn create_and_renew_talk_to_http_endpoint_and_report_refusals() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind succeeds");
+        let address = listener.local_addr().expect("local address exists");
+        let server = spawn_thread(move || {
+            let first = answer_once(&listener, "200 OK", r#"{"listenKey":"lk-123"}"#);
+            let second = answer_once(&listener, "200 OK", "{}");
+            let third = answer_once(&listener, "401 Unauthorized", "{}");
+            let fourth = answer_once(&listener, "500 Internal Server Error", "{}");
+            (first, second, third, fourth)
+        });
+
+        let client = Client::builder().no_proxy().build().expect("client builds");
+        let url = Url::parse(&format!("http://{address}/fapi/v1/listenKey")).expect("valid url");
+        let source = HttpListenKeySource::with_url(client, url);
+        let api_key = SecretString::from("test-key".to_owned());
+
+        let created = source.create(&api_key).await.expect("create succeeds");
+        assert_eq!("lk-123", created.expose_secret());
+        source.renew(&api_key).await.expect("renew succeeds");
+        assert!(source.create(&api_key).await.is_err());
+        assert!(source.renew(&api_key).await.is_err());
+
+        let (first, second, _, _) = server.join().expect("server thread exits cleanly");
+        assert!(first.starts_with("POST /fapi/v1/listenKey"));
+        assert!(second.starts_with("PUT /fapi/v1/listenKey"));
     }
 }

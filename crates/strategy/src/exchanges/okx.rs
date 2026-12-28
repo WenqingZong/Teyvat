@@ -1,34 +1,16 @@
-use anyhow::Result;
+// AI TODO: okx应该有自己的一个目录, 而不是直接的okx.rs
+use std::future::pending;
+
 use tracing::info;
 
-use crate::connector::{ExchangeConnector, ExchangeUpdate};
-use layline::types::ConnectedApi;
+use layline::types::{ConnectedApi, UnderlyingType};
 
 pub(super) const CONNECTED_APIS: &[ConnectedApi] = &[];
 
-/// Placeholder for the OKX private WebSocket connector.
-pub(crate) struct OkxConnector {
-    demo: bool,
-}
-
-impl OkxConnector {
-    pub(crate) fn new(demo: bool) -> Self {
-        Self { demo }
-    }
-}
-
-impl ExchangeConnector for OkxConnector {
-    async fn connect(&mut self) -> Result<()> {
-        let demo = self.demo;
-        info!("OKX dummy connector: connect order-entry WebSocket endpoint in demo={demo}");
-        info!(
-            "OKX dummy connector: connect order and position update WebSocket endpoint in demo={demo}"
-        );
-        info!("OKX dummy connector: connected, waiting for order and position updates");
-        Ok(())
-    }
-
-    async fn next_update(&mut self) -> Result<ExchangeUpdate> {
-        std::future::pending::<Result<ExchangeUpdate>>().await
-    }
+/// Placeholder for the OKX private WebSocket stream while OKX execution is unimplemented.
+pub(crate) async fn run_dummy_stream(underlying_type: UnderlyingType, demo: bool) {
+    info!(
+        "OKX dummy execution stream started for {underlying_type:?} in demo={demo}; waiting for implementation"
+    );
+    pending::<()>().await;
 }

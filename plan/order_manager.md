@@ -1,15 +1,15 @@
 # 订单管理器与交易所接入计划
 
-状态：`OrderManager` 的显式命令接口、只读在途订单表和主线程下单连接已经实现，行为见 [`architecture/strategy_framework.md`](../architecture/strategy_framework.md)。Binance 的 place/cancel 请求可以发出，但收到的应答只打印，不解析。本文只保留尚未实现的部分。
+状态：`OrderManager` 的显式命令接口、`InstrumentRule` 预检查、只读在途订单表、跨核无锁 SPSC 命令/事件闭环以及热核心 2 的 Binance 下单连接已经实现，行为见 [`architecture/strategy_framework.md`](../architecture/strategy_framework.md)。Binance 的 place/cancel 请求可以发出，但收到的应答只打印，不解析。本文只保留尚未实现的部分。
 
 ## 当前确定的行为
 
-- 策略在主线程直接调用 `place`、`cancel`、`amend`，不维护自己的“期望订单”表，也不经过命令队列。
-- 策略生成 client order id，它是纳秒时间戳；`place` 接收已经填好这个 id 的 `Order`。
-- 请求的 `id` 在发送时取纳秒时间戳，不维护 last request id。
-- 不保存已完成订单、已完成请求或请求结果历史。订单在 `cancel` 请求交给连接后离开在途表；以后收到终态时也直接删除。
-- 连接不可用时，命令在本地返回错误，不排队、不自动重发。已经交给连接的请求按“可能已到达交易所”处理。
-- `in_flight_orders` 返回当前订单表的只读引用。当前实现只保存本进程的订单，`Order` 状态仍是 `New`，发送请求时写入 `waiting_*` 并在 `InflightRequestManager` 中进入 `PendingAck`。
+- 策略在热核心 1 直接调用 `place`、`cancel`、`amend`，不维护自己的“期望订单”表。
+- 策略使用定长栈内联的 `ClientOrderId`（`Copy`，可从纳秒时间戳生成）；`place` 接收已经填好这个 id 的 `Order`。
+- 请求的 `id` 在创建时取纳秒时间戳，不维护 last request id。
+- 不保存已完成订单、已完成请求或请求结果历史。订单在收到终态报告或未上链 `Place` 回滚时立即离开在途表，同时通过 `Strategy::on_order_event` 将终态快照递交给策略。
+- 连接已知不可用或违反 `InstrumentRule` 时，命令在核心 1 本地返回错误，不入队；命令在核心 2 尚未写入 socket 前遇到断连会经 `CommandNotSent` 安全回滚；已经写入连接的请求按“可能已到达交易所”处理（`PendingAck`）。
+- `in_flight_orders` 返回当前订单表的只读引用。
 
 ## 下一步：解析应答和订单事实
 

@@ -3,18 +3,123 @@
 //! The OrderManager owns request correlation, the in-flight request map and all I/O. It feeds this
 //! order only its own pre-check rejections and normalized exchange reports.
 
-use std::fmt::Debug;
+use std::fmt::{Debug, Display, Formatter, Result as FormatResult};
 use std::num::NonZeroU64;
+use std::ops::Deref;
+use std::str::{FromStr, from_utf8};
 
 use rust_decimal::Decimal;
 use tracing::warn;
 
 use layline::types::{Instrument, Side};
 
+/// Maximum length of a venue client order id (Binance and OKX allow up to 36 ASCII characters).
+pub const MAX_CLIENT_ORDER_ID_LENGTH: usize = 36;
+
 /// Identifies an order at the exchange. The exchange assigns it only after accepting the order.
 pub type OrderId = String;
-/// Identifies an order in our system. It exists before the exchange assigns an exchange order id.
-pub type ClientOrderId = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ClientOrderIdError {
+    #[error("client order id must not be empty")]
+    Empty,
+    #[error("client order id length {length} exceeds {MAX_CLIENT_ORDER_ID_LENGTH}")]
+    TooLong { length: usize },
+    #[error(
+        "client order id contains invalid character; only ASCII alphanumeric, '-' and '_' are allowed"
+    )]
+    InvalidCharacter,
+}
+
+/// Fixed-capacity stack-allocated client order identifier (`Copy`, zero heap allocation).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientOrderId {
+    bytes: [u8; MAX_CLIENT_ORDER_ID_LENGTH],
+    length: u8,
+}
+
+impl ClientOrderId {
+    pub fn new(text: &str) -> Result<Self, ClientOrderIdError> {
+        let raw = text.as_bytes();
+        if raw.is_empty() {
+            return Err(ClientOrderIdError::Empty);
+        }
+        if raw.len() > MAX_CLIENT_ORDER_ID_LENGTH {
+            return Err(ClientOrderIdError::TooLong { length: raw.len() });
+        }
+        if !raw
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
+        {
+            return Err(ClientOrderIdError::InvalidCharacter);
+        }
+        let mut bytes = [0u8; MAX_CLIENT_ORDER_ID_LENGTH];
+        bytes[..raw.len()].copy_from_slice(raw);
+        Ok(Self {
+            bytes,
+            length: raw.len() as u8,
+        })
+    }
+
+    /// Formats a nanosecond timestamp directly onto the stack without heap allocation.
+    pub fn from_nanoseconds(timestamp_nanoseconds: NonZeroU64) -> Self {
+        let mut value = timestamp_nanoseconds.get();
+        let mut reversed = [0u8; 20];
+        let mut count = 0usize;
+        while value > 0 {
+            reversed[count] = b'0' + (value % 10) as u8;
+            value /= 10;
+            count += 1;
+        }
+        let mut bytes = [0u8; MAX_CLIENT_ORDER_ID_LENGTH];
+        for index in 0..count {
+            bytes[index] = reversed[count - 1 - index];
+        }
+        Self {
+            bytes,
+            length: count as u8,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        from_utf8(&self.bytes[..usize::from(self.length)])
+            .expect("ClientOrderId validates ASCII bytes on construction")
+    }
+}
+
+impl Deref for ClientOrderId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Display for ClientOrderId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Debug for ClientOrderId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
+        Debug::fmt(self.as_str(), formatter)
+    }
+}
+
+impl FromStr for ClientOrderId {
+    type Err = ClientOrderIdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl From<NonZeroU64> for ClientOrderId {
+    fn from(timestamp_nanoseconds: NonZeroU64) -> Self {
+        Self::from_nanoseconds(timestamp_nanoseconds)
+    }
+}
 
 /// Identifies one request from this strategy. The OrderManager assigns the non-zero id.
 pub type RequestId = NonZeroU64;
@@ -58,6 +163,10 @@ pub enum PreCheckPlaceRejectionReason {
     WaitingRequestPresent,
     NonPositiveSize,
     NonPositiveLimitPrice,
+    InvalidPriceStep,
+    InvalidQuantityStep,
+    BelowMinimumQuantity,
+    BelowMinimumNotional,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,21 +335,21 @@ impl Order {
     }
 
     /// Applies one normalized exchange report. Acks never change order state.
-    pub fn on_exchange(&mut self, report: ExchangeReport) {
-        match &report {
+    pub fn on_exchange_report(&mut self, exchange_report: ExchangeReport) {
+        match &exchange_report {
             ExchangeReport::PlaceAcked
             | ExchangeReport::AmendAcked
             | ExchangeReport::CancelAcked => {}
-            ExchangeReport::PlaceRejected => self.place_rejected(&report),
-            ExchangeReport::Placed => self.placed(&report),
+            ExchangeReport::PlaceRejected => self.place_rejected(&exchange_report),
+            ExchangeReport::Placed => self.placed(&exchange_report),
             ExchangeReport::OrderNewFill { filled_size } => {
-                self.order_new_fill(*filled_size, &report);
+                self.order_new_fill(*filled_size, &exchange_report);
             }
-            ExchangeReport::OrderFilled => self.order_filled(&report),
-            ExchangeReport::AmendRejected => self.amend_rejected(&report),
-            ExchangeReport::Amended => self.amended(&report),
-            ExchangeReport::CancelRejected => self.cancel_rejected(&report),
-            ExchangeReport::Canceled { origin } => self.canceled(*origin, &report),
+            ExchangeReport::OrderFilled => self.order_filled(&exchange_report),
+            ExchangeReport::AmendRejected => self.amend_rejected(&exchange_report),
+            ExchangeReport::Amended => self.amended(&exchange_report),
+            ExchangeReport::CancelRejected => self.cancel_rejected(&exchange_report),
+            ExchangeReport::Canceled { origin } => self.canceled(*origin, &exchange_report),
         }
     }
 
@@ -437,7 +546,7 @@ mod tests {
 
     fn new_order() -> Order {
         Order {
-            client_order_id: "client-1".to_owned(),
+            client_order_id: ClientOrderId::new("client-1").expect("test client order id is valid"),
             desired_state: DesiredState::Live,
             filled_size: dec!(0),
             instrument: test_instrument(
@@ -712,16 +821,16 @@ mod tests {
         order.waiting_amend = Some(request_id(2));
         order.waiting_cancel = Some(request_id(3));
         let order_before = format!("{order:?}");
-        order.on_exchange(ExchangeReport::PlaceAcked);
-        order.on_exchange(ExchangeReport::AmendAcked);
-        order.on_exchange(ExchangeReport::CancelAcked);
+        order.on_exchange_report(ExchangeReport::PlaceAcked);
+        order.on_exchange_report(ExchangeReport::AmendAcked);
+        order.on_exchange_report(ExchangeReport::CancelAcked);
         assert_eq!(order_before, format!("{order:?}"));
     }
 
     #[test]
     fn place_rejection_rejects_only_new_orders() {
         let mut order = new_order_with_sent_place();
-        order.on_exchange(ExchangeReport::PlaceRejected);
+        order.on_exchange_report(ExchangeReport::PlaceRejected);
         assert_eq!(OrderStatus::Rejected, order.status);
         assert_eq!(None, order.waiting_place);
         assert_eq!(DesiredState::Live, order.desired_state);
@@ -730,14 +839,14 @@ mod tests {
         assert_order_panics_without_change(
             &mut order,
             "a place request can be rejected only while the order is New",
-            |order| order.on_exchange(ExchangeReport::PlaceRejected),
+            |order| order.on_exchange_report(ExchangeReport::PlaceRejected),
         );
     }
 
     #[test]
     fn placed_opens_new_orders_and_ignores_late_reports() {
         let mut order = new_order_with_sent_place();
-        order.on_exchange(ExchangeReport::Placed);
+        order.on_exchange_report(ExchangeReport::Placed);
         assert_eq!(OrderStatus::Live, order.status);
         assert_eq!(None, order.waiting_place);
         assert_eq!(DesiredState::Live, order.desired_state);
@@ -750,7 +859,7 @@ mod tests {
             let mut order = live_order();
             order.status = status;
             let order_before = format!("{order:?}");
-            order.on_exchange(ExchangeReport::Placed);
+            order.on_exchange_report(ExchangeReport::Placed);
             assert_eq!(order_before, format!("{order:?}"));
         }
 
@@ -758,7 +867,7 @@ mod tests {
         assert_order_panics_without_change(
             &mut order,
             "a rejected order cannot later be accepted by the exchange",
-            |order| order.on_exchange(ExchangeReport::Placed),
+            |order| order.on_exchange_report(ExchangeReport::Placed),
         );
     }
 
@@ -766,7 +875,7 @@ mod tests {
     fn amended_opens_new_orders_and_closes_the_amend_request() {
         let mut order = new_order_with_sent_place();
         order.waiting_amend = Some(request_id(2));
-        order.on_exchange(ExchangeReport::Amended);
+        order.on_exchange_report(ExchangeReport::Amended);
         assert_eq!(OrderStatus::Live, order.status);
         assert_eq!(None, order.waiting_place);
         assert_eq!(None, order.waiting_amend);
@@ -774,7 +883,7 @@ mod tests {
 
         let mut order = live_order();
         order.waiting_amend = Some(request_id(3));
-        order.on_exchange(ExchangeReport::Amended);
+        order.on_exchange_report(ExchangeReport::Amended);
         assert_eq!(OrderStatus::Live, order.status);
         assert_eq!(None, order.waiting_amend);
 
@@ -783,7 +892,7 @@ mod tests {
             order.status = status;
             order.waiting_amend = Some(request_id(4));
             let desired_state = order.desired_state;
-            order.on_exchange(ExchangeReport::Amended);
+            order.on_exchange_report(ExchangeReport::Amended);
             assert_eq!(status, order.status);
             assert_eq!(None, order.waiting_amend);
             assert_eq!(desired_state, order.desired_state);
@@ -793,7 +902,7 @@ mod tests {
         assert_order_panics_without_change(
             &mut order,
             "a rejected order cannot have a successful amend",
-            |order| order.on_exchange(ExchangeReport::Amended),
+            |order| order.on_exchange_report(ExchangeReport::Amended),
         );
     }
 
@@ -802,7 +911,7 @@ mod tests {
         let mut order = live_order();
         order.waiting_amend = Some(request_id(2));
         order.waiting_cancel = Some(request_id(3));
-        order.on_exchange(ExchangeReport::AmendRejected);
+        order.on_exchange_report(ExchangeReport::AmendRejected);
         assert_eq!(None, order.waiting_amend);
         assert_eq!(Some(request_id(3)), order.waiting_cancel);
         assert_eq!(OrderStatus::Live, order.status);
@@ -810,7 +919,7 @@ mod tests {
 
         let mut order = filled_order();
         order.waiting_amend = Some(request_id(4));
-        order.on_exchange(ExchangeReport::AmendRejected);
+        order.on_exchange_report(ExchangeReport::AmendRejected);
         assert_eq!(OrderStatus::Filled, order.status);
         assert_eq!(None, order.waiting_amend);
     }
@@ -821,7 +930,7 @@ mod tests {
         order.desired_state = DesiredState::Canceled;
         order.waiting_amend = Some(request_id(2));
         order.waiting_cancel = Some(request_id(3));
-        order.on_exchange(ExchangeReport::CancelRejected);
+        order.on_exchange_report(ExchangeReport::CancelRejected);
         assert_eq!(None, order.waiting_cancel);
         assert_eq!(Some(request_id(2)), order.waiting_amend);
         assert_eq!(OrderStatus::Live, order.status);
@@ -829,7 +938,7 @@ mod tests {
 
         let mut order = filled_order();
         order.waiting_cancel = Some(request_id(4));
-        order.on_exchange(ExchangeReport::CancelRejected);
+        order.on_exchange_report(ExchangeReport::CancelRejected);
         assert_eq!(OrderStatus::Filled, order.status);
         assert_eq!(None, order.waiting_cancel);
     }
@@ -838,7 +947,7 @@ mod tests {
     fn canceled_closes_open_orders_according_to_its_origin() {
         let mut order = new_order_with_sent_place();
         order.waiting_cancel = Some(request_id(2));
-        order.on_exchange(ExchangeReport::Canceled {
+        order.on_exchange_report(ExchangeReport::Canceled {
             origin: CancelOrigin::Exchange,
         });
         assert_eq!(OrderStatus::Canceled, order.status);
@@ -848,7 +957,7 @@ mod tests {
 
         let mut order = new_order_with_sent_place();
         order.waiting_cancel = Some(request_id(3));
-        order.on_exchange(ExchangeReport::Canceled {
+        order.on_exchange_report(ExchangeReport::Canceled {
             origin: CancelOrigin::Request,
         });
         assert_eq!(OrderStatus::Canceled, order.status);
@@ -859,7 +968,7 @@ mod tests {
         order.desired_state = DesiredState::Canceled;
         order.waiting_amend = Some(request_id(4));
         order.waiting_cancel = Some(request_id(5));
-        order.on_exchange(ExchangeReport::Canceled {
+        order.on_exchange_report(ExchangeReport::Canceled {
             origin: CancelOrigin::Request,
         });
         assert_eq!(OrderStatus::Canceled, order.status);
@@ -869,7 +978,7 @@ mod tests {
 
         let mut order = live_order();
         order.waiting_cancel = Some(request_id(6));
-        order.on_exchange(ExchangeReport::Canceled {
+        order.on_exchange_report(ExchangeReport::Canceled {
             origin: CancelOrigin::Exchange,
         });
         assert_eq!(OrderStatus::Canceled, order.status);
@@ -882,12 +991,12 @@ mod tests {
         let mut order = canceled_order();
         order.waiting_cancel = Some(request_id(2));
         let order_before = format!("{order:?}");
-        order.on_exchange(ExchangeReport::Canceled {
+        order.on_exchange_report(ExchangeReport::Canceled {
             origin: CancelOrigin::Exchange,
         });
         assert_eq!(order_before, format!("{order:?}"));
 
-        order.on_exchange(ExchangeReport::Canceled {
+        order.on_exchange_report(ExchangeReport::Canceled {
             origin: CancelOrigin::Request,
         });
         assert_eq!(OrderStatus::Canceled, order.status);
@@ -898,7 +1007,7 @@ mod tests {
             &mut order,
             "an order that was filled or rejected cannot be canceled",
             |order| {
-                order.on_exchange(ExchangeReport::Canceled {
+                order.on_exchange_report(ExchangeReport::Canceled {
                     origin: CancelOrigin::Exchange,
                 });
             },
@@ -909,7 +1018,7 @@ mod tests {
             &mut order,
             "an order that was filled or rejected cannot be canceled",
             |order| {
-                order.on_exchange(ExchangeReport::Canceled {
+                order.on_exchange_report(ExchangeReport::Canceled {
                     origin: CancelOrigin::Exchange,
                 });
             },
@@ -921,7 +1030,7 @@ mod tests {
         let mut order = new_order_with_sent_place();
         order.waiting_amend = Some(request_id(2));
         order.waiting_cancel = Some(request_id(3));
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(4),
         });
         assert_eq!(OrderStatus::Live, order.status);
@@ -932,21 +1041,21 @@ mod tests {
         assert_eq!(DesiredState::Live, order.desired_state);
 
         let order_before = format!("{order:?}");
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(4),
         });
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(3),
         });
         assert_eq!(order_before, format!("{order:?}"));
 
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(8),
         });
         assert_eq!(OrderStatus::Live, order.status);
         assert_eq!(dec!(8), order.filled_size);
 
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(10),
         });
         assert_eq!(OrderStatus::Filled, order.status);
@@ -958,7 +1067,7 @@ mod tests {
     #[test]
     fn a_fill_can_complete_a_new_order_directly() {
         let mut order = new_order_with_sent_place();
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(10),
         });
         assert_eq!(OrderStatus::Filled, order.status);
@@ -974,7 +1083,7 @@ mod tests {
                 &mut order,
                 "a fill report must have a positive cumulative filled_size no greater than size",
                 |order| {
-                    order.on_exchange(ExchangeReport::OrderNewFill { filled_size });
+                    order.on_exchange_report(ExchangeReport::OrderNewFill { filled_size });
                 },
             );
         }
@@ -985,20 +1094,20 @@ mod tests {
             &mut order,
             "a new fill arrived after the order reached a terminal state",
             |order| {
-                order.on_exchange(ExchangeReport::OrderNewFill {
+                order.on_exchange_report(ExchangeReport::OrderNewFill {
                     filled_size: dec!(5),
                 });
             },
         );
         let order_before = format!("{order:?}");
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(4),
         });
         assert_eq!(order_before, format!("{order:?}"));
 
         let mut order = filled_order();
         let order_before = format!("{order:?}");
-        order.on_exchange(ExchangeReport::OrderNewFill {
+        order.on_exchange_report(ExchangeReport::OrderNewFill {
             filled_size: dec!(4),
         });
         assert_eq!(order_before, format!("{order:?}"));
@@ -1008,7 +1117,7 @@ mod tests {
             &mut order,
             "a rejected order cannot have fills",
             |order| {
-                order.on_exchange(ExchangeReport::OrderNewFill {
+                order.on_exchange_report(ExchangeReport::OrderNewFill {
                     filled_size: dec!(4),
                 });
             },
@@ -1020,7 +1129,7 @@ mod tests {
         let mut order = new_order_with_sent_place();
         order.waiting_amend = Some(request_id(2));
         order.waiting_cancel = Some(request_id(3));
-        order.on_exchange(ExchangeReport::OrderFilled);
+        order.on_exchange_report(ExchangeReport::OrderFilled);
         assert_eq!(OrderStatus::Filled, order.status);
         assert_eq!(order.size, order.filled_size);
         assert_eq!(None, order.waiting_place);
@@ -1030,14 +1139,14 @@ mod tests {
 
         let mut order = live_order();
         order.waiting_amend = Some(request_id(4));
-        order.on_exchange(ExchangeReport::OrderFilled);
+        order.on_exchange_report(ExchangeReport::OrderFilled);
         assert_eq!(OrderStatus::Filled, order.status);
         assert_eq!(order.size, order.filled_size);
         assert_eq!(Some(request_id(4)), order.waiting_amend);
 
         let mut order = filled_order();
         let order_before = format!("{order:?}");
-        order.on_exchange(ExchangeReport::OrderFilled);
+        order.on_exchange_report(ExchangeReport::OrderFilled);
         assert_eq!(order_before, format!("{order:?}"));
 
         for status in [OrderStatus::Canceled, OrderStatus::Rejected] {
@@ -1046,8 +1155,31 @@ mod tests {
             assert_order_panics_without_change(
                 &mut order,
                 "a rejected or canceled order cannot be fully filled",
-                |order| order.on_exchange(ExchangeReport::OrderFilled),
+                |order| order.on_exchange_report(ExchangeReport::OrderFilled),
             );
         }
+    }
+
+    #[test]
+    fn client_order_id_validates_and_formats_on_the_stack() {
+        let timestamp = NonZeroU64::new(1_792_800_000_123_456_789).expect("nonzero");
+        let numeric_id = ClientOrderId::from(timestamp);
+        assert_eq!("1792800000123456789", numeric_id.as_str());
+        assert_eq!("1792800000123456789", &*numeric_id);
+        assert_eq!("1792800000123456789", numeric_id.to_string());
+        assert_eq!("\"1792800000123456789\"", format!("{numeric_id:?}"));
+
+        let custom_id: ClientOrderId = "strat_1-order_42".parse().expect("valid custom id");
+        assert_eq!("strat_1-order_42", custom_id.as_str());
+
+        assert_eq!(Err(ClientOrderIdError::Empty), ClientOrderId::new(""));
+        assert!(matches!(
+            ClientOrderId::new(&"x".repeat(MAX_CLIENT_ORDER_ID_LENGTH + 1)),
+            Err(ClientOrderIdError::TooLong { .. })
+        ));
+        assert_eq!(
+            Err(ClientOrderIdError::InvalidCharacter),
+            ClientOrderId::new("bad/id")
+        );
     }
 }

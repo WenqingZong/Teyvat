@@ -1,10 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::take;
 use std::num::NonZeroU64;
-use std::panic::set_hook;
 use std::path::{Path, PathBuf};
-use std::process::exit;
-use std::sync::Mutex;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -16,7 +14,6 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info, warn};
-use tracing_appender::non_blocking::WorkerGuard;
 
 use irminsul::{IrminsulClient, IrminsulConfig};
 use layline::backoff::exponential_backoff;
@@ -25,15 +22,11 @@ use layline::logging::init_tracing;
 use layline::secrets::read_secret_toml;
 use layline::time::NANOSECONDS_PER_SECOND;
 use layline::types::{Instrument, Kline, MarketData, MarketDataType, OrderBook};
-use strategy::Strategy;
+use strategy::MarketDataConsumer;
 use strategy::config::StrategyConfig;
-use strategy::framework::{self, StrategyNonHotPathRuntime};
+use strategy::framework::{self, StrategyNonHotPathRuntime, install_panic_hook};
 use strategy::kline_history::{KlineHistories, KlineHistoryClient};
-use strategy::order_manager::OrderManager;
-use strategy::position_manager::PositionManager;
 
-const SUCCESS_EXIT_CODE: i32 = 0;
-const FAILURE_EXIT_CODE: i32 = 1;
 /// Every completed live k line opens an order book window of this many seconds after its close.
 const ORDER_BOOK_WINDOW_NANOSECONDS: u64 = 10 * NANOSECONDS_PER_SECOND;
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
@@ -45,9 +38,6 @@ const ORDER_BOOKS_TABLE: &str = "order_books";
 /// leaves room for other venues while keeping the integer part of `Decimal128(12)` large enough
 /// for any price.
 const DECIMAL_SCALE: u32 = 12;
-
-/// Dropping the guard flushes buffered log lines; `exit` runs no destructors, so it is dropped by hand.
-static LOG_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 
 #[derive(Parser)]
 #[command(
@@ -63,47 +53,22 @@ struct Arguments {
     irminsul_config: PathBuf,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    *LOG_GUARD
-        .lock()
-        .expect("nothing panics while holding LOG_GUARD") = Some(init_tracing());
-    exit_on_panic();
+    let _log_guard = install_panic_hook(init_tracing());
     let build_profile = build_profile();
     info!("{build_profile} build of commit {GIT_COMMIT_HASH}");
     if let Err(error) = run(&arguments.config, &arguments.irminsul_config) {
         // `{:?}` keeps the whole context chain.
-        exit_with_error(&format!("fatal: {error:?}"));
+        error!("fatal: {error:?}");
+        return ExitCode::FAILURE;
     }
-    flush_logs_and_exit(SUCCESS_EXIT_CODE);
-}
-
-/// A panic anywhere, the hot path or a background task, stops the whole process: the hook runs
-/// before tokio would only end the panicking task.
-fn exit_on_panic() {
-    set_hook(Box::new(|panic_info| {
-        exit_with_error(&format!("fatal panic: {panic_info}"))
-    }));
-}
-
-fn exit_with_error(message: &str) -> ! {
-    error!("{message}");
-    flush_logs_and_exit(FAILURE_EXIT_CODE);
-}
-
-fn flush_logs_and_exit(code: i32) -> ! {
-    if let Ok(mut log_guard_option) = LOG_GUARD.lock() {
-        drop(log_guard_option.take());
-    }
-    exit(code);
-}
-
-fn shutdown() {
-    flush_logs_and_exit(SUCCESS_EXIT_CODE);
+    ExitCode::SUCCESS
 }
 
 fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     let strategy_config = StrategyConfig::load(config_path)?;
+    strategy_config.validate_for_read_only_consumer()?;
     for topic in strategy_config.topics.iter() {
         ensure!(
             matches!(
@@ -133,22 +98,22 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         )?)
     };
     let (kline_history_sender, kline_history_receiver) = unbounded_channel::<KlineHistories>();
-    let runtime = StrategyNonHotPathRuntime::start(&strategy_config, shutdown)?;
+    let runtime = StrategyNonHotPathRuntime::start(&strategy_config)?;
     let handle = runtime.handle();
     let row_sender = start_writer(&handle, irminsul_client);
-    let kline_history_fetch = kline_history_client_option.map(|client| KlineHistoryFetch {
+    let kline_history_fetch_option = kline_history_client_option.map(|client| KlineHistoryFetch {
         client,
         instruments: kline_instruments,
         sender: kline_history_sender,
         runtime: handle,
     });
     let recorder = Recorder::new(row_sender);
-    let mut strategy = RecorderStrategy {
+    let mut consumer = RecorderConsumer {
         recorder,
         kline_history_receiver,
-        kline_history_fetch,
+        kline_history_fetch_option,
     };
-    framework::run(&strategy_config, &mut strategy, runtime)
+    framework::run_consumer(&strategy_config, &mut consumer, runtime)
 }
 
 struct Recorder {
@@ -297,14 +262,8 @@ impl KlineMerge {
     }
 }
 
-impl Strategy for Recorder {
-    fn on_market_data(
-        &mut self,
-        data: &MarketData,
-        _received_at_nanoseconds: NonZeroU64,
-        _order_manager: &mut OrderManager,
-        _position_manager: &PositionManager,
-    ) {
+impl MarketDataConsumer for Recorder {
+    fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
         match data {
             MarketData::Kline(kline) => self.on_kline(kline),
             MarketData::OrderBook(order_book) => self.on_order_book(order_book),
@@ -320,24 +279,23 @@ struct KlineHistoryFetch {
     runtime: Handle,
 }
 
-struct RecorderStrategy {
+struct RecorderConsumer {
     recorder: Recorder,
     kline_history_receiver: UnboundedReceiver<KlineHistories>,
-    kline_history_fetch: Option<KlineHistoryFetch>,
+    kline_history_fetch_option: Option<KlineHistoryFetch>,
 }
 
-impl Strategy for RecorderStrategy {
-    fn on_market_data(
-        &mut self,
-        data: &MarketData,
-        received_at_nanoseconds: NonZeroU64,
-        order_manager: &mut OrderManager,
-        position_manager: &PositionManager,
-    ) {
+impl RecorderConsumer {
+    fn drain_history(&mut self) {
         while let Ok(histories) = self.kline_history_receiver.try_recv() {
             self.recorder.on_kline_history(histories);
         }
-        if let Some(fetch) = self.kline_history_fetch.take() {
+    }
+}
+
+impl MarketDataConsumer for RecorderConsumer {
+    fn on_start(&mut self) {
+        if let Some(fetch) = self.kline_history_fetch_option.take() {
             let instrument_count = fetch.instruments.len();
             info!("fetching k line history for {instrument_count} instruments");
             fetch.runtime.spawn(async move {
@@ -349,12 +307,15 @@ impl Strategy for RecorderStrategy {
                 let _ = fetch.sender.send(histories);
             });
         }
-        self.recorder.on_market_data(
-            data,
-            received_at_nanoseconds,
-            order_manager,
-            position_manager,
-        );
+    }
+
+    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
+        self.drain_history();
+        self.recorder.on_market_data(data, received_at_nanoseconds);
+    }
+
+    fn on_idle(&mut self, _now_nanoseconds: NonZeroU64) {
+        self.drain_history();
     }
 }
 

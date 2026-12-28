@@ -1,5 +1,5 @@
 //! Binance private user data streams: spot through the WebSocket API and USDⓈ-M futures through
-//! a listenKey. Subscription is implemented; the received events are not parsed yet.
+//! a listenKey. Received messages are logged as temporary scaffold output until parsing lands.
 
 use std::time::Duration;
 
@@ -120,33 +120,58 @@ where
     async fn read_until_lost(&mut self) -> Error {
         loop {
             match self.connection.next_message(&self.clock).await {
-                Ok(_) => {}
+                Ok(received) => match received.message {
+                    Message::Text(text) => {
+                        info!("received Binance spot user data message: {text}");
+                    }
+                    Message::Binary(bytes) => {
+                        let byte_count = bytes.len();
+                        info!("received Binance spot user data binary message: {byte_count} bytes");
+                    }
+                    _ => {
+                        // AI TODO: 同理, 这里应该添加unreachable macro, 因为其他的类型按理说应该已经被layline中的websocket处理过了.
+                    }
+                },
                 Err(error) => return error,
             }
         }
     }
 
+    /// Connects (retrying on startup failures) and maintains the stream across disconnections.
     pub(super) async fn run(mut self) {
+        self.connect_with_retry(0).await;
         loop {
             let error = self.read_until_lost().await;
             warn!("Binance spot user data stream disconnected: {error:#}; reconnecting");
-            self.reconnect().await;
+            self.connect_with_retry(1).await;
         }
     }
 
-    async fn reconnect(&mut self) {
-        let mut attempts = 0u32;
+    async fn connect_with_retry(&mut self, initial_attempts: u32) {
+        // AI TODO: 这里的initial attempts也改成bool吧
+        let mut attempts = initial_attempts;
+        if attempts == 0 {
+            match self.connect().await {
+                Ok(()) => return,
+                Err(error) => {
+                    warn!("initial Binance spot user data connect failed: {error:#}");
+                    attempts = 1;
+                }
+            }
+        }
         loop {
-            attempts = attempts.saturating_add(1);
             let delay = exponential_backoff(attempts, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
             info!("reconnecting Binance spot user data stream (attempt {attempts}) in {delay:?}");
             sleep(delay).await;
             match self.connect().await {
                 Ok(()) => {
-                    info!("Binance spot user data stream reconnected");
+                    info!("Binance spot user data stream connected");
                     return;
                 }
-                Err(error) => warn!("Binance spot user data stream reconnect failed: {error:#}"),
+                Err(error) => {
+                    warn!("Binance spot user data stream connect failed: {error:#}");
+                    attempts = attempts.saturating_add(1);
+                }
             }
         }
     }
@@ -199,12 +224,25 @@ where
 
     async fn read_or_renew(&mut self, renewal: &mut tokio::time::Interval) -> Result<()> {
         loop {
-            let message_result = tokio::select! {
+            let message_result_option = tokio::select! {
                 message_result = self.connection.next_message(&self.clock) => Some(message_result),
                 _ = renewal.tick() => None,
             };
-            match message_result {
-                Some(Ok(_)) => {}
+            match message_result_option {
+                Some(Ok(received)) => match received.message {
+                    Message::Text(text) => {
+                        info!("received Binance futures user data message: {text}");
+                    }
+                    Message::Binary(bytes) => {
+                        let byte_count = bytes.len();
+                        info!(
+                            "received Binance futures user data binary message: {byte_count} bytes"
+                        );
+                    }
+                    _ => {
+                        // AI TODO: 同理, 添加unreachable macro的调用
+                    }
+                },
                 Some(Err(error)) => return Err(error),
                 None => {
                     self.renew().await?;
@@ -213,10 +251,18 @@ where
         }
     }
 
-    async fn reconnect(&mut self) {
-        let mut attempts = 0u32;
+    async fn connect_with_retry(&mut self, initial_attempts: u32) {
+        let mut attempts = initial_attempts;
+        if attempts == 0 {
+            match self.connect().await {
+                Ok(()) => return,
+                Err(error) => {
+                    warn!("initial Binance futures user data connect failed: {error:#}");
+                    attempts = 1;
+                }
+            }
+        }
         loop {
-            attempts = attempts.saturating_add(1);
             let delay = exponential_backoff(attempts, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
             info!(
                 "reconnecting Binance futures user data stream (attempt {attempts}) in {delay:?}"
@@ -224,15 +270,20 @@ where
             sleep(delay).await;
             match self.connect().await {
                 Ok(()) => {
-                    info!("Binance futures user data stream reconnected");
+                    info!("Binance futures user data stream connected");
                     return;
                 }
-                Err(error) => warn!("Binance futures user data stream reconnect failed: {error:#}"),
+                Err(error) => {
+                    warn!("Binance futures user data stream connect failed: {error:#}");
+                    attempts = attempts.saturating_add(1);
+                }
             }
         }
     }
 
+    /// Connects (retrying on startup failures) and maintains the stream across disconnections.
     pub(super) async fn run(mut self) {
+        self.connect_with_retry(0).await;
         loop {
             let mut renewal = interval(LISTEN_KEY_RENEWAL_INTERVAL);
             renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -240,7 +291,7 @@ where
             if let Err(error) = self.read_or_renew(&mut renewal).await {
                 warn!("Binance futures user data stream disconnected: {error:#}; reconnecting");
             }
-            self.reconnect().await;
+            self.connect_with_retry(1).await;
         }
     }
 }
@@ -278,50 +329,8 @@ mod tests {
         assert!(!target.log_url().contains("listen-key"));
     }
 
-    #[tokio::test]
-    async fn spot_user_data_subscribes() {
-        let clock = MockClock::new(NOW_NANOSECONDS);
-        let (client, venue) = mock_websocket(clock.clone());
-        venue.respond_with(Arc::new(|message| {
-            let Message::Text(text) = message else {
-                return None;
-            };
-            let request: Value = from_str(text.as_str()).ok()?;
-            if request.get("method").and_then(Value::as_str)
-                != Some("userDataStream.subscribe.signature")
-            {
-                return None;
-            }
-            Some(Message::text(
-                r#"{"id":"1","status":200,"result":{"subscriptionId":0}}"#,
-            ))
-        }));
-        let mut spot =
-            SpotUserDataStream::new(client, super::super::HEARTBEAT, test_api_key(), true, clock);
-        spot.connect().await.expect("the subscription succeeds");
-
-        let mut connection = venue.expect_connection();
-        let Message::Text(text) = connection.expect_received() else {
-            panic!("the subscription request is text");
-        };
-        let request: Value = from_str(text.as_str()).expect("the request is JSON");
-        assert_eq!(
-            Some("userDataStream.subscribe.signature"),
-            request.get("method").and_then(Value::as_str)
-        );
-        assert_eq!(
-            Some("test-api-key"),
-            request.pointer("/params/apiKey").and_then(Value::as_str)
-        );
-        let timestamp = request
-            .pointer("/params/timestamp")
-            .and_then(Value::as_u64)
-            .expect("the request carries a timestamp");
-        assert_eq!(NOW_NANOSECONDS.get() / 1_000_000, timestamp);
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn spot_user_data_reconnects_after_a_read_failure() {
+    async fn spot_user_data_subscribes_logs_messages_and_reconnects() {
         let clock = MockClock::new(NOW_NANOSECONDS);
         let (client, venue) = mock_websocket(clock.clone());
         let subscriptions = Arc::new(AtomicUsize::new(0));
@@ -341,15 +350,28 @@ mod tests {
                 r#"{"id":"1","status":200,"result":{"subscriptionId":0}}"#,
             ))
         }));
-        let mut spot =
+        let spot =
             SpotUserDataStream::new(client, super::super::HEARTBEAT, test_api_key(), true, clock);
-        spot.connect()
-            .await
-            .expect("the initial subscription succeeds");
-        assert_eq!(1, subscriptions.load(Ordering::SeqCst));
-        let first_connection = venue.expect_connection();
-
         let task = tokio::spawn(spot.run());
+        for _ in 0..50 {
+            if subscriptions.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(1, subscriptions.load(Ordering::SeqCst));
+        let mut first_connection = venue.expect_connection();
+        let Message::Text(text) = first_connection.expect_received() else {
+            panic!("the subscription request is text");
+        };
+        let request: Value = from_str(text.as_str()).expect("the request is JSON");
+        assert_eq!(
+            Some("test-api-key"),
+            request.pointer("/params/apiKey").and_then(Value::as_str)
+        );
+
+        first_connection.send(Message::text(r#"{"e":"executionReport"}"#));
+        tokio::task::yield_now().await;
         first_connection.break_read();
         tokio::time::sleep(Duration::from_secs(2)).await;
         for _ in 0..100 {
@@ -358,99 +380,83 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-
         assert_eq!(2, subscriptions.load(Ordering::SeqCst));
         let second_connection = venue.expect_connection();
         assert_eq!(SPOT_WS_API_DEMO, second_connection.url);
         task.abort();
     }
 
-    struct MockListenKeySource;
-
-    impl ListenKeySource for MockListenKeySource {
-        async fn create(&self, _api_key: &SecretString) -> Result<SecretString> {
-            Ok(SecretString::from("listen-key".to_owned()))
-        }
-
-        async fn renew(&self, _api_key: &SecretString) -> Result<()> {
-            Ok(())
-        }
-    }
-
     struct CountingListenKeySource {
         creates: Arc<AtomicUsize>,
+        renews: Arc<AtomicUsize>,
     }
 
     impl ListenKeySource for CountingListenKeySource {
         async fn create(&self, _api_key: &SecretString) -> Result<SecretString> {
-            self.creates.fetch_add(1, Ordering::SeqCst);
+            let count = self.creates.fetch_add(1, Ordering::SeqCst);
+            if count == 0 {
+                bail!("transient startup error");
+            }
             Ok(SecretString::from("listen-key".to_owned()))
         }
 
         async fn renew(&self, _api_key: &SecretString) -> Result<()> {
+            self.renews.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
 
-    #[tokio::test]
-    async fn futures_user_data_connects_with_listen_key() {
-        let clock = MockClock::new(NOW_NANOSECONDS);
-        let (client, venue) = mock_websocket(clock.clone());
-        let mut futures = FuturesUserDataStream::new(
-            client,
-            super::super::HEARTBEAT,
-            MockListenKeySource,
-            SecretString::from("test-api-key".to_owned()),
-            true,
-            clock,
-        );
-        futures.connect().await.expect("the stream connects");
-
-        let connection = venue.expect_connection();
-        assert_eq!(
-            FUTURES_STREAM_DEMO.to_owned() + "listen-key",
-            connection.url
-        );
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn futures_user_data_reconnects_after_a_read_failure() {
+    async fn futures_user_data_retries_initial_connect_renews_and_reconnects() {
         let clock = MockClock::new(NOW_NANOSECONDS);
         let (client, venue) = mock_websocket(clock.clone());
+        venue.respond_with(Arc::new(|message| match message {
+            Message::Ping(payload) => Some(Message::Pong(payload.clone())),
+            _ => None,
+        }));
         let creates = Arc::new(AtomicUsize::new(0));
-        let mut futures = FuturesUserDataStream::new(
+        let renews = Arc::new(AtomicUsize::new(0));
+        let futures = FuturesUserDataStream::new(
             client,
             super::super::HEARTBEAT,
             CountingListenKeySource {
                 creates: Arc::clone(&creates),
+                renews: Arc::clone(&renews),
             },
             SecretString::from("test-api-key".to_owned()),
             true,
             clock,
         );
-        futures
-            .connect()
-            .await
-            .expect("the initial connection succeeds");
-        assert_eq!(1, creates.load(Ordering::SeqCst));
-        let first_connection = venue.expect_connection();
-
         let task = tokio::spawn(futures.run());
-        first_connection.break_read();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        for _ in 0..100 {
+        for _ in 0..50 {
             if creates.load(Ordering::SeqCst) >= 2 {
                 break;
             }
             tokio::task::yield_now().await;
         }
-
-        assert_eq!(2, creates.load(Ordering::SeqCst));
-        let second_connection = venue.expect_connection();
+        let first_connection = venue.expect_connection();
         assert_eq!(
             FUTURES_STREAM_DEMO.to_owned() + "listen-key",
-            second_connection.url
+            first_connection.url
         );
+        first_connection.send(Message::text(r#"{"e":"ORDER_TRADE_UPDATE"}"#));
+        // Step in 10-second increments so WebSocket heartbeats exchange Ping/Pong instead of
+        // jumping 30 minutes in one shot past `dead_after_silence`.
+        for _ in 0..181 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        assert!(renews.load(Ordering::SeqCst) >= 1);
+
+        first_connection.break_read();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for _ in 0..100 {
+            if creates.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(3, creates.load(Ordering::SeqCst));
         task.abort();
     }
 }

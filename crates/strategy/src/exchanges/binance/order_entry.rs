@@ -1,358 +1,448 @@
-//! Binance order entry over the synchronous WebSocket API.
+//! Binance order entry over the shared async WebSocket layer on Hot Core 2.
 //!
-//! The background runtime builds a blocking connection and hands it to the strategy main thread.
-//! From then on the main thread owns the socket; this file only encodes requests, records the
-//! response frames and keeps the connection alive. Response contents are not interpreted yet.
+//! Reuses `layline::websocket::WebSocketConnection` (with `TCP_NODELAY`), encodes requests without
+//! heap maps or JSON ASTs, logs strictly after sending, and logs received response frames as
+//! temporary scaffold output.
 
-use std::collections::BTreeMap;
-use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::Result;
 use secrecy::SecretString;
-use tokio::net::lookup_host;
-use tokio::task::spawn_blocking;
-use tokio::time::timeout;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::sleep;
 use tracing::{info, warn};
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Error as TungsteniteError, Message, WebSocket};
 
 use super::HEARTBEAT;
 use super::endpoint::{
     FUTURES_WS_API_DEMO, FUTURES_WS_API_LIVE, SPOT_WS_API_DEMO, SPOT_WS_API_LIVE,
 };
-use super::signing::signed_request;
-use crate::order::{ClientOrderId, Order, OrderType, RequestId};
-use crate::order_entry::{OrderEntryConnection, OrderEntryKey};
+use super::signing::{
+    encode_cancel_request, encode_place_request, log_sent_cancel, log_sent_place,
+};
+use crate::protocol::{ExecutionEvent, OrderCommand, VenueMarketKey};
+use layline::backoff::exponential_backoff;
 use layline::gnosis::binance::BinanceApiKey;
-use layline::gnosis::client::GnosisClient;
-use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{Side, UnderlyingType};
+use layline::time::Clock;
+use layline::types::{Exchange, UnderlyingType};
+use layline::websocket::{Message, WebSocketClient, WebSocketConnection, WebSocketTarget};
 
-const RESPONSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+// AI TODO: 我已经看到好几次类似的定义了, 我们真的有必要每一个文件都写一次这两个HardCode的值? 真的不能拥有一个更加统一的定义吗?
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-/// Builds a Binance order entry session in the background. The blocking connect runs on a blocking
-/// worker so the strategy main thread never waits for DNS, TLS or the WebSocket handshake.
-pub(crate) async fn build_connection(
-    key: OrderEntryKey,
-    demo: bool,
-    gnosis_client: GnosisClient,
-) -> Result<Box<dyn OrderEntryConnection>> {
-    let api_key: BinanceApiKey = gnosis_client
-        .fetch(demo)
-        .await
-        .context("failed to fetch the Binance trading gnosis for order entry")?;
-    let url = match (key.underlying_type, demo) {
+pub(super) fn order_entry_url(underlying_type: UnderlyingType, demo: bool) -> &'static str {
+    match (underlying_type, demo) {
         (UnderlyingType::Spot, true) => SPOT_WS_API_DEMO,
         (UnderlyingType::Spot, false) => SPOT_WS_API_LIVE,
         (UnderlyingType::Perpetual, true) => FUTURES_WS_API_DEMO,
         (UnderlyingType::Perpetual, false) => FUTURES_WS_API_LIVE,
-    };
-    let underlying_type = key.underlying_type;
-    info!("connecting Binance order entry to {url} for {underlying_type:?}");
-    let parsed_url = url::Url::parse(url).context("invalid Binance order entry URL")?;
-    let host = parsed_url
-        .host_str()
-        .context("Binance order entry URL has no host")?
-        .to_owned();
-    let port = parsed_url
-        .port_or_known_default()
-        .context("Binance order entry URL has no port")?;
-    let addresses = timeout(HEARTBEAT.connect_timeout, lookup_host((host, port)))
-        .await
-        .context("Binance order entry DNS lookup timed out")?
-        .context("failed to resolve Binance order entry host")?
-        .collect::<Vec<_>>();
-
-    // The synchronous tungstenite handshake blocks; it must not run on a tokio worker thread.
-    let websocket =
-        spawn_blocking(move || connect_blocking(url, &addresses, HEARTBEAT.connect_timeout))
-            .await
-            .context("Binance order entry connect task failed")??;
-    info!(
-        "Binance order entry connected for {:?}",
-        key.underlying_type
-    );
-
-    let secret_key = api_key.secret_key();
-    let api_key = api_key.api_key();
-    Ok(Box::new(BinanceOrderEntryConnection {
-        websocket,
-        api_key,
-        secret_key,
-        underlying_type: key.underlying_type,
-        last_received: Instant::now(),
-        last_ping_sent: Instant::now(),
-        next_poll_at: Instant::now(),
-        pending_responses: 0,
-    }))
-}
-
-fn connect_blocking(
-    url: &'static str,
-    addresses: &[SocketAddr],
-    timeout: Duration,
-) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
-    let mut last_error_option: Option<anyhow::Error> = None;
-    for address in addresses {
-        let stream = match TcpStream::connect_timeout(address, timeout) {
-            Ok(stream) => stream,
-            Err(error) => {
-                last_error_option = Some(error.into());
-                continue;
-            }
-        };
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        let (mut websocket, response) = match tungstenite::client_tls(url, stream) {
-            Ok(connected) => connected,
-            Err(error) => {
-                last_error_option = Some(anyhow!("WebSocket handshake failed: {error}"));
-                continue;
-            }
-        };
-        let status = response.status();
-        info!("Binance order entry WebSocket handshake returned {status}");
-        configure_socket(&mut websocket)?;
-        return Ok(websocket);
-    }
-    Err(last_error_option.unwrap_or_else(|| anyhow!("Binance order entry resolved no addresses")))
-}
-
-fn configure_socket(websocket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> Result<()> {
-    match websocket.get_mut() {
-        MaybeTlsStream::Plain(stream) => configure_tcp_stream(stream),
-        MaybeTlsStream::Rustls(stream) => configure_tcp_stream(&mut stream.sock),
-        _ => bail!("unsupported Binance order entry WebSocket stream"),
     }
 }
 
-fn configure_tcp_stream(stream: &mut TcpStream) -> Result<()> {
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
-    stream.set_nonblocking(true)?;
-    Ok(())
-}
-
-struct BinanceOrderEntryConnection {
-    websocket: WebSocket<MaybeTlsStream<TcpStream>>,
+/// Drives one Binance market's (`Spot` or `Perpetual`) order-entry WebSocket session on Core 2.
+pub(crate) struct BinanceOrderEntry<WebSocket, TimeSource> {
+    connection: WebSocketConnection<WebSocket>,
     api_key: SecretString,
     secret_key: SecretString,
     underlying_type: UnderlyingType,
-    last_received: Instant,
-    last_ping_sent: Instant,
-    next_poll_at: Instant,
-    pending_responses: u32,
+    demo: bool,
+    clock: TimeSource,
+    connected_flag: Arc<AtomicBool>,
 }
 
-impl BinanceOrderEntryConnection {
-    /// Sends one order request and counts the response it will produce.
-    fn send_request(&mut self, method: &str, request_id: u64, request: String) -> Result<()> {
-        self.write_message(Message::text(request))?;
-        self.pending_responses = self.pending_responses.saturating_add(1);
-        self.next_poll_at = Instant::now();
+impl<WebSocket, TimeSource> BinanceOrderEntry<WebSocket, TimeSource>
+where
+    WebSocket: WebSocketClient,
+    TimeSource: Clock + Clone + Send + 'static,
+{
+    pub(crate) fn new(
+        client: WebSocket,
+        api_key: BinanceApiKey,
+        underlying_type: UnderlyingType,
+        demo: bool,
+        clock: TimeSource,
+        connected_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            connection: WebSocketConnection::new(client, HEARTBEAT),
+            api_key: api_key.api_key(),
+            secret_key: api_key.secret_key(),
+            underlying_type,
+            demo,
+            clock,
+            connected_flag,
+        }
+    }
+
+    fn venue_market_key(&self) -> VenueMarketKey {
+        VenueMarketKey {
+            exchange: Exchange::Binance,
+            underlying_type: self.underlying_type,
+        }
+    }
+
+    pub(crate) async fn connect(&mut self) -> Result<()> {
+        let url = order_entry_url(self.underlying_type, self.demo);
         let underlying_type = self.underlying_type;
-        info!("sent Binance {underlying_type:?} {method} request id={request_id}");
+        info!("connecting Binance {underlying_type:?} order entry to {url}");
+        self.connection
+            .connect(&WebSocketTarget::new(url), None)
+            .await?;
+        info!("Binance {underlying_type:?} order entry connected");
         Ok(())
     }
 
-    /// Queues one WebSocket message and flushes what the socket accepts now.
-    ///
-    /// `WouldBlock` is not a send failure: the socket is non-blocking, so it may accept only part
-    /// of the bytes or none at all for the moment. Tungstenite keeps the unsent frame in its write
-    /// buffer, and the next poll flushes it again. Treating this as an error
-    /// would drop or duplicate a request that may already be partially written.
-    fn write_message(&mut self, message: Message) -> Result<()> {
-        match self.websocket.write(message) {
-            Ok(()) => {}
-            Err(error) if is_would_block(&error) => {
-                warn!(
-                    "Binance order entry write would block; leaving the frame buffered for the next poll"
-                );
+    /// Sends one `OrderCommand` over the active WebSocket: wire frame first, log after flush.
+    pub(crate) async fn send_command(&mut self, command: OrderCommand) -> Result<()> {
+        let now = self.clock.now();
+        match command {
+            OrderCommand::Place(place) => {
+                let (frame, timestamp_milliseconds) =
+                    encode_place_request(&place, &self.api_key, &self.secret_key, now)?;
+                self.connection.send_text(frame).await?;
+                log_sent_place(&place, timestamp_milliseconds);
             }
-            Err(error) => return Err(error.into()),
-        }
-        match self.websocket.flush() {
-            Ok(()) => {}
-            Err(error) if is_would_block(&error) => {
-                warn!(
-                    "Binance order entry flush would block; leaving the write buffer for the next poll"
-                );
+            OrderCommand::Cancel(cancel) => {
+                let (frame, timestamp_milliseconds) =
+                    encode_cancel_request(&cancel, &self.api_key, &self.secret_key, now)?;
+                self.connection.send_text(frame).await?;
+                log_sent_cancel(&cancel, timestamp_milliseconds);
             }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
-    }
-
-    /// Flushes pending frames without blocking; `WouldBlock` leaves them buffered for the next
-    /// poll.
-    fn flush(&mut self) -> Result<()> {
-        match self.websocket.flush() {
-            Ok(()) => Ok(()),
-            Err(error) if is_would_block(&error) => {
-                warn!(
-                    "Binance order entry flush would block; leaving the write buffer for the next poll"
-                );
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn check_heartbeat(&mut self, now: Instant) -> Result<()> {
-        let silence = now.saturating_duration_since(self.last_received);
-        if silence >= HEARTBEAT.dead_after_silence {
-            bail!("Binance order entry connection has been silent for {silence:?}");
-        }
-        let since_ping = now.saturating_duration_since(self.last_ping_sent);
-        if silence >= HEARTBEAT.ping_after_idle && since_ping >= HEARTBEAT.ping_after_idle {
-            self.write_message(Message::Ping(Default::default()))?;
-            self.last_ping_sent = now;
-            info!("sent a Binance order entry heartbeat ping");
         }
         Ok(())
     }
 
-    fn place_params(&self, order: &Order, exchange_symbol: &str) -> BTreeMap<&'static str, String> {
-        let mut params = BTreeMap::new();
-        params.insert("symbol", exchange_symbol.to_owned());
-        params.insert(
-            "side",
-            match order.side {
-                Side::Buy => "BUY",
-                Side::Sell => "SELL",
-            }
-            .to_owned(),
-        );
-        params.insert(
-            "type",
-            match order.order_type {
-                OrderType::Limit => "LIMIT",
-                OrderType::Market => "MARKET",
-            }
-            .to_owned(),
-        );
-        params.insert("quantity", order.size.to_string());
-        params.insert("newClientOrderId", order.client_order_id.clone());
-        if order.order_type == OrderType::Limit {
-            params.insert(
-                "timeInForce",
-                if order.post_only { "GTX" } else { "GTC" }.to_owned(),
-            );
-            params.insert("price", order.price.to_string());
-        }
-        if order.reduce_only && self.underlying_type == UnderlyingType::Perpetual {
-            params.insert("reduceOnly", "true".to_owned());
-        }
-        params
-    }
-}
-
-impl OrderEntryConnection for BinanceOrderEntryConnection {
-    fn send_place(
-        &mut self,
-        order: &Order,
-        exchange_symbol: &str,
-        request_id: RequestId,
-    ) -> Result<()> {
-        let now = get_current_timestamp_nanoseconds();
-        let params = self.place_params(order, exchange_symbol);
-        let request = signed_request(
-            "order.place",
-            request_id.get(),
-            params,
-            &self.api_key,
-            &self.secret_key,
-            now,
-        )?;
-        let underlying_type = self.underlying_type;
-        let side = order.side;
-        let order_type = order.order_type;
-        let price = order.price;
-        let size = order.size;
-        let client_order_id = &order.client_order_id;
-        info!(
-            "placing Binance {underlying_type:?} order client_order_id={client_order_id} symbol={exchange_symbol} side={side:?} type={order_type:?} price={price} size={size}"
-        );
-        self.send_request("order.place", request_id.get(), request)
-    }
-
-    fn send_cancel(
-        &mut self,
-        client_order_id: &ClientOrderId,
-        exchange_symbol: &str,
-        request_id: RequestId,
-    ) -> Result<()> {
-        let now = get_current_timestamp_nanoseconds();
-        let mut params = BTreeMap::new();
-        params.insert("symbol", exchange_symbol.to_owned());
-        params.insert("origClientOrderId", client_order_id.to_owned());
-        let request = signed_request(
-            "order.cancel",
-            request_id.get(),
-            params,
-            &self.api_key,
-            &self.secret_key,
-            now,
-        )?;
-        let underlying_type = self.underlying_type;
-        info!(
-            "canceling Binance {underlying_type:?} order client_order_id={client_order_id} symbol={exchange_symbol}"
-        );
-        self.send_request("order.cancel", request_id.get(), request)
-    }
-
-    fn poll(&mut self, now: Instant) -> Result<()> {
-        self.flush()?;
+    /// Maintains the order-entry session, draining commands while connected and rejecting commands
+    /// that arrive while disconnected as `CommandNotSent` so no stale order ever survives a
+    /// reconnect delay.
+    pub(crate) async fn run(
+        mut self,
+        mut commands: UnboundedReceiver<OrderCommand>,
+        emit_event: impl Fn(ExecutionEvent),
+    ) {
+        let venue_market_key = self.venue_market_key();
+        let mut is_initial = true;
         loop {
-            match self.websocket.read() {
-                Ok(message) => {
-                    self.last_received = now;
-                    match message {
-                        Message::Text(text) => {
-                            self.pending_responses = self.pending_responses.saturating_sub(1);
-                            info!("received Binance order entry message: {text}");
-                        }
-                        Message::Binary(bytes) => {
-                            self.pending_responses = self.pending_responses.saturating_sub(1);
-                            info!(
-                                "received Binance order entry binary message: {} bytes",
-                                bytes.len()
-                            );
-                        }
-                        Message::Close(frame) => {
-                            let _ = self.flush();
-                            bail!("Binance order entry connection closed: {frame:?}");
-                        }
-                        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
-                    }
-                    self.flush()?;
-                }
-                Err(error) if is_would_block(&error) => break,
-                Err(TungsteniteError::ConnectionClosed | TungsteniteError::AlreadyClosed) => {
-                    bail!("Binance order entry connection closed");
-                }
-                Err(error) => return Err(error.into()),
+            if !self
+                // AI TODO: 这里initial attempts的处理非常不好, 从调用方的视角看, 这就是个bool, 那直接传initial不就好了? 干嘛弄的这么麻烦?
+                .connect_until_ready(if is_initial { 0 } else { 1 }, &mut commands, &emit_event)
+                .await
+            {
+                return;
+            }
+            is_initial = false;
+            self.connected_flag.store(true, Ordering::Release);
+            emit_event(ExecutionEvent::OrderEntryStatusChanged {
+                market: venue_market_key,
+                ready: true,
+            });
+
+            let closed = self.serve_connected(&mut commands, &emit_event).await;
+            self.connected_flag.store(false, Ordering::Release);
+            emit_event(ExecutionEvent::OrderEntryStatusChanged {
+                market: venue_market_key,
+                ready: false,
+            });
+            drain_unsent_commands(&mut commands, &emit_event);
+            if closed {
+                return;
             }
         }
-        self.check_heartbeat(now)?;
-        self.next_poll_at = if self.pending_responses > 0 {
-            now + RESPONSE_POLL_INTERVAL
-        } else {
-            let next_ping = (self.last_received + HEARTBEAT.ping_after_idle)
-                .max(self.last_ping_sent + HEARTBEAT.ping_after_idle);
-            let dead = self.last_received + HEARTBEAT.dead_after_silence;
-            next_ping.min(dead)
-        };
-        Ok(())
     }
 
-    fn next_poll_time(&self) -> Instant {
-        self.next_poll_at
+    /// Returns `true` when connected, or `false` if the command channel closed (worker shutdown).
+    async fn connect_until_ready(
+        &mut self,
+        initial_attempts: u32,
+        commands: &mut UnboundedReceiver<OrderCommand>,
+        emit_event: &impl Fn(ExecutionEvent),
+    ) -> bool {
+        let underlying_type = self.underlying_type;
+        let mut attempts = initial_attempts;
+        if attempts == 0 {
+            match self.connect().await {
+                Ok(()) => return true,
+                Err(error) => {
+                    warn!(
+                        "initial Binance {underlying_type:?} order entry connect failed: {error:#}"
+                    );
+                    attempts = 1;
+                }
+            }
+        }
+        loop {
+            drain_unsent_commands(commands, emit_event);
+            let delay = exponential_backoff(attempts, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
+            info!(
+                "reconnecting Binance {underlying_type:?} order entry (attempt {attempts}) in {delay:?}"
+            );
+            tokio::select! {
+                () = sleep(delay) => {}
+                command_option = commands.recv() => {
+                    match command_option {
+                        Some(command) => emit_event(ExecutionEvent::CommandNotSent {
+                            request_id: command.request_id(),
+                        }),
+                        None => return false,
+                    }
+                    continue;
+                }
+            }
+            match self.connect().await {
+                Ok(()) => return true,
+                Err(error) => {
+                    warn!("Binance {underlying_type:?} order entry connect failed: {error:#}");
+                    attempts = attempts.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Serves commands and inbound messages until disconnect (`false`) or channel shutdown (`true`).
+    async fn serve_connected(
+        &mut self,
+        commands: &mut UnboundedReceiver<OrderCommand>,
+        emit_event: &impl Fn(ExecutionEvent),
+    ) -> bool {
+        let underlying_type = self.underlying_type;
+        loop {
+            tokio::select! {
+                biased;
+                command_option = commands.recv() => {
+                    let Some(command) = command_option else {
+                        return true;
+                    };
+                    let request_id = command.request_id();
+                    match self.send_command(command).await {
+                        Ok(()) => {
+                            emit_event(ExecutionEvent::CommandSent { request_id });
+                        }
+                        Err(error) => {
+                            // Bytes may have entered the socket before the error, so mark it sent
+                            // (indeterminate outcome awaiting reconciliation) rather than NotSent.
+                            emit_event(ExecutionEvent::CommandSent { request_id });
+                            warn!(
+                                "Binance {underlying_type:?} order entry send failed for request {request_id}: {error:#}"
+                            );
+                            return false;
+                        }
+                    }
+                }
+                received_result = self.connection.next_message(&self.clock) => {
+                    match received_result {
+                        Ok(received) => match received.message {
+                            Message::Text(text) => {
+                                info!("received Binance {underlying_type:?} order entry message: {text}");
+                            }
+                            Message::Binary(bytes) => {
+                                let byte_count = bytes.len();
+                                info!(
+                                    "received Binance {underlying_type:?} order entry binary message: {byte_count} bytes"
+                                );
+                            }
+                            _ => {
+                                // AI TODO: 这里应该添加unreachable macro, 应为其他类型的消息按理说, 已经被layline中的websocket实现处理过了.
+                            }
+                        },
+                        Err(error) => {
+                            warn!("Binance {underlying_type:?} order entry disconnected: {error:#}");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-fn is_would_block(error: &TungsteniteError) -> bool {
-    matches!(error, TungsteniteError::Io(error) if error.kind() == ErrorKind::WouldBlock)
+fn drain_unsent_commands(
+    commands: &mut UnboundedReceiver<OrderCommand>,
+    emit_event: &impl Fn(ExecutionEvent),
+) {
+    // AI TODO: 这里用recv many会不会更好? 节省每次调用try recv的开销
+    while let Ok(command) = commands.try_recv() {
+        emit_event(ExecutionEvent::CommandNotSent {
+            request_id: command.request_id(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Mutex;
+
+    use rust_decimal::dec;
+    use serde_json::{Value, from_str};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+    use crate::order::{ClientOrderId, OrderType};
+    use crate::protocol::{CancelOrderCommand, ExchangeSymbol, PlaceOrderCommand};
+    use layline::testing::MockClock;
+    use layline::types::Side;
+    use layline::websocket::testing::mock_websocket;
+
+    const NOW_NANOSECONDS: NonZeroU64 =
+        NonZeroU64::new(1_792_800_000_000_000_000).expect("not zero");
+
+    fn test_api_key() -> BinanceApiKey {
+        from_str(r#"{"api_key":"test-api-key","secret_key":"test-secret-key"}"#)
+            .expect("the test key parses")
+    }
+
+    fn sample_place(request_number: u64) -> OrderCommand {
+        let request_id = NonZeroU64::new(request_number).expect("nonzero");
+        OrderCommand::Place(PlaceOrderCommand {
+            request_id,
+            client_order_id: ClientOrderId::from_nanoseconds(request_id),
+            venue_market_key: VenueMarketKey {
+                exchange: Exchange::Binance,
+                underlying_type: UnderlyingType::Spot,
+            },
+            exchange_symbol: ExchangeSymbol::new("BTCUSDT").expect("valid"),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            price: dec!(100),
+            size: dec!(0.1),
+            post_only: false,
+            reduce_only: false,
+        })
+    }
+
+    fn sample_cancel(request_number: u64) -> OrderCommand {
+        let request_id = NonZeroU64::new(request_number).expect("nonzero");
+        OrderCommand::Cancel(CancelOrderCommand {
+            request_id,
+            client_order_id: ClientOrderId::from_nanoseconds(request_id),
+            venue_market_key: VenueMarketKey {
+                exchange: Exchange::Binance,
+                underlying_type: UnderlyingType::Spot,
+            },
+            exchange_symbol: ExchangeSymbol::new("BTCUSDT").expect("valid"),
+        })
+    }
+
+    #[test]
+    fn selects_endpoints_by_underlying_and_demo() {
+        assert_eq!(
+            SPOT_WS_API_DEMO,
+            order_entry_url(UnderlyingType::Spot, true)
+        );
+        assert_eq!(
+            SPOT_WS_API_LIVE,
+            order_entry_url(UnderlyingType::Spot, false)
+        );
+        assert_eq!(
+            FUTURES_WS_API_DEMO,
+            order_entry_url(UnderlyingType::Perpetual, true)
+        );
+        assert_eq!(
+            FUTURES_WS_API_LIVE,
+            order_entry_url(UnderlyingType::Perpetual, false)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn order_entry_sends_commands_logs_replies_and_bounces_commands_while_reconnecting() {
+        let clock = MockClock::new(NOW_NANOSECONDS);
+        let (client, venue) = mock_websocket(clock.clone());
+        let connected_flag = Arc::new(AtomicBool::new(false));
+        let order_entry = BinanceOrderEntry::new(
+            client,
+            test_api_key(),
+            UnderlyingType::Spot,
+            true,
+            clock,
+            Arc::clone(&connected_flag),
+        );
+        let (command_sender, command_receiver) = unbounded_channel();
+        let events: Arc<Mutex<Vec<ExecutionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_events = Arc::clone(&events);
+
+        let task = tokio::spawn(order_entry.run(command_receiver, move |event| {
+            recorded_events
+                .lock()
+                .expect("events mutex not poisoned")
+                .push(event);
+        }));
+
+        for _ in 0..20 {
+            if connected_flag.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(connected_flag.load(Ordering::Acquire));
+        let mut first_connection = venue.expect_connection();
+
+        command_sender
+            .send(sample_place(10))
+            .expect("receiver is alive");
+        command_sender
+            .send(sample_cancel(11))
+            .expect("receiver is alive");
+        first_connection.send(Message::text(r#"{"id":"10","status":200}"#));
+        first_connection.send(Message::Binary(vec![1_u8, 2, 3].into()));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        let Message::Text(place_json) = first_connection.expect_received() else {
+            panic!("place frame is text");
+        };
+        let place_val: Value = from_str(place_json.as_str()).expect("valid JSON");
+        assert_eq!("order.place", place_val["method"]);
+        let Message::Text(cancel_json) = first_connection.expect_received() else {
+            panic!("cancel frame is text");
+        };
+        let cancel_val: Value = from_str(cancel_json.as_str()).expect("valid JSON");
+        assert_eq!("order.cancel", cancel_val["method"]);
+
+        // Break the connection; while sleeping in exponential backoff, a newly arrived command
+        // must immediately bounce as `CommandNotSent` rather than waiting for reconnect.
+        first_connection.break_read();
+        for _ in 0..20 {
+            if !connected_flag.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!connected_flag.load(Ordering::Acquire));
+
+        command_sender
+            .send(sample_place(12))
+            .expect("receiver is alive");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        // Advance past backoff so reconnect completes, then drop sender for clean shutdown.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for _ in 0..20 {
+            if connected_flag.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(connected_flag.load(Ordering::Acquire));
+        let _second_connection = venue.expect_connection();
+
+        drop(command_sender);
+        task.await
+            .expect("order entry exits cleanly on channel close");
+
+        let captured = events.lock().expect("events mutex not poisoned");
+        assert!(captured.contains(&ExecutionEvent::CommandSent {
+            request_id: NonZeroU64::new(10).expect("nonzero"),
+        }));
+        assert!(captured.contains(&ExecutionEvent::CommandSent {
+            request_id: NonZeroU64::new(11).expect("nonzero"),
+        }));
+        assert!(captured.contains(&ExecutionEvent::CommandNotSent {
+            request_id: NonZeroU64::new(12).expect("nonzero"),
+        }));
+    }
 }

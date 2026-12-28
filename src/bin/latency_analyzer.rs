@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::panic::set_hook;
 use std::path::{Path, PathBuf};
-use std::process::exit;
+use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -12,29 +11,21 @@ use clap::Parser;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tracing::{error, info, warn};
-use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::latency_bench::LatencyBench;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::logging::init_tracing;
 use layline::types::{MarketData, Topic};
-use strategy::Strategy;
+use strategy::MarketDataConsumer;
 use strategy::config::StrategyConfig;
-use strategy::framework::{self, StrategyNonHotPathRuntime};
-use strategy::order_manager::OrderManager;
-use strategy::position_manager::PositionManager;
+use strategy::framework::{self, StrategyNonHotPathRuntime, install_panic_hook};
 
-const SUCCESS_EXIT_CODE: i32 = 0;
-const FAILURE_EXIT_CODE: i32 = 1;
 /// How many market data snapshots may wait for the printer; a burst beyond that is dropped and
 /// counted, so a slow printer can never slow the polling thread.
 const SNAPSHOT_QUEUE_CAPACITY: usize = 256;
 /// A debug build prints one sample of each topic per minute, enough for a human to check the data;
 /// a release build does not print at all.
 const DEFAULT_DATA_PRINT_INTERVAL_SECONDS: i64 = if RELEASE_BUILD { -1 } else { 60 };
-
-/// Dropping the guard flushes buffered log lines; `exit` runs no destructors, so it is dropped by hand.
-static LOG_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 
 /// How often the strategy prints the market data it receives, independently of the latency report.
 /// Only a debug build may print: a release build is the measurement probe and refuses to start with
@@ -149,26 +140,21 @@ async fn run_snapshot_printer(mut receiver: Receiver<MarketData>, dropped: Arc<A
     }
 }
 
-struct LatencyStrategy {
+struct LatencyConsumer {
     bench: LatencyBench,
     snapshots: DataSnapshots,
 }
 
-impl Strategy for LatencyStrategy {
-    fn on_market_data(
-        &mut self,
-        data: &MarketData,
-        received_at_nanoseconds: NonZeroU64,
-        order_manager: &mut OrderManager,
-        position_manager: &PositionManager,
-    ) {
-        self.bench.on_market_data(
-            data,
-            received_at_nanoseconds,
-            order_manager,
-            position_manager,
-        );
+impl MarketDataConsumer for LatencyConsumer {
+    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
+        self.bench.on_market_data(data, received_at_nanoseconds);
         self.snapshots.print_if_due(*data, received_at_nanoseconds);
+        if self.bench.flush_requested() {
+            self.bench.close_window();
+        }
+    }
+
+    fn on_idle(&mut self, _now_nanoseconds: NonZeroU64) {
         if self.bench.flush_requested() {
             self.bench.close_window();
         }
@@ -192,44 +178,18 @@ struct Arguments {
     data_print_interval_seconds: i64,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    *LOG_GUARD
-        .lock()
-        .expect("nothing panics while holding LOG_GUARD") = Some(init_tracing());
-    exit_on_panic();
+    let _log_guard = install_panic_hook(init_tracing());
     let build_profile = build_profile();
     info!("{build_profile} build of commit {GIT_COMMIT_HASH}");
     let data_print_mode = DataPrintMode::from_seconds(arguments.data_print_interval_seconds);
     if let Err(error) = run(&arguments.config, data_print_mode) {
         // `{:?}` keeps the whole context chain.
-        exit_with_error(&format!("fatal: {error:?}"));
+        error!("fatal: {error:?}");
+        return ExitCode::FAILURE;
     }
-    flush_logs_and_exit(SUCCESS_EXIT_CODE);
-}
-
-/// A panic anywhere, the hot path or a background task such as resubscribing, stops the whole
-/// strategy: the hook runs before tokio would only end the panicking task.
-fn exit_on_panic() {
-    set_hook(Box::new(|panic_info| {
-        exit_with_error(&format!("fatal panic: {panic_info}"))
-    }));
-}
-
-fn exit_with_error(message: &str) -> ! {
-    error!("{message}");
-    flush_logs_and_exit(FAILURE_EXIT_CODE);
-}
-
-fn flush_logs_and_exit(code: i32) -> ! {
-    if let Ok(mut log_guard_option) = LOG_GUARD.lock() {
-        drop(log_guard_option.take());
-    }
-    exit(code);
-}
-
-fn shutdown() {
-    flush_logs_and_exit(SUCCESS_EXIT_CODE);
+    ExitCode::SUCCESS
 }
 
 fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
@@ -240,9 +200,10 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         "a release build reports latency to Celestia, so it refuses to print market data; run a debug build to check the data"
     );
     let strategy_config = StrategyConfig::load(config_path)?;
+    strategy_config.validate_for_read_only_consumer()?;
     let reporting_interval =
         Duration::from_secs(strategy_config.celestia_report_interval_seconds.get());
-    let runtime = StrategyNonHotPathRuntime::start(&strategy_config, shutdown)?;
+    let runtime = StrategyNonHotPathRuntime::start(&strategy_config)?;
     // A debug build's latency numbers must never reach the data being compared; only a release
     // build hands its samples to the framework's Celestia reporter. Process metrics still go
     // through the framework in both builds.
@@ -253,8 +214,8 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
     };
     let bench = LatencyBench::new(reporting_interval, &runtime.handle(), sample_sender_option);
     let snapshots = DataSnapshots::new(&runtime.handle(), data_print_mode);
-    let mut strategy = LatencyStrategy { bench, snapshots };
-    framework::run(&strategy_config, &mut strategy, runtime)
+    let mut consumer = LatencyConsumer { bench, snapshots };
+    framework::run_consumer(&strategy_config, &mut consumer, runtime)
 }
 
 #[cfg(test)]
@@ -482,9 +443,7 @@ mod latency_bench {
     use layline::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
     use layline::time::get_current_timestamp_nanoseconds;
     use layline::types::{MarketData, RingKey};
-    use strategy::Strategy;
-    use strategy::order_manager::OrderManager;
-    use strategy::position_manager::PositionManager;
+    use strategy::MarketDataConsumer;
 
     /// Three figures keep the relative error under 0.1 %, far below what a report needs. The count array
     /// grows with `2 * 10^figures`, so each extra figure multiplies the memory by ten: five figures cost
@@ -815,23 +774,15 @@ mod latency_bench {
         }
     }
 
-    impl Strategy for LatencyBench {
-        fn on_market_data(
-            &mut self,
-            data: &MarketData,
-            received_at_nanoseconds: NonZeroU64,
-            _order_manager: &mut OrderManager,
-            _position_manager: &PositionManager,
-        ) {
+    impl MarketDataConsumer for LatencyBench {
+        fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
             self.record(data, received_at_nanoseconds);
         }
     }
 
     #[cfg(test)]
     fn on_market_data(bench: &mut LatencyBench, data: &MarketData, now: NonZeroU64) {
-        let mut order_manager = OrderManager::default();
-        let position_manager = PositionManager;
-        bench.on_market_data(data, now, &mut order_manager, &position_manager);
+        bench.on_market_data(data, now);
     }
 
     async fn run_window_timer(report_interval: Duration, flush_requested: Arc<AtomicBool>) {

@@ -1,31 +1,26 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::panic::set_hook;
 use std::path::PathBuf;
-use std::process::{ExitCode, exit};
-use std::sync::Mutex;
+use std::process::ExitCode;
 
 use clap::Parser;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
 use tracing::{error, info, warn};
-use tracing_appender::non_blocking::WorkerGuard;
 
+use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::logging::init_tracing;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{Exchange, Instrument, InstrumentRule, MarketData, Side, UnderlyingType};
-use strategy::Strategy;
 use strategy::config::StrategyConfig;
-use strategy::framework::{self, StrategyNonHotPathRuntime};
-use strategy::order::{DesiredState, Order, OrderStatus, OrderType};
+use strategy::framework::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use strategy::order::{ClientOrderId, DesiredState, Order, OrderStatus, OrderType};
 use strategy::order_manager::OrderManager;
-use strategy::position_manager::PositionManager;
+use strategy::{ExecutionContext, Strategy};
 
 const OPERATION_INTERVAL_NANOSECONDS: u64 = 2_000_000_000;
 const MAX_ORDER_NOTIONAL_SIZE: Decimal = dec!(10);
 const PRICE_OFFSET_TICKS: u64 = 5;
-
-static LOG_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 
 #[derive(Parser)]
 #[command(about = "Random demo trading strategy that exercises order placement and cancellation")]
@@ -38,7 +33,7 @@ struct Arguments {
 #[derive(Default)]
 struct RandomStrategy {
     bbo_by_instrument: HashMap<Instrument, (Decimal, Decimal)>,
-    last_operation_nanoseconds: Option<NonZeroU64>,
+    last_operation_nanoseconds_option: Option<NonZeroU64>,
 }
 
 impl Strategy for RandomStrategy {
@@ -46,8 +41,7 @@ impl Strategy for RandomStrategy {
         &mut self,
         data: &MarketData,
         received_at_nanoseconds: NonZeroU64,
-        order_manager: &mut OrderManager,
-        _position_manager: &PositionManager,
+        context: &mut ExecutionContext<'_>,
     ) {
         let MarketData::Bbo(bbo) = data else {
             return;
@@ -58,8 +52,8 @@ impl Strategy for RandomStrategy {
         self.bbo_by_instrument
             .insert(bbo.instrument, (bbo.bid_price, bbo.ask_price));
 
-        let Some(last_operation) = self.last_operation_nanoseconds else {
-            self.last_operation_nanoseconds = Some(received_at_nanoseconds);
+        let Some(last_operation) = self.last_operation_nanoseconds_option else {
+            self.last_operation_nanoseconds_option = Some(received_at_nanoseconds);
             return;
         };
         if received_at_nanoseconds
@@ -69,8 +63,8 @@ impl Strategy for RandomStrategy {
         {
             return;
         }
-        self.last_operation_nanoseconds = Some(received_at_nanoseconds);
-        self.perform_operation(order_manager);
+        self.last_operation_nanoseconds_option = Some(received_at_nanoseconds);
+        self.perform_operation(context.order_manager);
     }
 }
 
@@ -103,8 +97,8 @@ impl RandomStrategy {
         if cancel_selected
             && let Some(client_order_id) = random_in_flight_order_id(order_manager, instrument)
         {
-            match order_manager.cancel(&client_order_id) {
-                Ok(()) => info!("random strategy canceled order {client_order_id} on {instrument}"),
+            match order_manager.cancel(client_order_id) {
+                Ok(_) => info!("random strategy canceled order {client_order_id} on {instrument}"),
                 Err(error) => warn!("random strategy could not cancel {client_order_id}: {error}"),
             }
             return;
@@ -135,16 +129,7 @@ impl RandomStrategy {
         let price = match order_type {
             OrderType::Limit => {
                 let offset_ticks: u64 = rand::random_range(0..=PRICE_OFFSET_TICKS);
-                let offset = Decimal::from(offset_ticks);
-                let raw_price = match side {
-                    Side::Buy => best_bid - rule.price_step * offset,
-                    Side::Sell => best_ask + rule.price_step * offset,
-                };
-                if raw_price <= Decimal::ZERO {
-                    rule.price_step
-                } else {
-                    raw_price
-                }
+                snap_limit_price(side, best_bid, best_ask, rule.price_step, offset_ticks)
             }
             OrderType::Market => Decimal::ZERO,
         };
@@ -159,9 +144,9 @@ impl RandomStrategy {
             );
             return;
         };
-        let client_order_id = get_current_timestamp_nanoseconds().get().to_string();
+        let client_order_id = ClientOrderId::from(get_current_timestamp_nanoseconds());
         let order = Order {
-            client_order_id: client_order_id.clone(),
+            client_order_id,
             desired_state: DesiredState::Live,
             filled_size: Decimal::ZERO,
             instrument,
@@ -198,10 +183,31 @@ impl RandomStrategy {
     }
 }
 
+fn snap_limit_price(
+    side: Side,
+    best_bid: Decimal,
+    best_ask: Decimal,
+    price_step: Decimal,
+    offset_ticks: u64,
+) -> Decimal {
+    let offset = Decimal::from(offset_ticks);
+    let raw_price = match side {
+        Side::Buy => best_bid - price_step * offset,
+        Side::Sell => best_ask + price_step * offset,
+    };
+    if raw_price <= Decimal::ZERO {
+        return price_step;
+    }
+    if price_step <= Decimal::ZERO {
+        return raw_price;
+    }
+    (raw_price / price_step).floor() * price_step
+}
+
 fn random_in_flight_order_id(
     order_manager: &OrderManager,
     instrument: Instrument,
-) -> Option<String> {
+) -> Option<ClientOrderId> {
     let candidates = order_manager
         .in_flight_orders()
         .values()
@@ -211,9 +217,7 @@ fn random_in_flight_order_id(
         return None;
     }
     let index = rand::random_range(0..candidates.len());
-    candidates
-        .get(index)
-        .map(|order| order.client_order_id.clone())
+    candidates.get(index).map(|order| order.client_order_id)
 }
 
 fn random_quantity(price: Decimal, rule: &InstrumentRule) -> Option<Decimal> {
@@ -240,60 +244,50 @@ fn random_quantity(price: Decimal, rule: &InstrumentRule) -> Option<Decimal> {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    *LOG_GUARD
-        .lock()
-        .expect("nothing panics while holding LOG_GUARD") = Some(init_tracing());
-    exit_on_panic();
+    let _log_guard = install_panic_hook(init_tracing());
+    let build_profile = build_profile();
+    info!("{build_profile} build of commit {GIT_COMMIT_HASH}");
     let config = match StrategyConfig::load(&arguments.config) {
         Ok(config) => config,
         Err(error) => {
             error!("fatal: {error:#}");
-            flush_logs_and_exit(1);
+            return ExitCode::FAILURE;
         }
     };
     if !config.demo {
         panic!("random_strategy only runs with demo = true");
     }
-    let runtime = match StrategyNonHotPathRuntime::start(&config, shutdown) {
+    let runtime = match StrategyNonHotPathRuntime::start(&config) {
         Ok(runtime) => runtime,
         Err(error) => {
             error!("fatal: {error:#}");
-            flush_logs_and_exit(1);
+            return ExitCode::FAILURE;
         }
     };
     let mut strategy = RandomStrategy::default();
-    match framework::run(&config, &mut strategy, runtime) {
-        Ok(()) => flush_logs_and_exit(0),
+    match framework::run_trading(&config, &mut strategy, runtime) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!("fatal: {error:#}");
-            flush_logs_and_exit(1);
+            ExitCode::FAILURE
         }
     }
-}
-
-fn exit_on_panic() {
-    set_hook(Box::new(|panic_info| {
-        error!("fatal panic: {panic_info}");
-        flush_logs_and_exit(1);
-    }));
-}
-
-fn shutdown() {
-    flush_logs_and_exit(0);
-}
-
-fn flush_logs_and_exit(code: i32) -> ! {
-    if let Ok(mut log_guard_option) = LOG_GUARD.lock() {
-        drop(log_guard_option.take());
-    }
-    exit(code);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::mem::take;
+
+    use anyhow::Result;
     use rust_decimal::dec;
 
     use super::*;
+    use layline::testing::{MockClock, test_bbo, test_instrument, test_trade};
+    use layline::types::{Currency, InstrumentRules};
+    use strategy::engine::{MarketDataSource, TradingCore};
+    use strategy::position_manager::PositionManager;
+    use strategy::protocol::{ExecutionEvent, VenueMarketKey};
+    use strategy::spsc::spsc_channel;
 
     fn rule() -> InstrumentRule {
         InstrumentRule {
@@ -312,6 +306,7 @@ mod tests {
             assert!(quantity >= dec!(0.05));
             assert!(quantity * dec!(100) <= MAX_ORDER_NOTIONAL_SIZE);
         }
+        assert!(random_quantity(Decimal::ZERO, &rule()).is_none());
     }
 
     #[test]
@@ -319,5 +314,136 @@ mod tests {
         let mut expensive_rule = rule();
         expensive_rule.minimum_notional_size = dec!(11);
         assert!(random_quantity(dec!(100), &expensive_rule).is_none());
+    }
+
+    #[test]
+    fn random_strategy_places_and_cancels_orders_across_spot_and_perpetual_bbos() {
+        let spot = test_instrument(
+            Exchange::Binance,
+            Currency::Btc,
+            Currency::Usdt,
+            UnderlyingType::Spot,
+        );
+        let perp = test_instrument(
+            Exchange::Binance,
+            Currency::Btc,
+            Currency::Usdt,
+            UnderlyingType::Perpetual,
+        );
+        let okx = test_instrument(
+            Exchange::Okx,
+            Currency::Btc,
+            Currency::Usdt,
+            UnderlyingType::Spot,
+        );
+
+        let (command_sender, mut command_receiver) = spsc_channel(128);
+        let rules = InstrumentRules::from([(spot, rule()), (perp, rule())]);
+        let mut order_manager = OrderManager::new(command_sender, rules);
+        let position_manager = PositionManager::default();
+        let mut strategy = RandomStrategy::default();
+
+        let base_time = 1_800_000_000_000_000_000u64;
+        let timestamp = |step: u64| {
+            NonZeroU64::new(base_time + step * OPERATION_INTERVAL_NANOSECONDS).expect("nonzero")
+        };
+
+        // Non-BBO and non-Binance messages are ignored.
+        {
+            let mut context = ExecutionContext {
+                order_manager: &mut order_manager,
+                position_manager: &position_manager,
+            };
+            strategy.on_market_data(
+                &MarketData::Trade(test_trade(spot, 1)),
+                timestamp(0),
+                &mut context,
+            );
+            strategy.on_market_data(
+                &MarketData::Bbo(test_bbo(okx, 1)),
+                timestamp(0),
+                &mut context,
+            );
+        }
+        assert!(strategy.bbo_by_instrument.is_empty());
+
+        // Offline market rejects locally without panicking, and sub-interval BBOs are throttled.
+        {
+            let mut context = ExecutionContext {
+                order_manager: &mut order_manager,
+                position_manager: &position_manager,
+            };
+            strategy.on_market_data(
+                &MarketData::Bbo(test_bbo(spot, 1)),
+                timestamp(0),
+                &mut context,
+            );
+            let sub_interval = NonZeroU64::new(base_time + 100).expect("nonzero");
+            strategy.on_market_data(
+                &MarketData::Bbo(test_bbo(perp, 2)),
+                sub_interval,
+                &mut context,
+            );
+            strategy.on_market_data(
+                &MarketData::Bbo(test_bbo(spot, 3)),
+                timestamp(1),
+                &mut context,
+            );
+        }
+        assert!(command_receiver.try_recv().is_none());
+
+        struct BatchSource(Vec<(MarketData, NonZeroU64)>);
+        impl MarketDataSource for BatchSource {
+            fn poll<OnData: FnMut(MarketData, NonZeroU64)>(
+                &mut self,
+                mut on_data: OnData,
+            ) -> Result<usize> {
+                let items = take(&mut self.0);
+                let count = items.len();
+                for (data, time) in items {
+                    on_data(data, time);
+                }
+                Ok(count)
+            }
+        }
+
+        let mut batch = Vec::new();
+        for step in 2..30 {
+            let instrument = if step % 2 == 0 { spot } else { perp };
+            batch.push((MarketData::Bbo(test_bbo(instrument, step)), timestamp(step)));
+        }
+        let (command_sender_2, mut command_receiver_2) = spsc_channel(128);
+        let order_manager_2 = OrderManager::new(
+            command_sender_2,
+            InstrumentRules::from([(spot, rule()), (perp, rule())]),
+        );
+        let (mut event_sender_2, event_receiver_2) = spsc_channel(16);
+        let (_rules_sender_2, rules_receiver_2) = spsc_channel(4);
+        event_sender_2
+            .try_send(ExecutionEvent::OrderEntryStatusChanged {
+                market: VenueMarketKey::of(spot),
+                ready: true,
+            })
+            .expect("fits");
+        event_sender_2
+            .try_send(ExecutionEvent::OrderEntryStatusChanged {
+                market: VenueMarketKey::of(perp),
+                ready: true,
+            })
+            .expect("fits");
+        let mut core = TradingCore::new(
+            order_manager_2,
+            PositionManager::default(),
+            event_receiver_2,
+            rules_receiver_2,
+            BatchSource(batch),
+            MockClock::new(timestamp(2)),
+        );
+        core.poll_once(&mut strategy).expect("batch runs");
+        assert!(command_receiver_2.try_recv().is_some());
+        assert_eq!(
+            dec!(0.01),
+            snap_limit_price(Side::Buy, dec!(0.02), dec!(0.03), dec!(0.01), 5)
+        );
     }
 }

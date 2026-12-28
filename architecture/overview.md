@@ -55,7 +55,7 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 |---|---|---|
 | `phanes` | 总控：Gnosis 发放 API Key，Celestia 接收进程监控数据和策略延迟报告 | [`phanes.md`](phanes.md) |
 | `market_data_provider` | 连接交易所，标准化行情，经共享内存发布给策略 | [`market_data_provider.md`](market_data_provider.md) |
-| `strategy` | 所有策略共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、订单状态机、`Strategy` trait、策略执行脚手架、主线程下单连接、本地控制 API 和 Binance 私有回报流 | [`order.md`](order.md)、[`strategy_framework.md`](strategy_framework.md) |
+| `strategy` | 所有策略与行情消费者共用：`strategy.toml` 配置、ProviderSession、KlineHistoryClient、订单状态机、无锁 SPSC 跨核队列、Sans-I/O 热路径引擎（`MarketDataConsumer` 与双热核 `Strategy` 执行框架）、本地控制 API 和基于共享 WebSocket 层的交易所下单与私有回报流 | [`order.md`](order.md)、[`strategy_framework.md`](strategy_framework.md) |
 | `layline-testing` | 只给测试用的源码检查：模块循环、import 分组、格式串；不是生产依赖 | — |
 | `irminsul` | 世界树：ClickHouse 客户端和配置 | 本文下一节 |
 | `layline` | 地脉：各 crate 共用的代码 | 本文下一节 |
@@ -118,14 +118,15 @@ Phanes、market_data_provider 和所有通过 framework 运行的策略都在加
 
 ## 线程模型
 
-每个进程只为两类工作单独开线程：**热路径**（latency_analyzer 和 market_data_recorder 的主线程忙轮询 ring；market_data_provider 每个交易所一个 worker 线程，bcast 的 `Writer` 是 `!Send`），以及 `tracing-appender` 的日志写线程。其余工作都是 tokio 任务，放在进程已有的、不在热路径上的 runtime 上：
+每个进程只为两类工作单独开线程：**热路径**（只读消费者与交易策略的主线程 `poller` 忙轮询共享内存 ring；交易策略另有一个 `execution` 执行线程承载下单与私有流 WebSocket；market_data_provider 每个交易所一个 worker 线程，bcast 的 `Writer` 是 `!Send`），以及 `tracing-appender` 的日志写线程。其余工作都是 tokio 任务，放在进程已有的、不在热路径上的 runtime 上：
 
 | 进程 | 承载其余工作的 runtime | 上面的任务 |
 |---|---|---|
 | Phanes | 服务本身的多线程 runtime | HTTP 服务、推送、进程监控 |
 | market_data_provider | `#[tokio::main]` 的 runtime | HTTP API、coordinator、租约、进程监控、Celestia 上报，以及 Binance 的 depth 快照、告警和 WebSocket 主机名解析 |
-| latency_analyzer | framework 的 `non-hot-path` runtime | 订阅和 resubscribe、连接器和下单连接、控制 API、延迟窗口定时器、行情快照打印、进程监控、Celestia 上报、信号退出 |
-| market_data_recorder | framework 的 `non-hot-path` runtime | 订阅和 resubscribe、连接器和下单连接、控制 API、ClickHouse 批量写入及失败重试、K 线历史拉取、进程监控、Celestia 上报、信号退出 |
+| latency_analyzer | framework 的 `non-hot-path` runtime | 订阅和 resubscribe、控制 API、延迟窗口定时器、行情快照打印、进程监控、Celestia 上报、信号退出（不拉取交易密钥，不建交易所连接） |
+| market_data_recorder | framework 的 `non-hot-path` runtime | 订阅和 resubscribe、控制 API、ClickHouse 批量写入及失败重试、K 线历史拉取、进程监控、Celestia 上报、信号退出（不拉取交易密钥，不建交易所连接） |
+| 交易策略（`strategy_scaffold` / `random_strategy` 等） | framework 的 `non-hot-path` runtime | 订阅和 resubscribe、控制 API、DNS 解析、Phanes Gnosis 密钥获取、进程监控、Celestia 上报、信号退出 |
 
 layline 里的组件（如 `run_process_monitor`）只提供 async 任务，不自己开线程或 runtime，由进程决定放在哪里。加功能时加任务，不加线程。
 
