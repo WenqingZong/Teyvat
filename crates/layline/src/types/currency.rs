@@ -1,24 +1,23 @@
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
-use strum::{Display, EnumString};
+use strum::{Display, EnumCount, EnumString, FromRepr};
 
 #[derive(
-    Archive,
     Clone,
     Copy,
     Debug,
     Deserialize,
     Display,
+    EnumCount,
     EnumString,
     Eq,
+    FromRepr,
     Hash,
     PartialEq,
-    RkyvDeserialize,
-    RkyvSerialize,
     Serialize,
 )]
 #[serde(rename_all = "UPPERCASE")]
 #[strum(serialize_all = "UPPERCASE")]
+#[repr(u16)]
 pub enum Currency {
     Aaoi,
     Aapl,

@@ -1,11 +1,7 @@
 use std::num::NonZeroU64;
 
-use rkyv::{Archive, Deserialize, Serialize};
-use rust_decimal::Decimal;
-
 use crate::time::{NANOSECONDS_PER_SECOND, SECONDS_PER_MINUTE};
-use crate::types::rkyv_decimal::RkyvDecimal;
-use crate::types::{Instrument, LatencyMetric};
+use crate::types::{FixedDecimal, Instrument, LatencyMetric};
 
 /// The one interval this system trades, in minutes; the venue's REST and websocket spellings and
 /// the wire interval are all derived from it.
@@ -17,7 +13,8 @@ pub const KLINE_INTERVAL_NANOSECONDS: u64 =
 /// and a bar on the wire is always finished: the provider drops the bar still being formed. The bar
 /// covers `[open_time_nanoseconds, close_time_nanoseconds)`, which is what a strategy joins
 /// consecutive bars on; its deduplication key is `open_time_nanoseconds`.
-#[derive(Archive, Clone, Copy, Debug, Deserialize, Serialize)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct Kline {
     pub instrument: Instrument,
     /// The venue's event time: when the venue finished the bar. A bar fetched over REST has none,
@@ -26,16 +23,10 @@ pub struct Kline {
     pub latency_metric: LatencyMetric,
     pub open_time_nanoseconds: NonZeroU64,
     pub close_time_nanoseconds: NonZeroU64,
-    #[rkyv(with = RkyvDecimal)]
-    pub open_price: Decimal,
-    #[rkyv(with = RkyvDecimal)]
-    pub high_price: Decimal,
-    #[rkyv(with = RkyvDecimal)]
-    pub low_price: Decimal,
-    #[rkyv(with = RkyvDecimal)]
-    pub close_price: Decimal,
-    #[rkyv(with = RkyvDecimal)]
-    pub base_volume: Decimal,
-    #[rkyv(with = RkyvDecimal)]
-    pub quote_volume: Decimal,
+    pub open_price: FixedDecimal,
+    pub high_price: FixedDecimal,
+    pub low_price: FixedDecimal,
+    pub close_price: FixedDecimal,
+    pub base_volume: FixedDecimal,
+    pub quote_volume: FixedDecimal,
 }

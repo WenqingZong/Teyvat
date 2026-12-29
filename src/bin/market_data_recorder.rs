@@ -8,7 +8,6 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use clap::Parser;
 use clickhouse::{Row, RowOwned, RowWrite};
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -21,7 +20,10 @@ use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::logging::init_tracing;
 use layline::secrets::read_secret_toml;
 use layline::time::NANOSECONDS_PER_SECOND;
-use layline::types::{Instrument, Kline, MarketData, MarketDataType, OrderBook};
+use layline::types::{
+    FIXED_DECIMAL_SCALE_EXPONENT, FixedDecimal, Instrument, Kline, MarketData, MarketDataType,
+    OrderBook,
+};
 use strategy::MarketDataConsumer;
 use strategy::config::StrategyConfig;
 use strategy::kline_history::{KlineHistories, KlineHistoryClient};
@@ -418,17 +420,11 @@ fn nanoseconds_to_datetime64(nanoseconds: NonZeroU64) -> i64 {
     i64::try_from(nanoseconds.get()).expect("a nanosecond timestamp fits into DateTime64")
 }
 
-fn decimal_to_i128(value: Decimal) -> i128 {
-    let scale = value.scale();
-    assert!(
-        scale <= DECIMAL_SCALE,
-        "decimal {value} has more than {DECIMAL_SCALE} fractional digits"
-    );
-    let factor = 10_i128.pow(DECIMAL_SCALE - scale);
-    value
-        .mantissa()
+fn decimal_to_i128(value: FixedDecimal) -> i128 {
+    let factor = 10_i128.pow(DECIMAL_SCALE - FIXED_DECIMAL_SCALE_EXPONENT);
+    i128::from(value.raw())
         .checked_mul(factor)
-        .expect("the decimal fits into ClickHouse Decimal128(12)")
+        .expect("the fixed decimal fits into ClickHouse Decimal128(12)")
 }
 
 fn start_writer(runtime: &Handle, client: IrminsulClient) -> UnboundedSender<RecorderRow> {
@@ -492,8 +488,6 @@ async fn insert_with_retry<T: RowOwned + RowWrite>(
 
 #[cfg(test)]
 mod tests {
-    use rust_decimal::dec;
-
     use super::*;
     use layline::testing::{test_instrument, test_kline, test_order_book};
     use layline::types::{Currency, Exchange, UnderlyingType};
@@ -525,8 +519,14 @@ mod tests {
 
     #[test]
     fn decimals_are_stored_with_twelve_fractional_digits() {
-        assert_eq!(1_230_000_000_000, decimal_to_i128(dec!(1.23)));
-        assert_eq!(3_000_000_000_000, decimal_to_i128(dec!(3)));
+        assert_eq!(
+            1_230_000_000_000,
+            decimal_to_i128("1.23".parse().expect("valid"))
+        );
+        assert_eq!(
+            3_000_000_000_000,
+            decimal_to_i128("3".parse().expect("valid"))
+        );
     }
 
     #[test]

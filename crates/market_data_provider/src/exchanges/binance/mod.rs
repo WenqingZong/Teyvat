@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Error, Result, anyhow, bail};
 use futures::future::OptionFuture;
-use rust_decimal::Decimal;
 use secrecy::SecretString;
 use strum::EnumCount;
 use tokio::runtime::Handle;
@@ -39,8 +38,8 @@ use layline::bark::Notifier;
 use layline::gnosis::binance::BinanceSbeApiKey;
 use layline::types::ConnectedApi;
 use layline::types::{
-    Bbo, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, PriceLevel, Topic, Trade,
-    UnderlyingType,
+    Bbo, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketData, MarketDataType, PriceLevel,
+    Topic, Trade, UnderlyingType,
 };
 use layline::websocket::{
     Header, Heartbeat, Keepalive, ReceivedMessage, TungsteniteClient, WebSocketClient,
@@ -948,7 +947,7 @@ fn depth_update_from_sbe(
 
 /// Every level of one side of an SBE diff, which is `None` if any of them fails to decode.
 fn sbe_price_levels(
-    levels: impl Iterator<Item = Result<(Decimal, Decimal)>>,
+    levels: impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>>,
 ) -> Result<Vec<PriceLevel>> {
     levels
         .map(|level_result| level_result.map(PriceLevel::from))
@@ -1072,7 +1071,6 @@ mod tests {
     use std::num::NonZeroU64;
     use std::sync::{Arc, Mutex};
 
-    use rust_decimal::{Decimal, dec};
     use serde_json::{Value, json};
     use strum::IntoEnumIterator;
     use tokio::time::timeout;
@@ -1104,6 +1102,10 @@ mod tests {
     const NOW_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_792_800_000_000_000_000).expect("not zero");
     const MILLISECOND: Duration = Duration::from_millis(1);
+
+    fn fixed(text: &str) -> FixedDecimal {
+        text.parse().expect("valid test fixed decimal")
+    }
 
     type TestConnector = BinanceConnector<
         MockWebSocketClient,
@@ -1422,17 +1424,17 @@ mod tests {
             received_time_nanoseconds: NOW_NANOSECONDS,
             bids: vec![
                 PriceLevel {
-                    price: dec!(100),
-                    size: dec!(1),
+                    price: fixed("100"),
+                    size: fixed("1"),
                 },
                 PriceLevel {
-                    price: dec!(99),
-                    size: dec!(1),
+                    price: fixed("99"),
+                    size: fixed("1"),
                 },
             ],
             asks: vec![PriceLevel {
-                price: dec!(101),
-                size: dec!(1),
+                price: fixed("101"),
+                size: fixed("1"),
             }],
         }
     }
@@ -1589,7 +1591,7 @@ mod tests {
         let produced = fixture.run_for(MILLISECOND).await;
         let order_book = expect_order_book(&produced[0]);
         assert_eq!(1, order_book.bids().len());
-        assert_eq!(dec!(99), order_book.bids()[0].price);
+        assert_eq!(fixed("99"), order_book.bids()[0].price);
         assert_eq!(2, order_book.sequence);
         assert_eq!(
             Some(NonZeroU64::new(1_792_881_786_559_123_000).expect("the timestamp is not zero")),
@@ -1656,8 +1658,8 @@ mod tests {
         let order_book = expect_order_book(&produced[0]);
         assert_eq!(2, order_book.bids().len());
         assert_eq!(1, order_book.asks().len());
-        assert_eq!(dec!(80570.70), order_book.bids()[0].price);
-        assert_eq!(dec!(80570.80), order_book.asks()[0].price);
+        assert_eq!(fixed("80570.70"), order_book.bids()[0].price);
+        assert_eq!(fixed("80570.80"), order_book.asks()[0].price);
         assert_eq!(12, order_book.sequence);
         assert_eq!(
             Some(NonZeroU64::new(1_792_881_786_559_000_000).expect("the timestamp is not zero")),
@@ -1887,7 +1889,7 @@ mod tests {
         );
         let trade = expect_trade(&produced[1]);
         assert_eq!(Side::Buy, trade.taker_side);
-        assert_eq!(dec!(80570.70), trade.price);
+        assert_eq!(fixed("80570.70"), trade.price);
         assert_eq!(9, trade.sequence);
     }
 
@@ -1927,8 +1929,8 @@ mod tests {
         );
         let bbo = expect_bbo(&produced[0]);
         assert_eq!(5, bbo.sequence);
-        assert_eq!(dec!(2343.54), bbo.bid_price);
-        assert_eq!(dec!(96.2171), bbo.ask_size);
+        assert_eq!(fixed("2343.54"), bbo.bid_price);
+        assert_eq!(fixed("96.2171"), bbo.ask_size);
         assert_eq!(
             NonZeroU64::new(1_792_881_786_559_123_000),
             bbo.exchange_time_nanoseconds
@@ -1941,8 +1943,8 @@ mod tests {
             let trade = expect_trade(market_data);
             assert_eq!(sequence, trade.sequence);
             assert_eq!(Side::Sell, trade.taker_side);
-            assert_eq!(dec!(80586.3), trade.price);
-            assert_eq!(dec!(0.0015), trade.size);
+            assert_eq!(fixed("80586.3"), trade.price);
+            assert_eq!(fixed("0.0015"), trade.size);
             assert_eq!(
                 NonZeroU64::new(1_792_881_786_559_123_000),
                 trade.exchange_time_nanoseconds
@@ -1974,16 +1976,19 @@ mod tests {
             vec![spot_trade(), spot_trade(), spot_aggregate_trade()],
             topics_of(&produced)
         );
-        let fills: Vec<(u64, Decimal, Decimal)> = produced[..2]
+        let fills: Vec<(u64, FixedDecimal, FixedDecimal)> = produced[..2]
             .iter()
             .map(expect_trade)
             .map(|trade| (trade.sequence, trade.price, trade.size))
             .collect();
-        assert_eq!(vec![(1, dec!(100), dec!(1)), (2, dec!(99), dec!(3))], fills);
+        assert_eq!(
+            vec![(1, fixed("100"), fixed("1")), (2, fixed("99"), fixed("3")),],
+            fills
+        );
         let aggregate = expect_aggregate_trade(&produced[2]);
         assert_eq!(spot_aggregate_trade().instrument, aggregate.instrument);
-        assert_eq!(dec!(99.25), aggregate.price);
-        assert_eq!(dec!(4), aggregate.size);
+        assert_eq!(fixed("99.25"), aggregate.price);
+        assert_eq!(fixed("4"), aggregate.size);
         assert_eq!(Side::Sell, aggregate.taker_side);
         assert_eq!(2, aggregate.sequence);
         assert_eq!(
@@ -2057,8 +2062,8 @@ mod tests {
         let produced = fixture.run_for(MILLISECOND).await;
         assert_eq!(vec![perpetual_aggregate_trade()], topics_of(&produced));
         let aggregate = expect_aggregate_trade(&produced[0]);
-        assert_eq!(dec!(74306.60), aggregate.price);
-        assert_eq!(dec!(0.033), aggregate.size);
+        assert_eq!(fixed("74306.60"), aggregate.price);
+        assert_eq!(fixed("0.033"), aggregate.size);
         assert_eq!(Side::Buy, aggregate.taker_side);
         assert_eq!(8_256_744_489, aggregate.sequence);
     }
@@ -2348,7 +2353,7 @@ mod tests {
                     .bids()
                     .iter()
                     .chain(order_book.asks())
-                    .all(|level| level.size > Decimal::ZERO)
+                    .all(|level| level.size > FixedDecimal::ZERO)
             );
             assert!(order_book.sequence > 0);
             assert!(order_book.exchange_time_nanoseconds.is_some());

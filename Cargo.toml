@@ -102,7 +102,6 @@ aes = "0.9.3"
 anyhow = "1.0.104"
 axum = "0.8.9"
 base64 = "0.23.1"
-bcast = { version = "0.0.31", features = ["mmap"] }
 cbc = { version = "0.2.1", features = ["alloc", "block-padding"] }
 clickhouse = "0.15.3"
 core_affinity = "0.8.3"
@@ -114,7 +113,6 @@ hex = "0.4.3"
 hdrhistogram = "7.5.4"
 hmac = "0.13.0"
 libc = "0.2.190"
-memmap2 = "0.9.9"
 netlink-packet-core = "0.9.0"
 netlink-packet-sock-diag = { version = "0.5.0", features = ["rich_nlas"] }
 netlink-sys = "0.9.0"
@@ -123,7 +121,6 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 procfs = { version = "0.18.0", default-features = false }
 rand = "0.10.3"
 reqwest = { version = "0.13.5", features = ["form", "json"] }
-rkyv = "0.8.12"
 rtrb = "0.3"
 rust_decimal = { version = "1.43.0", features = ["macros", "serde-with-str"] }
 secrecy = { version = "0.10.3", features = ["serde"] }

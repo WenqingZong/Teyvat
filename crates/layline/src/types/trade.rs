@@ -1,20 +1,15 @@
 use std::num::NonZeroU64;
 
-use rkyv::{Archive, Deserialize, Serialize};
-use rust_decimal::Decimal;
+use crate::types::{FixedDecimal, Instrument, LatencyMetric, Side};
 
-use crate::types::rkyv_decimal::RkyvDecimal;
-use crate::types::{Instrument, LatencyMetric, Side};
-
-#[derive(Archive, Clone, Copy, Debug, Deserialize, Serialize)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct Trade {
     pub instrument: Instrument,
     pub exchange_time_nanoseconds: Option<NonZeroU64>,
     pub latency_metric: LatencyMetric,
-    #[rkyv(with = RkyvDecimal)]
-    pub price: Decimal,
-    #[rkyv(with = RkyvDecimal)]
-    pub size: Decimal,
+    pub price: FixedDecimal,
+    pub size: FixedDecimal,
     pub taker_side: Side,
     pub sequence: u64,
 }

@@ -2,6 +2,7 @@ mod bbo;
 mod connected_api;
 mod currency;
 mod exchange;
+mod fixed_decimal;
 mod instrument;
 mod instrument_rule;
 mod kline;
@@ -11,7 +12,6 @@ mod market_data_type;
 mod order_book;
 mod price;
 mod ring_key;
-mod rkyv_decimal;
 mod side;
 mod strategy_name;
 mod subscription;
@@ -23,6 +23,9 @@ pub use bbo::Bbo;
 pub use connected_api::{ConnectedApi, ConnectedApis};
 pub use currency::Currency;
 pub use exchange::Exchange;
+pub use fixed_decimal::{
+    FIXED_DECIMAL_SCALE, FIXED_DECIMAL_SCALE_EXPONENT, FixedDecimal, FixedDecimalError,
+};
 pub use instrument::Instrument;
 pub use instrument_rule::{InstrumentRule, InstrumentRules};
 pub use kline::{KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline};

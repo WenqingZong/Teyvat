@@ -49,8 +49,10 @@ impl Strategy for RandomStrategy {
         if bbo.instrument.exchange != Exchange::Binance {
             return;
         }
-        self.bbo_by_instrument
-            .insert(bbo.instrument, (bbo.bid_price, bbo.ask_price));
+        self.bbo_by_instrument.insert(
+            bbo.instrument,
+            (bbo.bid_price.to_decimal(), bbo.ask_price.to_decimal()),
+        );
 
         let Some(last_operation) = self.last_operation_nanoseconds_option else {
             self.last_operation_nanoseconds_option = Some(received_at_nanoseconds);
@@ -394,14 +396,14 @@ mod tests {
 
         struct BatchSource(Vec<(MarketData, NonZeroU64)>);
         impl MarketDataSource for BatchSource {
-            fn poll<OnData: FnMut(MarketData, NonZeroU64)>(
+            fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
                 &mut self,
                 mut on_data: OnData,
             ) -> Result<usize> {
                 let items = take(&mut self.0);
                 let count = items.len();
                 for (data, time) in items {
-                    on_data(data, time);
+                    on_data(&data, time);
                 }
                 Ok(count)
             }

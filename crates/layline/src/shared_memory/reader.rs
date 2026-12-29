@@ -1,154 +1,227 @@
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
-use anyhow::{Context, Result, bail, ensure};
-use bcast::error::Error::Overrun;
-use bcast::{Reader, RingBuffer};
-use memmap2::{Mmap, MmapOptions};
-use rkyv::rancor::Error as RkyvError;
+use anyhow::{Context, Result, ensure};
 use tracing::warn;
 
-use super::MAX_PAYLOAD_LENGTH;
-use super::ring_format::{METADATA_RANGE, RING_FILE_LENGTH, read_market_data_type};
+use super::ring_format::{
+    MAX_PAYLOAD_WORDS, RawMmap, RingSpec, SLOT_VERSION_BYTES, decode_market_data,
+    header_matches_spec, pack_instrument,
+};
 use crate::time::get_current_timestamp_nanoseconds;
-use crate::types::Subscription;
-use crate::types::{Bbo, Kline, MarketData, MarketDataType, OrderBook, Price, Trade};
+use crate::types::{Instrument, MarketData, MarketDataType, Subscription};
 
-// rkyv requires the archived bytes to be aligned.
-#[repr(C, align(16))]
-struct PayloadBuffer([u8; MAX_PAYLOAD_LENGTH]);
+/// Maximum messages drained from one ring in a single `poll` call so a burst on a high-volume
+/// ring (e.g. `TRADE`) cannot starve a higher-priority ring (e.g. `BBO`).
+const MAX_MESSAGES_PER_RING_POLL: usize = 64;
 
-/// One of the strategy's rings; it carries only topics this strategy subscribed to.
+/// Fast O(1) instrument filter on a global SPMC ring: single-instrument rings compare one packed
+/// `u64` in registers without touching a hash map.
+struct InstrumentFilter {
+    single_packed_option: Option<u64>,
+    by_packed: HashMap<u64, Instrument>,
+}
+
+impl InstrumentFilter {
+    fn new(instruments: HashSet<Instrument>) -> Self {
+        let single_packed_option = (instruments.len() == 1)
+            .then(|| pack_instrument(*instruments.iter().next().expect("length is one")));
+        let by_packed = instruments
+            .into_iter()
+            .map(|instrument| (pack_instrument(instrument), instrument))
+            .collect();
+        Self {
+            single_packed_option,
+            by_packed,
+        }
+    }
+
+    #[inline]
+    fn match_packed(&self, packed: u64) -> Option<Instrument> {
+        if let Some(single) = self.single_packed_option {
+            if packed == single {
+                return self.by_packed.get(&packed).copied();
+            }
+            return None;
+        }
+        self.by_packed.get(&packed).copied()
+    }
+}
+
+/// One global SPMC ring mapped read-only (`PROT_READ`), filtered to this strategy's instruments.
 struct RingReader {
     path: PathBuf,
     market_data_type: MarketDataType,
-    reader: Reader,
-    // Never read, only kept alive: `reader` points into this mapping, and dropping it would unmap the
-    // ring under the reader. Declared after `reader`, so it is dropped after it.
-    _memory_map: Mmap,
+    spec: RingSpec,
+    mapping: RawMmap,
+    filter: InstrumentFilter,
+    epoch: Cell<u64>,
+    next_sequence: Cell<u64>,
 }
 
 impl RingReader {
-    fn open(subscription: &Subscription) -> Result<Self> {
-        let path = &subscription.path;
+    fn open(
+        path: PathBuf,
+        market_data_type: MarketDataType,
+        instruments: HashSet<Instrument>,
+    ) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
-            .open(path)
+            .open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
+        let spec = RingSpec::for_type(market_data_type);
+        let expected_length = spec.file_length();
         let length = file.metadata()?.len();
         let displayed_path = path.display();
         ensure!(
-            length == RING_FILE_LENGTH,
-            "{displayed_path} is {length} bytes, expected {RING_FILE_LENGTH}"
+            length == expected_length as u64,
+            "{displayed_path} is {length} bytes, expected {expected_length}"
         );
 
-        let memory_map = unsafe { MmapOptions::new().map(&file)? };
-        // Checked before `into_reader`, which spins until a writer marks the ring ready and would
-        // hang forever on a file no writer initialized.
-        let expected_market_data_type = subscription.topic.market_data_type;
-        let actual_market_data_type = read_market_data_type(&memory_map[METADATA_RANGE])
-            .with_context(|| format!("{} is not a market data ring", path.display()))?;
-        ensure!(
-            actual_market_data_type == expected_market_data_type,
-            "{displayed_path} holds {actual_market_data_type}, expected {expected_market_data_type}"
-        );
-        let reader = RingBuffer::new(memory_map.as_ref()).into_reader();
+        let mapping = RawMmap::map_read_only(file, expected_length)
+            .with_context(|| format!("failed to map {}", path.display()))?;
+        let header = mapping.header_ptr();
+        header_matches_spec(header, &spec)
+            .with_context(|| format!("{} is not a valid market data ring", path.display()))?;
+        let epoch = unsafe { (*header).epoch.load(Ordering::Acquire) };
+        ensure!(epoch > 0, "{displayed_path} has not been initialized");
+        let published_sequence = unsafe { (*header).published_sequence.load(Ordering::Acquire) };
+
         Ok(Self {
-            path: path.clone(),
-            market_data_type: expected_market_data_type,
-            reader,
-            _memory_map: memory_map,
+            path,
+            market_data_type,
+            spec,
+            mapping,
+            filter: InstrumentFilter::new(instruments),
+            epoch: Cell::new(epoch),
+            next_sequence: Cell::new(published_sequence + 1),
         })
     }
 
-    fn poll<OnData: FnMut(MarketData, NonZeroU64)>(&self, on_data: &mut OnData) -> Result<usize> {
-        let Some(batch) = self.reader.read_batch() else {
+    fn reset_to_latest(&self) {
+        let header = self.mapping.header_ptr();
+        let epoch = unsafe { (*header).epoch.load(Ordering::Acquire) };
+        let published_sequence = unsafe { (*header).published_sequence.load(Ordering::Acquire) };
+        self.epoch.set(epoch);
+        self.next_sequence.set(published_sequence + 1);
+    }
+
+    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(&self, on_data: &mut OnData) -> Result<usize> {
+        let header = self.mapping.header_ptr();
+        let current_epoch = unsafe { (*header).epoch.load(Ordering::Acquire) };
+        if current_epoch != self.epoch.get() {
+            let path = self.path.display();
+            let old_epoch = self.epoch.get();
+            warn!("{path} epoch changed from {old_epoch} to {current_epoch}; resetting reader");
+            self.reset_to_latest();
             return Ok(0);
-        };
+        }
 
         let mut handled = 0;
-        let mut buffer = PayloadBuffer([0; MAX_PAYLOAD_LENGTH]);
-        for message_result in batch {
-            let length = match message_result.and_then(|message| message.read(&mut buffer.0)) {
-                Ok(length) => length,
-                Err(Overrun(position)) => {
-                    let path = self.path.display();
-                    warn!("{path} overrun at position {position}");
-                    self.reader.reset();
-                    break;
-                }
-                // Only `InsufficientBufferSize` is left: no message type is that large.
-                Err(error) => {
-                    let path = self.path.display();
-                    bail!("cannot read a message of {path}: {error}");
-                }
-            };
+        let mut words = [0_u64; MAX_PAYLOAD_WORDS];
+        let payload_words = self.spec.payload_words;
+        let slot_mask = self.spec.slot_mask();
+
+        for _ in 0..MAX_MESSAGES_PER_RING_POLL {
+            let sequence = self.next_sequence.get();
+            let expected_even = sequence * 2;
+            let slot_index = ((sequence - 1) as usize) & slot_mask;
+            let slot_ptr = self.mapping.slot_ptr(&self.spec, slot_index);
+            let version_ptr = slot_ptr.cast::<AtomicU64>();
+            let version_before = unsafe { (*version_ptr).load(Ordering::Acquire) };
+
+            if version_before < expected_even {
+                break;
+            }
+            if version_before > expected_even {
+                let path = self.path.display();
+                warn!("{path} overrun at sequence {sequence} (slot version {version_before})");
+                self.reset_to_latest();
+                break;
+            }
+
+            // Copy payload words via relaxed atomics into a stack buffer before validating the
+            // seqlock version, so a concurrent overrun never materializes invalid Rust values.
+            let payload_ptr = unsafe { slot_ptr.add(SLOT_VERSION_BYTES).cast::<AtomicU64>() };
+            for (index, word) in words.iter_mut().take(payload_words).enumerate() {
+                *word = unsafe { (*payload_ptr.add(index)).load(Ordering::Relaxed) };
+            }
+            fence(Ordering::Acquire);
+            let version_after = unsafe { (*version_ptr).load(Ordering::Relaxed) };
+            if version_after != version_before {
+                let path = self.path.display();
+                warn!("{path} torn read at sequence {sequence}; resetting reader");
+                self.reset_to_latest();
+                break;
+            }
+
             let received_at_nanoseconds = get_current_timestamp_nanoseconds();
-            let payload = &buffer.0[..length];
-            let data = match self.market_data_type {
-                MarketDataType::Bbo => {
-                    MarketData::Bbo(rkyv::from_bytes::<Bbo, RkyvError>(payload)?)
-                }
-                MarketDataType::Trade => {
-                    MarketData::Trade(rkyv::from_bytes::<Trade, RkyvError>(payload)?)
-                }
-                MarketDataType::AggregateTrade => {
-                    MarketData::AggregateTrade(rkyv::from_bytes::<Trade, RkyvError>(payload)?)
-                }
-                MarketDataType::OrderBook => {
-                    MarketData::OrderBook(rkyv::from_bytes::<OrderBook, RkyvError>(payload)?)
-                }
-                MarketDataType::MarkPrice => {
-                    MarketData::MarkPrice(rkyv::from_bytes::<Price, RkyvError>(payload)?)
-                }
-                MarketDataType::IndexPrice => {
-                    MarketData::IndexPrice(rkyv::from_bytes::<Price, RkyvError>(payload)?)
-                }
-                MarketDataType::Kline => {
-                    MarketData::Kline(rkyv::from_bytes::<Kline, RkyvError>(payload)?)
-                }
+            self.next_sequence.set(sequence + 1);
+
+            let Some(instrument) = self.filter.match_packed(words[0]) else {
+                continue;
             };
-            on_data(data, received_at_nanoseconds);
+            let data = decode_market_data(self.market_data_type, instrument, &words)?;
+            on_data(&data, received_at_nanoseconds);
             handled += 1;
         }
         Ok(handled)
     }
 }
 
-/// Reads every ring of the strategy in turn and hands each message to the caller with its receive time.
+/// Reads every global SPMC ring this strategy subscribes to in deterministic priority order,
+/// filtering to subscribed instruments and handing each message by reference to the caller.
 pub struct MarketDataReader {
     readers: Vec<RingReader>,
 }
 
 impl MarketDataReader {
-    /// Topics sharing a ring share its path, so each path is opened once.
+    /// Opens each distinct ring path once and registers every subscribed instrument on it.
     pub fn open(subscriptions: &[Subscription]) -> Result<Self> {
-        let mut readers: Vec<RingReader> = Vec::new();
+        let mut grouped: HashMap<PathBuf, (MarketDataType, HashSet<Instrument>)> = HashMap::new();
         for subscription in subscriptions {
-            if readers
-                .iter()
-                .all(|reader| reader.path != subscription.path)
-            {
-                readers.push(RingReader::open(subscription)?);
-            }
+            let market_data_type = subscription.topic.market_data_type;
+            let entry = grouped
+                .entry(subscription.path.clone())
+                .or_insert_with(|| (market_data_type, HashSet::new()));
+            let existing_type = entry.0;
+            let displayed_path = subscription.path.display();
+            ensure!(
+                existing_type == market_data_type,
+                "{displayed_path} cannot carry both {existing_type} and {market_data_type}"
+            );
+            entry.1.insert(subscription.topic.instrument);
         }
+
+        let mut readers = Vec::with_capacity(grouped.len());
+        for (path, (market_data_type, instruments)) in grouped {
+            readers.push(RingReader::open(path, market_data_type, instruments)?);
+        }
+        readers.sort_by(|left, right| {
+            left.market_data_type
+                .poll_priority()
+                .cmp(&right.market_data_type.poll_priority())
+                .then_with(|| left.path.cmp(&right.path))
+        });
         Ok(Self { readers })
     }
 
-    pub fn run<OnData: FnMut(MarketData, NonZeroU64)>(&self, mut on_data: OnData) -> Result<()> {
+    pub fn run<OnData: FnMut(&MarketData, NonZeroU64)>(&self, mut on_data: OnData) -> Result<()> {
         loop {
             self.poll(&mut on_data)?;
         }
     }
 
-    /// Dispatches every pending message across all rings and returns how many were handled.
-    pub fn poll<OnData: FnMut(MarketData, NonZeroU64)>(
+    /// Dispatches up to a bounded batch of pending messages across all rings in priority order.
+    pub fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
         &self,
         mut on_data: OnData,
     ) -> Result<usize> {
         let mut handled = 0;
-        // PERFORMANCE: possible bottleneck. Consider zero-copy rkyv access instead of deserializing, and pinning the polling thread to a core.
         for reader in &self.readers {
             handled += reader.poll(&mut on_data)?;
         }
@@ -201,11 +274,11 @@ mod tests {
             .write(true)
             .open(&unformatted_path)
             .expect("file creation is expected to not fail")
-            .set_len(RING_FILE_LENGTH)
+            .set_len(RingSpec::for_type(MarketDataType::Bbo).file_length() as u64)
             .expect("sizing the file is expected to not fail");
         let error = MarketDataReader::open(&[subscription(unformatted_path)])
             .err()
             .expect("a file without ring metadata is expected to be refused");
-        assert!(format!("{error:#}").contains("not a market data ring"));
+        assert!(format!("{error:#}").contains("not a valid market data ring"));
     }
 }

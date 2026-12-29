@@ -6,9 +6,9 @@ use std::num::NonZeroU64;
 use std::str::from_utf8;
 
 use anyhow::{Context, Result, bail};
-use rust_decimal::Decimal;
 
 use layline::time::microseconds_to_nanoseconds;
+use layline::types::FixedDecimal;
 
 const SCHEMA_ID: u16 = 1;
 const TRADES_TEMPLATE_ID: u16 = 10000;
@@ -55,8 +55,8 @@ impl SbeTrades<'_> {
             };
             Ok(SbeTrade {
                 id: u64::try_from(reader.i64()?).context("negative trade id")?,
-                price: decimal(reader.i64()?, self.price_exponent)?,
-                size: decimal(reader.i64()?, self.size_exponent)?,
+                price: fixed_decimal(reader.i64()?, self.price_exponent)?,
+                size: fixed_decimal(reader.i64()?, self.size_exponent)?,
                 buyer_is_maker: reader.u8()? != 0,
             })
         })
@@ -68,16 +68,16 @@ pub(super) struct SbeBestBidAsk<'a> {
     pub(super) symbol: &'a str,
     pub(super) event_time_nanoseconds: NonZeroU64,
     pub(super) update_id: u64,
-    pub(super) bid_price: Decimal,
-    pub(super) bid_size: Decimal,
-    pub(super) ask_price: Decimal,
-    pub(super) ask_size: Decimal,
+    pub(super) bid_price: FixedDecimal,
+    pub(super) bid_size: FixedDecimal,
+    pub(super) ask_price: FixedDecimal,
+    pub(super) ask_size: FixedDecimal,
 }
 
 pub(super) struct SbeTrade {
     pub(super) id: u64,
-    pub(super) price: Decimal,
-    pub(super) size: Decimal,
+    pub(super) price: FixedDecimal,
+    pub(super) size: FixedDecimal,
     pub(super) buyer_is_maker: bool,
 }
 
@@ -96,7 +96,7 @@ pub(super) struct SbeDepthDiff<'a> {
 }
 
 impl SbeDepthDiff<'_> {
-    pub(super) fn bids(&self) -> impl Iterator<Item = Result<(Decimal, Decimal)>> + '_ {
+    pub(super) fn bids(&self) -> impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>> + '_ {
         depth_levels(
             self.bids,
             self.bid_count,
@@ -106,7 +106,7 @@ impl SbeDepthDiff<'_> {
         )
     }
 
-    pub(super) fn asks(&self) -> impl Iterator<Item = Result<(Decimal, Decimal)>> + '_ {
+    pub(super) fn asks(&self) -> impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>> + '_ {
         depth_levels(
             self.asks,
             self.ask_count,
@@ -123,7 +123,7 @@ fn depth_levels(
     entry_length: usize,
     price_exponent: i8,
     size_exponent: i8,
-) -> impl Iterator<Item = Result<(Decimal, Decimal)>> + '_ {
+) -> impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>> + '_ {
     entries
         .chunks_exact(entry_length)
         .take(count)
@@ -133,8 +133,8 @@ fn depth_levels(
                 offset: 0,
             };
             Ok((
-                decimal(reader.i64()?, price_exponent)?,
-                decimal(reader.i64()?, size_exponent)?,
+                fixed_decimal(reader.i64()?, price_exponent)?,
+                fixed_decimal(reader.i64()?, size_exponent)?,
             ))
         })
 }
@@ -164,10 +164,10 @@ fn decode_best_bid_ask(mut reader: Reader<'_>, block_length: usize) -> Result<Sb
     let update_id = u64::try_from(reader.i64()?).context("negative book update id")?;
     let price_exponent = reader.i8()?;
     let size_exponent = reader.i8()?;
-    let bid_price = decimal(reader.i64()?, price_exponent)?;
-    let bid_size = decimal(reader.i64()?, size_exponent)?;
-    let ask_price = decimal(reader.i64()?, price_exponent)?;
-    let ask_size = decimal(reader.i64()?, size_exponent)?;
+    let bid_price = fixed_decimal(reader.i64()?, price_exponent)?;
+    let bid_size = fixed_decimal(reader.i64()?, size_exponent)?;
+    let ask_price = fixed_decimal(reader.i64()?, price_exponent)?;
+    let ask_size = fixed_decimal(reader.i64()?, size_exponent)?;
     reader.seek(HEADER_LENGTH + block_length)?;
     let symbol = reader.symbol()?;
     Ok(SbeFrame::BestBidAsk(SbeBestBidAsk {
@@ -270,19 +270,9 @@ fn signed_microseconds_to_nanoseconds(microseconds: i64) -> Result<NonZeroU64> {
     Ok(microseconds_to_nanoseconds(microseconds))
 }
 
-/// `mantissa × 10^exponent`.
-fn decimal(mantissa: i64, exponent: i8) -> Result<Decimal> {
-    let decimal = if exponent <= 0 {
-        Decimal::try_new(mantissa, u32::from(exponent.unsigned_abs()))?
-    } else {
-        let scale = 10_i64
-            .checked_pow(u32::from(exponent.unsigned_abs()))
-            .context("decimal overflow")?;
-        Decimal::from(mantissa)
-            .checked_mul(Decimal::from(scale))
-            .context("decimal overflow")?
-    };
-    Ok(decimal)
+/// `mantissa × 10^exponent`, exact in 8-decimal fixed point.
+fn fixed_decimal(mantissa: i64, exponent: i8) -> Result<FixedDecimal> {
+    FixedDecimal::from_mantissa_exponent(mantissa, exponent).context("fixed decimal conversion")
 }
 
 struct Reader<'a> {
@@ -345,9 +335,11 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use rust_decimal::dec;
-
     use super::*;
+
+    fn fixed(text: &str) -> FixedDecimal {
+        text.parse().expect("valid test fixed decimal")
+    }
 
     pub(in crate::exchanges::binance) struct EncodedTrade {
         pub(in crate::exchanges::binance) id: i64,
@@ -508,13 +500,13 @@ pub(super) mod tests {
         assert_eq!(2, trades.len());
         let first = &trades[0];
         assert_eq!(41, first.id);
-        assert_eq!(dec!(80586.3), first.price);
-        assert_eq!(dec!(0.0015), first.size);
+        assert_eq!(fixed("80586.3"), first.price);
+        assert_eq!(fixed("0.0015"), first.size);
         assert!(first.buyer_is_maker);
         let second = &trades[1];
         assert_eq!(42, second.id);
-        assert_eq!(dec!(80586.31), second.price);
-        assert_eq!(dec!(0.00000001), second.size);
+        assert_eq!(fixed("80586.31"), second.price);
+        assert_eq!(fixed("0.00000001"), second.size);
         assert!(!second.buyer_is_maker);
     }
 
@@ -573,10 +565,10 @@ pub(super) mod tests {
             best_bid_ask.event_time_nanoseconds.get()
         );
         assert_eq!(77, best_bid_ask.update_id);
-        assert_eq!(dec!(2343.54), best_bid_ask.bid_price);
-        assert_eq!(dec!(2.841), best_bid_ask.bid_size);
-        assert_eq!(dec!(2343.55), best_bid_ask.ask_price);
-        assert_eq!(dec!(96.2171), best_bid_ask.ask_size);
+        assert_eq!(fixed("2343.54"), best_bid_ask.bid_price);
+        assert_eq!(fixed("2.841"), best_bid_ask.bid_size);
+        assert_eq!(fixed("2343.55"), best_bid_ask.ask_price);
+        assert_eq!(fixed("96.2171"), best_bid_ask.ask_size);
     }
 
     #[test]
@@ -597,13 +589,16 @@ pub(super) mod tests {
         assert_eq!(10, diff.first_update_id);
         assert_eq!(12, diff.last_update_id);
         assert_eq!(
-            vec![(dec!(80586.3), dec!(2.841)), (dec!(80586.2), dec!(0)),],
+            vec![
+                (fixed("80586.3"), fixed("2.841")),
+                (fixed("80586.2"), FixedDecimal::ZERO),
+            ],
             diff.bids()
                 .collect::<Result<Vec<_>>>()
                 .expect("every bid decodes")
         );
         assert_eq!(
-            vec![(dec!(80586.4), dec!(9.62171))],
+            vec![(fixed("80586.4"), fixed("9.62171"))],
             diff.asks()
                 .collect::<Result<Vec<_>>>()
                 .expect("every ask decodes")
@@ -663,10 +658,10 @@ pub(super) mod tests {
 
     #[test]
     fn exponents_scale_the_mantissa_both_ways() {
-        assert_eq!(dec!(1.5), decimal(15, -1).expect("valid"));
-        assert_eq!(dec!(1500), decimal(15, 2).expect("valid"));
-        assert_eq!(dec!(15), decimal(15, 0).expect("valid"));
-        assert!(decimal(i64::MAX, 28).is_err());
-        assert!(decimal(1, -29).is_err());
+        assert_eq!(fixed("1.5"), fixed_decimal(15, -1).expect("valid"));
+        assert_eq!(fixed("1500"), fixed_decimal(15, 2).expect("valid"));
+        assert_eq!(fixed("15"), fixed_decimal(15, 0).expect("valid"));
+        assert!(fixed_decimal(i64::MAX, 28).is_err());
+        assert!(fixed_decimal(1, -9).is_err());
     }
 }

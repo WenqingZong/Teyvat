@@ -1,28 +1,27 @@
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
-use strum::{Display, EnumIter};
+use strum::{Display, EnumCount, EnumIter, FromRepr};
 
 /// Serde spelling matches `Display`, so JSON keys read like ring paths.
 #[derive(
-    Archive,
     Clone,
     Copy,
     Debug,
     Deserialize,
     Display,
+    EnumCount,
     EnumIter,
     Eq,
+    FromRepr,
     Hash,
     Ord,
     PartialEq,
     PartialOrd,
-    RkyvDeserialize,
-    RkyvSerialize,
     Serialize,
 )]
+#[repr(u8)]
 pub enum Exchange {
-    Binance,
+    Binance = 0,
     #[serde(rename = "OKX")]
     #[strum(to_string = "OKX")]
-    Okx,
+    Okx = 1,
 }

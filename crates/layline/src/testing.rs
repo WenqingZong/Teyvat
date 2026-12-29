@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rust_decimal::{Decimal, dec};
 use secrecy::SecretBox;
 
 use crate::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
@@ -17,8 +16,8 @@ use crate::noise::{StaticKey, generate_keypair};
 use crate::process_metrics::{MemoryUsage, ProcessMetrics, ThreadSample};
 use crate::time::{Clock, get_current_timestamp_nanoseconds};
 use crate::types::{
-    Bbo, Currency, Exchange, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
-    MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, StrategyName,
+    Bbo, Currency, Exchange, FixedDecimal, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline,
+    LatencyMetric, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side,
     Subscription, Topic, Trade, UnderlyingType,
 };
 
@@ -79,14 +78,10 @@ pub fn test_topic(instrument: Instrument, market_data_type: MarketDataType) -> T
     }
 }
 
-pub fn test_subscription(
-    root_directory: &Path,
-    strategy_name: &StrategyName,
-    topic: Topic,
-) -> Subscription {
+pub fn test_subscription(root_directory: &Path, topic: Topic) -> Subscription {
     Subscription {
         topic,
-        path: topic.ring_key().file_path(root_directory, strategy_name),
+        path: topic.ring_key().file_path(root_directory),
     }
 }
 
@@ -167,15 +162,19 @@ pub fn test_latency_report() -> LatencyReport {
     )
 }
 
+fn fixed(text: &str) -> FixedDecimal {
+    text.parse().expect("test fixed decimal is valid")
+}
+
 pub fn test_bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
         latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
-        ask_price: dec!(101.5),
-        ask_size: dec!(2),
-        bid_price: dec!(101.4),
-        bid_size: dec!(4),
+        ask_price: fixed("101.5"),
+        ask_size: fixed("2"),
+        bid_price: fixed("101.4"),
+        bid_size: fixed("4"),
         sequence,
     }
 }
@@ -185,8 +184,8 @@ pub fn test_trade(instrument: Instrument, sequence: u64) -> Trade {
         instrument,
         exchange_time_nanoseconds: None,
         latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
-        price: dec!(101.5),
-        size: dec!(0.25),
+        price: fixed("101.5"),
+        size: fixed("0.25"),
         taker_side: Side::Buy,
         sequence,
     }
@@ -198,7 +197,7 @@ pub fn test_price(instrument: Instrument) -> Price {
         instrument,
         exchange_time_nanoseconds: now_nanoseconds,
         latency_metric: LatencyMetric::new(now_nanoseconds),
-        price: dec!(101.5),
+        price: fixed("101.5"),
     }
 }
 
@@ -212,25 +211,30 @@ pub fn test_kline(instrument: Instrument, open_time_nanoseconds: NonZeroU64) -> 
             open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
         )
         .expect("a bar closes after it opens"),
-        open_price: dec!(101),
-        high_price: dec!(102),
-        low_price: dec!(100),
-        close_price: dec!(101.5),
-        base_volume: dec!(3),
-        quote_volume: dec!(304.5),
+        open_price: fixed("101"),
+        high_price: fixed("102"),
+        low_price: fixed("100"),
+        close_price: fixed("101.5"),
+        base_volume: fixed("3"),
+        quote_volume: fixed("304.5"),
     }
 }
 
 pub fn test_order_book(instrument: Instrument, sequence: u64) -> OrderBook {
     let mut bid_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
     let mut ask_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
+    let best_bid = fixed("101.4").raw();
+    let best_ask = fixed("101.5").raw();
+    let step = fixed("0.1").raw();
     for (index, level) in bid_levels.iter_mut().enumerate() {
-        level.price = dec!(101.4) - Decimal::from(index) * dec!(0.1);
-        level.size = dec!(4);
+        level.price =
+            FixedDecimal::from_raw(best_bid - i64::try_from(index).expect("small") * step);
+        level.size = fixed("4");
     }
     for (index, level) in ask_levels.iter_mut().enumerate() {
-        level.price = dec!(101.5) + Decimal::from(index) * dec!(0.1);
-        level.size = dec!(2);
+        level.price =
+            FixedDecimal::from_raw(best_ask + i64::try_from(index).expect("small") * step);
+        level.size = fixed("2");
     }
     OrderBook {
         instrument,

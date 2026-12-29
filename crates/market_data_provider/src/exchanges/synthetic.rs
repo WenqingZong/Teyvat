@@ -3,21 +3,22 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
-use rust_decimal::{Decimal, dec};
 use tokio::time::{Duration, Interval, MissedTickBehavior, interval};
 
 use crate::utils::Clock;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{
-    Bbo, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric, MarketData, MarketDataType,
-    ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, Topic, Trade,
+    Bbo, FixedDecimal, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric, MarketData,
+    MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, Topic, Trade,
 };
 
 const SYNTHETIC_INTERVAL: Duration = Duration::from_millis(10);
-const TICK_SIZE: Decimal = dec!(0.01);
-const LOT_SIZE: Decimal = dec!(0.001);
-const SYNTHETIC_BID_PRICE: Decimal = dec!(99.99);
-const SYNTHETIC_LOTS: Decimal = dec!(1000);
+/// 0.01 in `10^-8` fixed-point units.
+const TICK_SIZE: FixedDecimal = FixedDecimal::from_raw(1_000_000);
+/// 99.99 in `10^-8` fixed-point units.
+const SYNTHETIC_BID_PRICE: FixedDecimal = FixedDecimal::from_raw(9_999_000_000);
+/// 1.0 in `10^-8` fixed-point units (`1000 * 0.001`).
+const SYNTHETIC_SIZE: FixedDecimal = FixedDecimal::ONE;
 const SYNTHETIC_KLINE_HISTORY_BARS: usize = 1_000;
 
 /// Stand-in for a venue stream: emits one message per subscription every tick.
@@ -72,8 +73,10 @@ impl SyntheticFeed {
 
 /// Prices and sizes sit on the dummy trading rule's grid, as a venue's would.
 fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) -> MarketData {
-    let ask_price = SYNTHETIC_BID_PRICE + TICK_SIZE;
-    let size = SYNTHETIC_LOTS * LOT_SIZE;
+    let ask_price = SYNTHETIC_BID_PRICE
+        .checked_add(TICK_SIZE)
+        .expect("synthetic ask fits FixedDecimal");
+    let size = SYNTHETIC_SIZE;
     match topic.market_data_type {
         MarketDataType::Bbo => MarketData::Bbo(Bbo {
             instrument: topic.instrument,
@@ -107,8 +110,8 @@ fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) ->
             instrument: topic.instrument,
             exchange_time_nanoseconds: None,
             latency_metric,
-            bid_levels: synthetic_levels(SYNTHETIC_BID_PRICE, -TICK_SIZE),
-            ask_levels: synthetic_levels(ask_price, TICK_SIZE),
+            bid_levels: synthetic_levels(SYNTHETIC_BID_PRICE, -TICK_SIZE.raw()),
+            ask_levels: synthetic_levels(ask_price, TICK_SIZE.raw()),
             bid_count: ORDER_BOOK_DEPTH,
             ask_count: ORDER_BOOK_DEPTH,
             sequence,
@@ -136,7 +139,11 @@ pub(super) fn history(instruments: &HashSet<Instrument>) -> HashMap<Instrument, 
 
 /// The current k line bar, completed in this stand-in even though a real venue sends it only after
 /// it closes.
-fn synthetic_kline(instrument: Instrument, latency_metric: LatencyMetric, size: Decimal) -> Kline {
+fn synthetic_kline(
+    instrument: Instrument,
+    latency_metric: LatencyMetric,
+    size: FixedDecimal,
+) -> Kline {
     let now_nanoseconds = latency_metric.kernel_receive_time_nanoseconds.get();
     let open_time_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     synthetic_kline_at(
@@ -159,7 +166,7 @@ fn synthetic_history(instrument: Instrument, latency_metric: LatencyMetric) -> V
             synthetic_kline_at(
                 instrument,
                 latency_metric,
-                SYNTHETIC_LOTS * LOT_SIZE,
+                SYNTHETIC_SIZE,
                 NonZeroU64::new(open_time_nanoseconds)
                     .expect("a synthetic history bar opens after the epoch"),
                 None,
@@ -171,10 +178,20 @@ fn synthetic_history(instrument: Instrument, latency_metric: LatencyMetric) -> V
 fn synthetic_kline_at(
     instrument: Instrument,
     latency_metric: LatencyMetric,
-    size: Decimal,
+    size: FixedDecimal,
     open_time_nanoseconds: NonZeroU64,
     exchange_time_nanoseconds: Option<NonZeroU64>,
 ) -> Kline {
+    let close_price = SYNTHETIC_BID_PRICE
+        .checked_add(TICK_SIZE)
+        .expect("synthetic close fits FixedDecimal");
+    let quote_volume = FixedDecimal::from_raw(
+        i64::try_from(
+            i128::from(close_price.raw()) * i128::from(size.raw())
+                / i128::from(FixedDecimal::ONE.raw()),
+        )
+        .expect("synthetic quote volume fits FixedDecimal"),
+    );
     Kline {
         instrument,
         exchange_time_nanoseconds,
@@ -185,11 +202,11 @@ fn synthetic_kline_at(
         )
         .expect("a synthetic bar closes after it opens"),
         open_price: SYNTHETIC_BID_PRICE,
-        high_price: SYNTHETIC_BID_PRICE + TICK_SIZE,
+        high_price: close_price,
         low_price: SYNTHETIC_BID_PRICE,
-        close_price: SYNTHETIC_BID_PRICE + TICK_SIZE,
+        close_price,
         base_volume: size,
-        quote_volume: (SYNTHETIC_BID_PRICE + TICK_SIZE) * size,
+        quote_volume,
     }
 }
 
@@ -203,12 +220,16 @@ fn synthetic_price(instrument: Instrument, latency_metric: LatencyMetric) -> Pri
     }
 }
 
-fn synthetic_levels(best_price: Decimal, step: Decimal) -> [PriceLevel; ORDER_BOOK_DEPTH as usize] {
+fn synthetic_levels(
+    best_price: FixedDecimal,
+    step_raw: i64,
+) -> [PriceLevel; ORDER_BOOK_DEPTH as usize] {
     let mut levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
-    let size = SYNTHETIC_LOTS * LOT_SIZE;
     for (index, level) in levels.iter_mut().enumerate() {
-        level.price = best_price + step * Decimal::from(index);
-        level.size = size;
+        level.price = FixedDecimal::from_raw(
+            best_price.raw() + step_raw * i64::try_from(index).expect("small index"),
+        );
+        level.size = SYNTHETIC_SIZE;
     }
     levels
 }
@@ -281,18 +302,24 @@ mod tests {
         assert_eq!(10, order_book.bids().len());
         assert_eq!(10, order_book.asks().len());
         assert_eq!(
-            TICK_SIZE,
-            order_book.asks()[0].price - order_book.bids()[0].price
+            Some(TICK_SIZE),
+            order_book.asks()[0]
+                .price
+                .checked_sub(order_book.bids()[0].price)
         );
         assert_eq!(
-            TICK_SIZE,
-            order_book.bids()[0].price - order_book.bids()[1].price
+            Some(TICK_SIZE),
+            order_book.bids()[0]
+                .price
+                .checked_sub(order_book.bids()[1].price)
         );
         assert_eq!(
-            TICK_SIZE,
-            order_book.asks()[1].price - order_book.asks()[0].price
+            Some(TICK_SIZE),
+            order_book.asks()[1]
+                .price
+                .checked_sub(order_book.asks()[0].price)
         );
-        assert_eq!(dec!(1), order_book.bids()[0].size);
+        assert_eq!(FixedDecimal::ONE, order_book.bids()[0].size);
     }
 
     #[test]
@@ -314,8 +341,8 @@ mod tests {
         );
         assert!(kline.high_price >= kline.open_price);
         assert!(kline.low_price <= kline.close_price);
-        assert!(kline.base_volume > Decimal::ZERO);
-        assert!(kline.quote_volume > Decimal::ZERO);
+        assert!(kline.base_volume > FixedDecimal::ZERO);
+        assert!(kline.quote_volume > FixedDecimal::ZERO);
     }
 
     #[test]
@@ -348,7 +375,7 @@ mod tests {
         ) else {
             panic!("a bbo topic is expected to produce a bbo");
         };
-        assert_eq!(TICK_SIZE, bbo.ask_price - bbo.bid_price);
-        assert_eq!(dec!(1), bbo.bid_size);
+        assert_eq!(Some(TICK_SIZE), bbo.ask_price.checked_sub(bbo.bid_price));
+        assert_eq!(FixedDecimal::ONE, bbo.bid_size);
     }
 }

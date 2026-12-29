@@ -1,79 +1,35 @@
+use std::cell::Cell;
 use std::fs::{OpenOptions, create_dir_all};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use anyhow::{Context, Result};
-use bcast::{RingBuffer, Writer};
-use memmap2::{MmapMut, MmapOptions};
-use rkyv::rancor::Error as RkyvError;
-use rkyv::util::AlignedVec;
 
-use super::ring_format::{METADATA_RANGE, RING_FILE_LENGTH, read_market_data_type, write_metadata};
+use super::ring_format::{
+    MAX_PAYLOAD_WORDS, RING_MAGIC, RawMmap, RingSpec, SLOT_VERSION_BYTES, encode_market_data,
+    header_matches_spec, lock_exclusive_nonblocking,
+};
 use crate::time::get_current_timestamp_nanoseconds;
-use crate::types::{MarketData, RingKey, StrategyName, Topic};
+use crate::types::{MarketData, RingKey};
 
-/// A message serialized once, then written into the ring of every strategy that reads its topic.
-pub struct SerializedMarketData {
-    topic: Topic,
-    bytes: AlignedVec,
-}
-
-impl SerializedMarketData {
-    /// Stamps the provider write time first, so serialization and every ring copy count as transport.
-    /// Panics if serialization fails: a `Bbo`, `Trade` or `OrderBook` always fits, so a failure is a bug.
-    pub fn new(data: &MarketData) -> Self {
-        let write_time_nanoseconds = get_current_timestamp_nanoseconds();
-        let bytes = match *data {
-            MarketData::Bbo(mut bbo) => {
-                bbo.latency_metric.record_write(write_time_nanoseconds);
-                rkyv::to_bytes::<RkyvError>(&bbo).expect("a Bbo always serializes")
-            }
-            MarketData::Trade(mut trade) | MarketData::AggregateTrade(mut trade) => {
-                trade.latency_metric.record_write(write_time_nanoseconds);
-                rkyv::to_bytes::<RkyvError>(&trade).expect("a Trade always serializes")
-            }
-            MarketData::OrderBook(mut order_book) => {
-                order_book
-                    .latency_metric
-                    .record_write(write_time_nanoseconds);
-                rkyv::to_bytes::<RkyvError>(&order_book).expect("an OrderBook always serializes")
-            }
-            MarketData::MarkPrice(mut price) | MarketData::IndexPrice(mut price) => {
-                price.latency_metric.record_write(write_time_nanoseconds);
-                rkyv::to_bytes::<RkyvError>(&price).expect("a Price always serializes")
-            }
-            MarketData::Kline(mut kline) => {
-                kline.latency_metric.record_write(write_time_nanoseconds);
-                rkyv::to_bytes::<RkyvError>(&kline).expect("a Kline always serializes")
-            }
-        };
-        Self {
-            topic: data.topic(),
-            bytes,
-        }
-    }
-
-    pub fn topic(&self) -> Topic {
-        self.topic
-    }
-}
-
-/// The single writer of one strategy's ring.
+/// The single exclusive writer of one global SPMC shared-memory ring.
 pub struct MarketDataWriter {
     ring_key: RingKey,
-    writer: Writer,
-    // Never read, only kept alive: `writer` points into this mapping, and dropping it would unmap the
-    // ring under the writer. Declared after `writer`, so it is dropped after it.
-    _memory_map: MmapMut,
+    spec: RingSpec,
+    mapping: RawMmap,
+    /// Mirrors `header.published_sequence` so publishing avoids an atomic load on the hot path.
+    published_sequence: Cell<u64>,
 }
 
 impl MarketDataWriter {
-    /// Joins an existing ring of the same format so a running strategy sees a continuous stream; otherwise resets it.
-    pub fn open(
-        root_directory: &Path,
-        strategy_name: &StrategyName,
-        ring_key: RingKey,
-    ) -> Result<Self> {
-        let path = ring_key.file_path(root_directory, strategy_name);
+    /// Opens or initializes the global ring for `ring_key`.
+    ///
+    /// Acquires a non-blocking exclusive `flock` so two writers can never corrupt the same ring.
+    /// Pre-allocates backing pages (`posix_fallocate` + `MAP_POPULATE`) to prevent hot-path
+    /// `SIGBUS` and page-fault spikes. Joins an existing ring if its layout fingerprint matches;
+    /// otherwise resets the ring and increments its epoch.
+    pub fn open(root_directory: &Path, ring_key: RingKey) -> Result<Self> {
+        let path = ring_key.file_path(root_directory);
         if let Some(directory) = path.parent() {
             create_dir_all(directory)
                 .with_context(|| format!("failed to create {}", directory.display()))?;
@@ -85,42 +41,111 @@ impl MarketDataWriter {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
-        let resized = file.metadata()?.len() != RING_FILE_LENGTH;
-        if resized {
-            file.set_len(RING_FILE_LENGTH)?;
+        lock_exclusive_nonblocking(&file).with_context(|| {
+            format!(
+                "failed to acquire exclusive writer lock on {}",
+                path.display()
+            )
+        })?;
+
+        let spec = RingSpec::for_type(ring_key.market_data_type);
+        let expected_length = spec.file_length();
+        let existing_length = file.metadata()?.len();
+        let same_length = existing_length == expected_length as u64;
+        if !same_length {
+            file.set_len(expected_length as u64)
+                .with_context(|| format!("failed to size {}", path.display()))?;
         }
 
-        let memory_map = unsafe { MmapOptions::new().map_mut(&file)? };
-        let market_data_type = ring_key.market_data_type;
-        // A new, resized or foreign file is reset; only a ring of this format and type is joined.
-        let reusable = !resized
-            && read_market_data_type(&memory_map[METADATA_RANGE]).is_ok_and(
-                |existing_market_data_type| existing_market_data_type == market_data_type,
-            );
-        let ring = RingBuffer::new(memory_map.as_ref());
-        let writer = if reusable {
-            ring.join_writer()
+        let mapping = RawMmap::map_read_write(file, expected_length)
+            .with_context(|| format!("failed to map {}", path.display()))?;
+        let header = mapping.header_mut_ptr();
+        let reusable = same_length
+            && header_matches_spec(header.cast_const(), &spec).is_ok()
+            && unsafe { (*header).epoch.load(Ordering::Acquire) } > 0;
+
+        let published_sequence = if reusable {
+            unsafe { (*header).published_sequence.load(Ordering::Acquire) }
         } else {
-            ring.into_writer_with_metadata(|metadata| write_metadata(metadata, market_data_type))
+            let previous_epoch = if same_length && unsafe { (*header).magic == RING_MAGIC } {
+                unsafe { (*header).epoch.load(Ordering::Acquire) }
+            } else {
+                0
+            };
+            let next_epoch = previous_epoch.wrapping_add(1).max(1);
+            // Clear every slot version to 0 before publishing the new epoch so a reader never
+            // mistakes a stale slot version from a previous layout for a new message.
+            for slot_index in 0..spec.slot_count {
+                let slot_ptr = mapping.slot_ptr(&spec, slot_index);
+                unsafe {
+                    (*slot_ptr.cast::<AtomicU64>()).store(0, Ordering::Relaxed);
+                }
+            }
+            unsafe {
+                (*header).magic = RING_MAGIC;
+                (*header).layout_fingerprint = spec.layout_fingerprint;
+                (*header).slot_stride =
+                    u32::try_from(spec.slot_stride).expect("slot stride fits u32");
+                (*header).slot_count = u32::try_from(spec.slot_count).expect("slot count fits u32");
+                (*header).market_data_type = spec.market_data_type as u8;
+                (*header).published_sequence.store(0, Ordering::Relaxed);
+                fence(Ordering::Release);
+                (*header).epoch.store(next_epoch, Ordering::Release);
+            }
+            0
         };
+
         Ok(Self {
             ring_key,
-            writer,
-            _memory_map: memory_map,
+            spec,
+            mapping,
+            published_sequence: Cell::new(published_sequence),
         })
     }
 
-    pub fn publish(&self, serialized: &SerializedMarketData) {
+    /// Stamps `write_time_nanoseconds` and publishes `data` into the next Seqlock slot with zero
+    /// heap allocations and zero `&[u8]` aliasing.
+    pub fn publish(&self, data: &MarketData) {
         debug_assert_eq!(
-            serialized.topic.ring_key(),
+            data.topic().ring_key(),
             self.ring_key,
             "cannot publish {} to the {} ring",
-            serialized.topic,
+            data.topic(),
             self.ring_key
         );
-        let mut claim = self.writer.claim(serialized.bytes.len(), true);
-        claim.get_buffer_mut().copy_from_slice(&serialized.bytes);
-        claim.commit();
+        let write_time_nanoseconds = get_current_timestamp_nanoseconds();
+        let mut words = [0_u64; MAX_PAYLOAD_WORDS];
+        let word_count = encode_market_data(data, write_time_nanoseconds, &mut words);
+        debug_assert_eq!(word_count, self.spec.payload_words);
+
+        let next_sequence = self.published_sequence.get() + 1;
+        let slot_index = ((next_sequence - 1) as usize) & self.spec.slot_mask();
+        let slot_ptr = self.mapping.slot_ptr(&self.spec, slot_index);
+        let version_ptr = slot_ptr.cast::<AtomicU64>();
+        let payload_ptr = unsafe { slot_ptr.add(SLOT_VERSION_BYTES).cast::<AtomicU64>() };
+
+        let odd_version = next_sequence * 2 - 1;
+        let even_version = next_sequence * 2;
+
+        // 1. Mark slot as write-in-progress (odd version).
+        unsafe { (*version_ptr).store(odd_version, Ordering::Release) };
+        fence(Ordering::Release);
+
+        // 2. Write payload words using relaxed atomics (eliminating data-race UB on overrun).
+        for (index, word) in words.iter().take(word_count).enumerate() {
+            unsafe {
+                (*payload_ptr.add(index)).store(*word, Ordering::Relaxed);
+            }
+        }
+
+        // 3. Commit slot (even version) and update global published sequence for joining readers.
+        unsafe {
+            (*version_ptr).store(even_version, Ordering::Release);
+            (*self.mapping.header_ptr())
+                .published_sequence
+                .store(next_sequence, Ordering::Release);
+        }
+        self.published_sequence.set(next_sequence);
     }
 }
 
@@ -130,24 +155,18 @@ mod tests {
     use std::num::NonZeroU64;
     use std::slice;
 
-    use rust_decimal::{Decimal, dec};
     use tempfile::{TempDir, tempdir};
 
     use super::*;
-    use crate::shared_memory::MAX_PAYLOAD_LENGTH;
     use crate::shared_memory::MarketDataReader;
-    use crate::shared_memory::ring_format::RING_CAPACITY;
     use crate::testing::{
         test_bbo, test_instrument, test_kline, test_order_book, test_price, test_subscription,
         test_topic, test_trade,
     };
-    use crate::types::Subscription;
     use crate::types::{
-        Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketDataType, UnderlyingType,
+        Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketDataType, Subscription,
+        Topic, UnderlyingType,
     };
-
-    const STRATEGY_NAME: &str = "test_strategy";
-    const OTHER_STRATEGY_NAME: &str = "other_strategy";
 
     #[derive(Default)]
     struct Collector {
@@ -155,13 +174,13 @@ mod tests {
         trade_sequences: Vec<u64>,
         aggregate_trade_sequences: Vec<u64>,
         order_book_sequences: Vec<u64>,
-        mark_prices: Vec<Decimal>,
-        index_prices: Vec<Decimal>,
+        mark_prices: Vec<FixedDecimal>,
+        index_prices: Vec<FixedDecimal>,
         kline_open_times: Vec<NonZeroU64>,
     }
 
     impl Collector {
-        fn collect(&mut self, data: MarketData, _received_at_nanoseconds: NonZeroU64) {
+        fn collect(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
             match data {
                 MarketData::Bbo(bbo) => self.bbo_sequences.push(bbo.sequence),
                 MarketData::Trade(trade) => self.trade_sequences.push(trade.sequence),
@@ -187,23 +206,26 @@ mod tests {
         )
     }
 
+    fn ether_instrument() -> Instrument {
+        test_instrument(
+            Exchange::Binance,
+            Currency::Eth,
+            Currency::Usdt,
+            UnderlyingType::Spot,
+        )
+    }
+
     fn topic(market_data_type: MarketDataType) -> Topic {
         test_topic(instrument(), market_data_type)
     }
 
     fn subscription(directory: &TempDir, market_data_type: MarketDataType) -> Subscription {
-        let strategy_name = StrategyName::from(STRATEGY_NAME);
-        test_subscription(directory.path(), &strategy_name, topic(market_data_type))
+        test_subscription(directory.path(), topic(market_data_type))
     }
 
     fn writer(directory: &TempDir, market_data_type: MarketDataType) -> MarketDataWriter {
-        let strategy_name = StrategyName::from(STRATEGY_NAME);
-        MarketDataWriter::open(
-            directory.path(),
-            &strategy_name,
-            topic(market_data_type).ring_key(),
-        )
-        .expect("writer open is expected to not fail")
+        MarketDataWriter::open(directory.path(), topic(market_data_type).ring_key())
+            .expect("writer open is expected to not fail")
     }
 
     fn market_data_reader(subscriptions: &[Subscription]) -> MarketDataReader {
@@ -213,6 +235,10 @@ mod tests {
 
     fn bbo(sequence: u64) -> MarketData {
         MarketData::Bbo(test_bbo(instrument(), sequence))
+    }
+
+    fn ether_bbo(sequence: u64) -> MarketData {
+        MarketData::Bbo(test_bbo(ether_instrument(), sequence))
     }
 
     fn trade(sequence: u64) -> MarketData {
@@ -242,27 +268,6 @@ mod tests {
         ))
     }
 
-    fn ether_instrument() -> Instrument {
-        test_instrument(
-            Exchange::Binance,
-            Currency::Eth,
-            Currency::Usdt,
-            UnderlyingType::Spot,
-        )
-    }
-
-    fn ether_bbo(sequence: u64) -> MarketData {
-        MarketData::Bbo(test_bbo(ether_instrument(), sequence))
-    }
-
-    fn publish(writer: &MarketDataWriter, data: MarketData) {
-        writer.publish(&serialized(&data));
-    }
-
-    fn serialized(data: &MarketData) -> SerializedMarketData {
-        SerializedMarketData::new(data)
-    }
-
     fn poll(market_data_reader: &MarketDataReader, collector: &mut Collector) -> usize {
         market_data_reader
             .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
@@ -272,28 +277,24 @@ mod tests {
     #[test]
     fn reader_dispatches_every_topic() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let bbo_subscription = subscription(&directory, MarketDataType::Bbo);
-        let trade_subscription = subscription(&directory, MarketDataType::Trade);
-        let aggregate_trade_subscription = subscription(&directory, MarketDataType::AggregateTrade);
-        let order_book_subscription = subscription(&directory, MarketDataType::OrderBook);
         let bbo_writer = writer(&directory, MarketDataType::Bbo);
         let trade_writer = writer(&directory, MarketDataType::Trade);
         let aggregate_trade_writer = writer(&directory, MarketDataType::AggregateTrade);
         let order_book_writer = writer(&directory, MarketDataType::OrderBook);
         let market_data_reader = market_data_reader(&[
-            bbo_subscription,
-            trade_subscription,
-            aggregate_trade_subscription,
-            order_book_subscription,
+            subscription(&directory, MarketDataType::Bbo),
+            subscription(&directory, MarketDataType::Trade),
+            subscription(&directory, MarketDataType::AggregateTrade),
+            subscription(&directory, MarketDataType::OrderBook),
         ]);
         let mut collector = Collector::default();
 
         assert_eq!(0, poll(&market_data_reader, &mut collector));
-        publish(&bbo_writer, bbo(7));
-        publish(&bbo_writer, bbo(8));
-        publish(&trade_writer, trade(9));
-        publish(&aggregate_trade_writer, aggregate_trade(10));
-        publish(&order_book_writer, order_book(11));
+        bbo_writer.publish(&bbo(7));
+        bbo_writer.publish(&bbo(8));
+        trade_writer.publish(&trade(9));
+        aggregate_trade_writer.publish(&aggregate_trade(10));
+        order_book_writer.publish(&order_book(11));
 
         assert_eq!(5, poll(&market_data_reader, &mut collector));
         assert_eq!(vec![7, 8], collector.bbo_sequences);
@@ -302,29 +303,23 @@ mod tests {
         assert_eq!(vec![11], collector.order_book_sequences);
     }
 
-    /// Binance's futures ids passed 2^32; the ring must carry them whole. `usize` does not: rkyv
-    /// archives it as a 32-bit integer without the `pointer_width_64` feature, which truncated
-    /// every sequence to its low 32 bits.
     #[test]
     fn sequences_above_u32_survive_the_ring() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let bbo_subscription = subscription(&directory, MarketDataType::Bbo);
-        let trade_subscription = subscription(&directory, MarketDataType::Trade);
-        let order_book_subscription = subscription(&directory, MarketDataType::OrderBook);
         let bbo_writer = writer(&directory, MarketDataType::Bbo);
         let trade_writer = writer(&directory, MarketDataType::Trade);
         let order_book_writer = writer(&directory, MarketDataType::OrderBook);
         let market_data_reader = market_data_reader(&[
-            bbo_subscription,
-            trade_subscription,
-            order_book_subscription,
+            subscription(&directory, MarketDataType::Bbo),
+            subscription(&directory, MarketDataType::Trade),
+            subscription(&directory, MarketDataType::OrderBook),
         ]);
         let mut collector = Collector::default();
         let above_u32 = u64::from(u32::MAX) + 1;
 
-        publish(&bbo_writer, bbo(above_u32));
-        publish(&trade_writer, trade(above_u32 + 1));
-        publish(&order_book_writer, order_book(above_u32 + 2));
+        bbo_writer.publish(&bbo(above_u32));
+        trade_writer.publish(&trade(above_u32 + 1));
+        order_book_writer.publish(&order_book(above_u32 + 2));
 
         assert_eq!(3, poll(&market_data_reader, &mut collector));
         assert_eq!(vec![above_u32], collector.bbo_sequences);
@@ -333,38 +328,26 @@ mod tests {
     }
 
     #[test]
-    fn reader_dispatches_mark_and_index_price() {
+    fn reader_dispatches_mark_and_index_price_and_kline() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let mark_price_subscription = subscription(&directory, MarketDataType::MarkPrice);
-        let index_price_subscription = subscription(&directory, MarketDataType::IndexPrice);
         let mark_price_writer = writer(&directory, MarketDataType::MarkPrice);
         let index_price_writer = writer(&directory, MarketDataType::IndexPrice);
-        let market_data_reader =
-            market_data_reader(&[mark_price_subscription, index_price_subscription]);
-        let mut collector = Collector::default();
-
-        publish(&mark_price_writer, mark_price());
-        publish(&index_price_writer, index_price());
-
-        assert_eq!(2, poll(&market_data_reader, &mut collector));
-        assert_eq!(vec![dec!(101.5)], collector.mark_prices);
-        assert_eq!(vec![dec!(101.5)], collector.index_prices);
-    }
-
-    #[test]
-    fn kline_reader_starts_at_the_current_producer_position() {
-        let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let kline_subscription = subscription(&directory, MarketDataType::Kline);
         let kline_writer = writer(&directory, MarketDataType::Kline);
+        let market_data_reader = market_data_reader(&[
+            subscription(&directory, MarketDataType::MarkPrice),
+            subscription(&directory, MarketDataType::IndexPrice),
+            subscription(&directory, MarketDataType::Kline),
+        ]);
         let mut collector = Collector::default();
 
-        publish(&kline_writer, kline(1_000));
-        let reader = market_data_reader(&[kline_subscription]);
-        // A reader opened after earlier bars were published starts at the current producer position,
-        // so it sees only what is published after it opens.
-        assert_eq!(0, poll(&reader, &mut collector));
-        publish(&kline_writer, kline(2_000));
-        assert_eq!(1, poll(&reader, &mut collector));
+        mark_price_writer.publish(&mark_price());
+        index_price_writer.publish(&index_price());
+        kline_writer.publish(&kline(2_000));
+
+        assert_eq!(3, poll(&market_data_reader, &mut collector));
+        let expected_price: FixedDecimal = "101.5".parse().expect("valid");
+        assert_eq!(vec![expected_price], collector.mark_prices);
+        assert_eq!(vec![expected_price], collector.index_prices);
         assert_eq!(
             vec![NonZeroU64::new(2_000).expect("not zero")],
             collector.kline_open_times
@@ -372,52 +355,28 @@ mod tests {
     }
 
     #[test]
-    fn instruments_sharing_a_ring_are_each_read_once() {
-        let strategy_name = StrategyName::from(STRATEGY_NAME);
+    fn global_spmc_ring_filters_per_reader_without_duplicating_writes() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
         let bitcoin_subscription = subscription(&directory, MarketDataType::Bbo);
         let ether_subscription = test_subscription(
             directory.path(),
-            &strategy_name,
             test_topic(ether_instrument(), MarketDataType::Bbo),
         );
         assert_eq!(bitcoin_subscription.path, ether_subscription.path);
+
         let writer = writer(&directory, MarketDataType::Bbo);
-        let market_data_reader = market_data_reader(&[bitcoin_subscription, ether_subscription]);
-        let mut collector = Collector::default();
+        let btc_only_reader = market_data_reader(slice::from_ref(&bitcoin_subscription));
+        let both_reader = market_data_reader(&[bitcoin_subscription, ether_subscription]);
 
-        publish(&writer, bbo(1));
-        publish(&writer, ether_bbo(2));
+        writer.publish(&bbo(1));
+        writer.publish(&ether_bbo(2));
 
-        assert_eq!(2, poll(&market_data_reader, &mut collector));
-        assert_eq!(vec![1, 2], collector.bbo_sequences);
-    }
-
-    #[test]
-    fn one_serialization_reaches_every_strategy_ring() {
-        let other_strategy_name = StrategyName::from(OTHER_STRATEGY_NAME);
-        let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let ring_key = topic(MarketDataType::Bbo).ring_key();
-        let other_writer = MarketDataWriter::open(directory.path(), &other_strategy_name, ring_key)
-            .expect("writer open is expected to not fail");
-        let writer = writer(&directory, MarketDataType::Bbo);
-        let other_subscription = test_subscription(
-            directory.path(),
-            &other_strategy_name,
-            topic(MarketDataType::Bbo),
-        );
-        let reader = market_data_reader(&[subscription(&directory, MarketDataType::Bbo)]);
-        let other_reader = market_data_reader(&[other_subscription]);
-
-        let serialized = serialized(&bbo(5));
-        writer.publish(&serialized);
-        other_writer.publish(&serialized);
-
-        for reader in [&reader, &other_reader] {
-            let mut collector = Collector::default();
-            poll(reader, &mut collector);
-            assert_eq!(vec![5], collector.bbo_sequences);
-        }
+        let mut btc_collector = Collector::default();
+        let mut both_collector = Collector::default();
+        assert_eq!(1, poll(&btc_only_reader, &mut btc_collector));
+        assert_eq!(2, poll(&both_reader, &mut both_collector));
+        assert_eq!(vec![1], btc_collector.bbo_sequences);
+        assert_eq!(vec![1, 2], both_collector.bbo_sequences);
     }
 
     #[test]
@@ -430,7 +389,7 @@ mod tests {
             panic!("trade() is expected to build a trade");
         };
         sent.latency_metric = LatencyMetric::new(NonZeroU64::MIN);
-        publish(&writer, MarketData::Trade(sent));
+        writer.publish(&MarketData::Trade(sent));
 
         let mut received = Vec::new();
         market_data_reader
@@ -446,13 +405,12 @@ mod tests {
     }
 
     #[test]
-    fn an_order_book_fits_the_payload_buffer() {
-        let serialized = serialized(&order_book(1));
-        assert!(
-            serialized.bytes.len() <= MAX_PAYLOAD_LENGTH,
-            "an order book serializes to {} bytes",
-            serialized.bytes.len()
-        );
+    fn exclusive_flock_refuses_a_second_writer_on_the_same_ring() {
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let _first_writer = writer(&directory, MarketDataType::Bbo);
+        let second_result =
+            MarketDataWriter::open(directory.path(), topic(MarketDataType::Bbo).ring_key());
+        assert!(second_result.is_err());
     }
 
     #[test]
@@ -463,12 +421,12 @@ mod tests {
         let market_data_reader = market_data_reader(slice::from_ref(&subscription));
         let mut collector = Collector::default();
 
-        publish(&first_writer, bbo(1));
+        first_writer.publish(&bbo(1));
         poll(&market_data_reader, &mut collector);
         drop(first_writer);
 
         let second_writer = writer(&directory, MarketDataType::Bbo);
-        publish(&second_writer, bbo(2));
+        second_writer.publish(&bbo(2));
         poll(&market_data_reader, &mut collector);
 
         assert_eq!(vec![1, 2], collector.bbo_sequences);
@@ -479,13 +437,14 @@ mod tests {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
         let subscription = subscription(&directory, MarketDataType::Bbo);
         let writer = writer(&directory, MarketDataType::Bbo);
-        publish(&writer, bbo(1));
+        writer.publish(&bbo(1));
 
         let market_data_reader = market_data_reader(slice::from_ref(&subscription));
         let mut collector = Collector::default();
-        publish(&writer, bbo(2));
-        poll(&market_data_reader, &mut collector);
+        assert_eq!(0, poll(&market_data_reader, &mut collector));
 
+        writer.publish(&bbo(2));
+        poll(&market_data_reader, &mut collector);
         assert_eq!(vec![2], collector.bbo_sequences);
     }
 
@@ -497,14 +456,13 @@ mod tests {
         let market_data_reader = market_data_reader(slice::from_ref(&subscription));
         let mut collector = Collector::default();
 
-        let lapping_count = u64::try_from(RING_CAPACITY / size_of::<Bbo>() * 2)
-            .expect("a ring's frame count fits u64");
+        let lapping_count = (RingSpec::for_type(MarketDataType::Bbo).slot_count as u64) + 10;
         for sequence in 0..lapping_count {
-            publish(&writer, bbo(sequence));
+            writer.publish(&bbo(sequence));
         }
         assert_eq!(0, poll(&market_data_reader, &mut collector));
 
-        publish(&writer, bbo(lapping_count));
+        writer.publish(&bbo(lapping_count));
         poll(&market_data_reader, &mut collector);
         assert_eq!(vec![lapping_count], collector.bbo_sequences);
     }
@@ -514,22 +472,7 @@ mod tests {
     #[should_panic(expected = "cannot publish")]
     fn writer_rejects_data_of_another_type_in_debug() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
-        writer(&directory, MarketDataType::Bbo).publish(&serialized(&trade(1)));
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "cannot publish")]
-    fn writer_rejects_data_of_another_exchange_in_debug() {
-        let directory = tempdir().expect("temp dir creation is expected to not fail");
-        let okx_instrument = test_instrument(
-            Exchange::Okx,
-            Currency::Btc,
-            Currency::Usdt,
-            UnderlyingType::Spot,
-        );
-        writer(&directory, MarketDataType::Bbo)
-            .publish(&serialized(&MarketData::Bbo(test_bbo(okx_instrument, 1))));
+        writer(&directory, MarketDataType::Bbo).publish(&trade(1));
     }
 
     #[test]
@@ -558,7 +501,7 @@ mod tests {
         let trade_writer = writer(&directory, MarketDataType::Trade);
         let market_data_reader = market_data_reader(slice::from_ref(&trade_subscription));
         let mut collector = Collector::default();
-        publish(&trade_writer, trade(3));
+        trade_writer.publish(&trade(3));
         poll(&market_data_reader, &mut collector);
         assert_eq!(vec![3], collector.trade_sequences);
     }

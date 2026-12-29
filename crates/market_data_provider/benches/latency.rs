@@ -1,4 +1,4 @@
-//! Latency of the market data path, bottom up: codec, publish, reader fan-out, cross-thread delivery.
+//! Latency of the market data path, bottom up: publish, reader fan-out, cross-thread delivery.
 //! Run with `cargo bench -p market_data_provider`.
 use std::collections::HashMap;
 use std::hint::{black_box, spin_loop};
@@ -11,28 +11,23 @@ use std::thread;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use rkyv::rancor::Error as RkyvError;
-use rust_decimal::dec;
 use tempfile::{TempDir, tempdir, tempdir_in};
 
 use layline::provider_api::Subscription;
-use layline::shared_memory::{
-    MAX_PAYLOAD_LENGTH, MarketDataReader, MarketDataWriter, SerializedMarketData,
-};
+use layline::shared_memory::{MarketDataReader, MarketDataWriter};
 use layline::testing::{test_kline, test_order_book};
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{
-    Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, OrderBook,
-    Price, Side, StrategyName, Topic, Trade, UnderlyingType,
+    Bbo, Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketData, MarketDataType,
+    Price, Side, Topic, Trade, UnderlyingType,
 };
 
 const SHARED_MEMORY_DIRECTORY: &str = "/dev/shm";
 const FAN_OUT_TOPIC_COUNTS: [usize; 3] = [1, 8, 64];
-const STRATEGY_NAME: &str = "bench_strategy";
 
-// Mirrors the reader's buffer: rkyv requires aligned input.
-#[repr(C, align(16))]
-struct PayloadBuffer([u8; MAX_PAYLOAD_LENGTH]);
+fn fixed(text: &str) -> FixedDecimal {
+    text.parse().expect("valid bench fixed decimal")
+}
 
 /// Rings live in `/dev/shm` where it exists, as in production.
 fn ring_directory() -> TempDir {
@@ -77,16 +72,14 @@ fn topics(count: usize) -> Vec<Topic> {
 }
 
 fn subscription(directory: &TempDir, topic: Topic) -> Subscription {
-    let strategy_name = StrategyName::from(STRATEGY_NAME);
     Subscription {
         topic,
-        path: topic.ring_key().file_path(directory.path(), &strategy_name),
+        path: topic.ring_key().file_path(directory.path()),
     }
 }
 
 fn writer(directory: &TempDir, topic: Topic) -> MarketDataWriter {
-    let strategy_name = StrategyName::from(STRATEGY_NAME);
-    MarketDataWriter::open(directory.path(), &strategy_name, topic.ring_key())
+    MarketDataWriter::open(directory.path(), topic.ring_key())
         .expect("writer open is expected to not fail")
 }
 
@@ -107,10 +100,10 @@ fn bbo(instrument: Instrument, sequence: u64) -> Bbo {
         instrument,
         exchange_time_nanoseconds: None,
         latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
-        ask_price: dec!(101.5),
-        ask_size: dec!(2),
-        bid_price: dec!(101.4),
-        bid_size: dec!(4),
+        ask_price: fixed("101.5"),
+        ask_size: fixed("2"),
+        bid_price: fixed("101.4"),
+        bid_size: fixed("4"),
         sequence,
     }
 }
@@ -120,7 +113,7 @@ fn price(instrument: Instrument) -> Price {
         instrument,
         exchange_time_nanoseconds: get_current_timestamp_nanoseconds(),
         latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
-        price: dec!(101.5),
+        price: fixed("101.5"),
     }
 }
 
@@ -129,8 +122,8 @@ fn trade(instrument: Instrument, sequence: u64) -> Trade {
         instrument,
         exchange_time_nanoseconds: None,
         latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
-        price: dec!(101.5),
-        size: dec!(0.25),
+        price: fixed("101.5"),
+        size: fixed("0.25"),
         taker_side: Side::Buy,
         sequence,
     }
@@ -155,72 +148,6 @@ fn market_data(topic: Topic, sequence: u64) -> MarketData {
     }
 }
 
-/// Serializes, then writes into the ring, as the exchange worker does for each message.
-fn publish(writer: &MarketDataWriter, data: &MarketData) {
-    let serialized = SerializedMarketData::new(data);
-    writer.publish(&serialized);
-}
-
-fn codec(criterion: &mut Criterion) {
-    let mut group = criterion.benchmark_group("codec");
-    let instrument = topics(1)[0].instrument;
-    let bbo = bbo(instrument, 1);
-    let trade = trade(instrument, 1);
-    let order_book = test_order_book(instrument, 1);
-
-    group.bench_function("serialize/BBO", |bencher| {
-        bencher.iter(|| {
-            rkyv::to_bytes::<RkyvError>(black_box(&bbo))
-                .expect("serialization is expected to not fail")
-        });
-    });
-    group.bench_function("serialize/TRADE", |bencher| {
-        bencher.iter(|| {
-            rkyv::to_bytes::<RkyvError>(black_box(&trade))
-                .expect("serialization is expected to not fail")
-        });
-    });
-    group.bench_function("serialize/ORDER_BOOK", |bencher| {
-        bencher.iter(|| {
-            rkyv::to_bytes::<RkyvError>(black_box(&order_book))
-                .expect("serialization is expected to not fail")
-        });
-    });
-
-    let mut buffer = PayloadBuffer([0; MAX_PAYLOAD_LENGTH]);
-    let bbo_bytes =
-        rkyv::to_bytes::<RkyvError>(&bbo).expect("serialization is expected to not fail");
-    group.bench_function("copy_and_deserialize/BBO", |bencher| {
-        bencher.iter(|| {
-            let payload = &mut buffer.0[..bbo_bytes.len()];
-            payload.copy_from_slice(black_box(&bbo_bytes));
-            rkyv::from_bytes::<Bbo, RkyvError>(payload)
-                .expect("deserialization is expected to not fail")
-        });
-    });
-    let trade_bytes =
-        rkyv::to_bytes::<RkyvError>(&trade).expect("serialization is expected to not fail");
-    group.bench_function("copy_and_deserialize/TRADE", |bencher| {
-        bencher.iter(|| {
-            let payload = &mut buffer.0[..trade_bytes.len()];
-            payload.copy_from_slice(black_box(&trade_bytes));
-            rkyv::from_bytes::<Trade, RkyvError>(payload)
-                .expect("deserialization is expected to not fail")
-        });
-    });
-    let order_book_bytes =
-        rkyv::to_bytes::<RkyvError>(&order_book).expect("serialization is expected to not fail");
-    group.bench_function("copy_and_deserialize/ORDER_BOOK", |bencher| {
-        bencher.iter(|| {
-            let payload = &mut buffer.0[..order_book_bytes.len()];
-            payload.copy_from_slice(black_box(&order_book_bytes));
-            rkyv::from_bytes::<OrderBook, RkyvError>(payload)
-                .expect("deserialization is expected to not fail")
-        });
-    });
-    group.finish();
-}
-
 fn publish_to_ring(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("publish");
     let directory = ring_directory();
@@ -228,14 +155,14 @@ fn publish_to_ring(criterion: &mut Criterion) {
         let writer = writer(&directory, topic);
         let data = market_data(topic, 1);
         group.bench_function(topic.market_data_type.to_string(), |bencher| {
-            bencher.iter(|| publish(&writer, black_box(&data)));
+            bencher.iter(|| writer.publish(black_box(&data)));
         });
     }
     group.finish();
 }
 
 /// `idle` is the pure sweep over rings without data; `one_active` adds one message on the first topic.
-/// Topics share rings per (exchange, underlying type, market data type): 64 topics span 4 rings.
+/// Topics share global rings per (exchange, underlying type, market data type): 64 topics span 4 rings.
 fn poll_fan_out(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("poll_fan_out");
     for topic_count in FAN_OUT_TOPIC_COUNTS {
@@ -273,7 +200,7 @@ fn poll_fan_out(criterion: &mut Criterion) {
             &reader,
             |bencher, reader| {
                 bencher.iter(|| {
-                    publish(first_writer, &data);
+                    first_writer.publish(&data);
                     reader
                         .poll(|data, received_at_nanoseconds| {
                             black_box((data, received_at_nanoseconds));
@@ -323,7 +250,7 @@ fn deliver(writer: &MarketDataWriter, subscription: &Subscription, iterations: u
         });
         reader_ready.wait();
         for delivered in 1..=iterations {
-            publish(writer, &market_data(subscription.topic, delivered));
+            writer.publish(&market_data(subscription.topic, delivered));
             while acknowledged.load(Ordering::Acquire) < delivered {
                 spin_loop();
             }
@@ -332,11 +259,5 @@ fn deliver(writer: &MarketDataWriter, subscription: &Subscription, iterations: u
     Duration::from_nanos(total_latency_nanoseconds.load(Ordering::Relaxed))
 }
 
-criterion_group!(
-    latency,
-    codec,
-    publish_to_ring,
-    poll_fan_out,
-    cross_thread_latency
-);
+criterion_group!(latency, publish_to_ring, poll_fan_out, cross_thread_latency);
 criterion_main!(latency);

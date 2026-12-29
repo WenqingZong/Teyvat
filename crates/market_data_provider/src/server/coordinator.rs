@@ -106,7 +106,7 @@ impl Coordinator {
             .map(|topic| {
                 let subscription_result = match failures.get(topic) {
                     Some(reason) => Err(reason.clone()),
-                    None => Ok(topic.ring_key().file_path(root_directory, strategy_name)),
+                    None => Ok(topic.ring_key().file_path(root_directory)),
                 };
                 (*topic, subscription_result)
             })

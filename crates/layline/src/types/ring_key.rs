@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{Exchange, MarketDataType, StrategyName, UnderlyingType};
+use crate::types::{Exchange, MarketDataType, UnderlyingType};
 
-/// Identifies one of a strategy's shared-memory rings: every instrument the strategy reads of the
-/// same exchange, underlying type and market data type shares it, so a strategy polls a few rings
-/// however many instruments it reads.
+/// Identifies one global SPMC shared-memory ring: every instrument of the same exchange,
+/// underlying type and market data type shares it, so the provider writes each message once and
+/// every strategy maps the same ring read-only and filters locally.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct RingKey {
     pub exchange: Exchange,
@@ -16,11 +16,10 @@ pub struct RingKey {
 }
 
 impl RingKey {
-    /// Each strategy reads only its own rings, so the path starts with the strategy's name.
-    pub fn file_path(&self, root_directory: &Path, strategy_name: &StrategyName) -> PathBuf {
-        root_directory
-            .join(strategy_name)
-            .join(format!("{self}.dat"))
+    /// Global ring path shared by every strategy reading this `(exchange, underlying_type,
+    /// market_data_type)`.
+    pub fn file_path(&self, root_directory: &Path) -> PathBuf {
+        root_directory.join(format!("{self}.dat"))
     }
 }
 
@@ -39,18 +38,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_path_nests_strategy_exchange_underlying_type_and_market_data_type() {
+    fn file_path_nests_exchange_underlying_type_and_market_data_type() {
         let ring_key = RingKey {
             exchange: Exchange::Okx,
             underlying_type: UnderlyingType::Perpetual,
             market_data_type: MarketDataType::Trade,
         };
         assert_eq!(
-            PathBuf::from("/dev/shm/latency_analyzer/OKX/PERP/TRADE.dat"),
-            ring_key.file_path(
-                Path::new("/dev/shm"),
-                &StrategyName::from("latency_analyzer")
-            )
+            PathBuf::from("/dev/shm/OKX/PERP/TRADE.dat"),
+            ring_key.file_path(Path::new("/dev/shm"))
         );
     }
 }
