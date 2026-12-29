@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 use super::endpoint::{kline as kline_endpoint, kline_limit};
@@ -110,22 +110,43 @@ impl From<RawKlineArray> for KlinePayload {
 }
 
 impl KlinePayload {
-    /// The wire bar, with both times on the interval grid. A bar reaches this type only once the
-    /// venue says it finished.
+    /// Converts a completed bar onto the half-open `[open, close)` interval grid.
+    ///
+    /// Binance's `T` is one millisecond before the next open, so a regular bar has
+    /// `open % interval == 0` and `(T + 1ms) == open + interval`. Irregular partial bars emitted
+    /// around exchange maintenance are skipped with a warning rather than rounded or panicked on.
     pub(super) fn into_kline(
         self,
         instrument: Instrument,
         exchange_time_nanoseconds: Option<NonZeroU64>,
         latency_metric: LatencyMetric,
-    ) -> Kline {
-        let open_time_nanoseconds = align_to_interval(self.open_time_milliseconds);
-        let close_time_nanoseconds = align_to_interval(self.close_time_milliseconds);
-        assert_eq!(
-            KLINE_INTERVAL_NANOSECONDS,
-            close_time_nanoseconds.get() - open_time_nanoseconds.get(),
-            "a bar's venue close time must align one interval after its open time"
-        );
-        Kline {
+    ) -> Option<Kline> {
+        let open_time_nanoseconds = milliseconds_to_nanoseconds(self.open_time_milliseconds);
+        let close_time_nanoseconds = self
+            .close_time_milliseconds
+            .checked_add(1)
+            .map(milliseconds_to_nanoseconds);
+        let Some(close_time_nanoseconds) = close_time_nanoseconds else {
+            let close_ms = self.close_time_milliseconds;
+            warn!("skipping {instrument} kline with overflowing close time {close_ms} ms");
+            return None;
+        };
+        if !open_time_nanoseconds
+            .get()
+            .is_multiple_of(KLINE_INTERVAL_NANOSECONDS)
+            || close_time_nanoseconds.get()
+                != open_time_nanoseconds
+                    .get()
+                    .saturating_add(KLINE_INTERVAL_NANOSECONDS)
+        {
+            let open_ms = self.open_time_milliseconds;
+            let close_ms = self.close_time_milliseconds;
+            warn!(
+                "skipping irregular {instrument} kline bar (open={open_ms} ms, close={close_ms} ms)"
+            );
+            return None;
+        }
+        Some(Kline {
             instrument,
             exchange_time_nanoseconds,
             latency_metric,
@@ -137,7 +158,7 @@ impl KlinePayload {
             close_price: self.close_price,
             base_volume: self.base_volume,
             quote_volume: self.quote_volume,
-        }
+        })
     }
 }
 
@@ -226,9 +247,9 @@ fn history_klines(
     received_at_nanoseconds: NonZeroU64,
     latency_metric: LatencyMetric,
 ) -> Vec<Kline> {
-    let last_kline = kline_payloads
-        .last()
-        .expect("Binance klines always returns at least one bar");
+    let Some(last_kline) = kline_payloads.last() else {
+        return Vec::new();
+    };
     let expected_close_time_nanoseconds =
         milliseconds_to_nanoseconds(last_kline.open_time_milliseconds).get()
             + KLINE_INTERVAL_NANOSECONDS;
@@ -240,18 +261,8 @@ fn history_klines(
     kline_payloads
         .into_iter()
         .take(finished_count)
-        .map(|payload| payload.into_kline(instrument, None, latency_metric))
+        .filter_map(|payload| payload.into_kline(instrument, None, latency_metric))
         .collect()
-}
-
-/// Snaps a venue timestamp to the nearest k line boundary, so the open and close times both sit on
-/// the interval grid even when the venue's millisecond timestamp is slightly early or late.
-pub(super) fn align_to_interval(open_time_milliseconds: u64) -> NonZeroU64 {
-    let nanoseconds = milliseconds_to_nanoseconds(open_time_milliseconds).get();
-    let half_interval = KLINE_INTERVAL_NANOSECONDS / 2;
-    let aligned = nanoseconds.saturating_add(half_interval) / KLINE_INTERVAL_NANOSECONDS
-        * KLINE_INTERVAL_NANOSECONDS;
-    NonZeroU64::new(aligned).expect("a bar opens after the epoch")
 }
 
 #[cfg(test)]
@@ -369,26 +380,8 @@ mod tests {
     }
 
     #[test]
-    fn open_times_align_to_the_nearest_interval() {
-        let boundary = 1_796_203_200_000;
-        for (milliseconds, expected) in [
-            (boundary, 1_796_203_200_000_000_000),
-            (boundary + 299_999, 1_796_203_500_000_000_000),
-            (boundary + 300_000, 1_796_203_500_000_000_000),
-            (boundary - 299_999, 1_796_202_900_000_000_000),
-            (boundary - 300_000, 1_796_202_900_000_000_000),
-        ] {
-            assert_eq!(
-                NonZeroU64::new(expected).expect("not zero"),
-                align_to_interval(milliseconds)
-            );
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "always returns at least one bar")]
-    fn an_empty_klines_answer_is_a_bug() {
-        history_klines_at(Vec::new(), NOW_NANOSECONDS);
+    fn an_empty_klines_answer_returns_empty() {
+        assert!(history_klines_at(Vec::new(), NOW_NANOSECONDS).is_empty());
     }
 
     #[test]
@@ -420,11 +413,24 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "align one interval after its open time")]
-    fn a_bar_whose_times_are_not_one_interval_apart_is_refused() {
-        let mut payload = parsed()[0];
-        payload.close_time_milliseconds += 250_000;
-        payload.into_kline(instrument(), None, LatencyMetric::new(NOW_NANOSECONDS));
+    fn an_irregular_maintenance_bar_is_skipped_without_panicking() {
+        let mut short_bar = parsed()[0];
+        // Simulates a shortened recovery bar after exchange maintenance.
+        short_bar.close_time_milliseconds = short_bar.open_time_milliseconds + 120_000 - 1;
+        assert!(
+            short_bar
+                .into_kline(instrument(), None, LatencyMetric::new(NOW_NANOSECONDS))
+                .is_none()
+        );
+
+        let mut off_grid_bar = parsed()[0];
+        off_grid_bar.open_time_milliseconds += 1_000;
+        off_grid_bar.close_time_milliseconds += 1_000;
+        assert!(
+            off_grid_bar
+                .into_kline(instrument(), None, LatencyMetric::new(NOW_NANOSECONDS))
+                .is_none()
+        );
     }
 
     #[test]

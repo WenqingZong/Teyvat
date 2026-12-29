@@ -119,13 +119,10 @@ fn spawn_exchange_worker(
             let context = context.clone();
             spawn_worker(root_directory, demo, pinned_cpu, move || {
                 let background_runtime = context.background_runtime.clone();
+                let ws_runtime = context.background_runtime;
                 BinanceConnector::new(
                     demo,
-                    |_| {
-                        TungsteniteClient::with_background_runtime(
-                            context.background_runtime.clone(),
-                        )
-                    },
+                    move |_| TungsteniteClient::with_background_runtime(ws_runtime.clone()),
                     context.gnosis_client,
                     context.notifier,
                     RealClock,

@@ -91,10 +91,12 @@ impl Coordinator {
     ) -> HashMap<Topic, SubscriptionResult> {
         let held = self.registry.held_by(strategy_name);
         let failures = self.move_topics(strategy_name, &held, target).await;
-        // A held topic a new worker refused stays held, so the next request sends it again.
+        // Only topics actually installed on the worker stay held; if a restarted worker refuses a
+        // previously held topic, dropping it here ensures the next `/resubscribe` retries it
+        // instead of hitting the router's `held == target` fast-path and returning a false OK.
         let new_held = target
             .iter()
-            .filter(|topic| held.contains(topic) || !failures.contains_key(topic))
+            .filter(|topic| !failures.contains_key(topic))
             .copied()
             .collect();
         self.registry
@@ -134,5 +136,64 @@ impl Coordinator {
             warn!("{strategy_name} was refused {formatted_topics}: {reason}");
         }
         failures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs::create_dir_all;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::exchanges::tests::test_connector_context;
+    use layline::testing::{test_instrument, test_topic};
+    use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
+
+    #[tokio::test]
+    async fn refused_topic_is_not_kept_as_zombie_held_on_next_resubscribe() {
+        let directory = tempdir().expect("tempdir creation succeeds");
+        let router = ExchangeRouter::new(
+            directory.path(),
+            false,
+            test_connector_context(),
+            BTreeMap::new(),
+        );
+        let mut coordinator = Coordinator::new(router, Duration::from_secs(30));
+        let strategy = StrategyName::from("probe");
+        let bbo = test_topic(
+            test_instrument(
+                Exchange::Okx,
+                Currency::Btc,
+                Currency::Usdt,
+                UnderlyingType::Spot,
+            ),
+            MarketDataType::Bbo,
+        );
+        let trade = test_topic(bbo.instrument, MarketDataType::Trade);
+        let now = Instant::now();
+
+        // Install `bbo` cleanly first.
+        let first = coordinator
+            .subscribe(&strategy, &HashSet::from([bbo]), now)
+            .await;
+        assert!(first[&bbo].is_ok());
+
+        // Block `trade`'s ring path so the worker refuses `trade`.
+        create_dir_all(trade.ring_key().file_path(directory.path()))
+            .expect("blocking directory created");
+        let second = coordinator
+            .resubscribe(&strategy, &HashSet::from([bbo, trade]), now)
+            .await;
+        assert!(second[&bbo].is_ok());
+        assert!(second[&trade].is_err());
+
+        // Calling resubscribe again must still retry and report the refusal (not a false Ok).
+        let third = coordinator
+            .resubscribe(&strategy, &HashSet::from([bbo, trade]), now)
+            .await;
+        assert!(third[&bbo].is_ok());
+        assert!(third[&trade].is_err());
     }
 }

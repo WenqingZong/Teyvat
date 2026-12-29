@@ -11,7 +11,7 @@ use std::future::{pending, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Error, Result, anyhow, bail};
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, select_all};
 use secrecy::SecretString;
 use strum::EnumCount;
 use tokio::runtime::Handle;
@@ -29,7 +29,7 @@ use crate::alert::{SendAlert, alert_and_panic, repeated_failure_alert};
 use crate::exit_reason::ExitReason;
 use crate::gnosis_client::{GnosisClient, GnosisSource, fetch_gnosis_or_panic};
 use crate::order_book_state::{
-    OrderBookSnapshot, OrderBookState, OrderBookUpdate, OrderBookUpdateOutcome,
+    OrderBookError, OrderBookSnapshot, OrderBookState, OrderBookUpdate, OrderBookUpdateOutcome,
 };
 use crate::utils::{Clock, RealClock, to_pretty_json};
 pub(crate) use endpoint::host_budgets;
@@ -69,18 +69,27 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A lost endpoint is restored at once, then retried after 1 s, doubling up to a minute.
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
-/// The phone is alerted after this many failures in a row, whether restoring an endpoint or syncing a book.
+/// Short wait when an initial snapshot arrives before the first WS diff overlaps it.
+const INITIAL_SYNC_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Periodic background snapshot reconciliation interval per synced spot book (staggered, 1 in flight).
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(600);
+const MAX_RECONCILE_BUFFER: usize = 1024;
 const SUBSCRIBE: &str = "SUBSCRIBE";
 const UNSUBSCRIBE: &str = "UNSUBSCRIBE";
 
-/// One websocket per endpoint, opened on its first stream and closed with its last; a lost one is
-/// reconnected and resubscribed. The type parameters let tests swap the venue, Phanes, the phone and
-/// the clock; the defaults are production.
 enum FrameOutcome {
     None,
     Response(Response),
     Reconnect,
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SnapshotKind {
+    InitialSync,
+    Reconcile,
+}
+
+type SnapshotResult = (Instrument, u64, SnapshotKind, OrderBookSnapshot);
 
 pub(crate) struct BinanceConnector<
     WebSocket = TungsteniteClient,
@@ -93,7 +102,7 @@ pub(crate) struct BinanceConnector<
     key_source: KeySource,
     alert: Alerter,
     clock: TimeSource,
-    /// Indexed by `BinanceEndpoint::index`, so the per-message path neither hashes nor allocates.
+    /// Indexed by `BinanceEndpoint::index`, sharded automatically when a connection hits its stream limit.
     endpoint_set: BinanceEndpointSet<WebSocket>,
     /// The SBE API key, fetched on first need.
     sbe_api_key: Option<SecretString>,
@@ -101,14 +110,14 @@ pub(crate) struct BinanceConnector<
     pending: VecDeque<MarketData>,
     next_request_id: u64,
     snapshot_source: SnapshotsSource,
-    snapshot_sender: UnboundedSender<(Instrument, OrderBookSnapshot)>,
-    snapshot_results: UnboundedReceiver<(Instrument, OrderBookSnapshot)>,
+    snapshot_sender: UnboundedSender<SnapshotResult>,
+    snapshot_results: UnboundedReceiver<SnapshotResult>,
     spot_books: HashMap<Instrument, SpotBook>,
-    /// The endpoint that last produced a frame. A burst is usually delivered by one socket, so
-    /// trying this endpoint first avoids polling every other connection once per message.
-    preferred_endpoint: Option<BinanceEndpoint>,
-    /// Non-hot work (depth snapshots and phone alerts) is spawned here, on the provider's
-    /// background runtime, never on the pinned exchange worker thread.
+    /// At most one spot book reconciles against a background REST snapshot at a time.
+    reconciling_instrument: Option<Instrument>,
+    /// The `(endpoint, shard)` that last produced a frame, tried first on bursts.
+    preferred_endpoint: Option<(BinanceEndpoint, usize)>,
+    /// Non-hot work (depth snapshots and phone alerts) runs here, off the pinned exchange worker.
     background_runtime: Handle,
 }
 
@@ -126,12 +135,15 @@ impl EndpointId for BinanceEndpoint {
     }
 }
 
-/// One spot book and the background task fetching its next snapshot; merging is `OrderBookState`.
+/// One spot book and its background snapshot/reconciliation state; merging lives in `OrderBookState`.
 struct SpotBook {
     state: OrderBookState,
     snapshot_task: Option<JoinHandle<()>>,
-    /// Consecutive snapshots that could not be applied because the buffered updates did not continue them.
+    /// Incremented on every reset/resync so late snapshots from before a disconnect are discarded.
+    sync_generation: u64,
     sync_failures: u32,
+    next_reconcile_at: Instant,
+    reconcile_buffer: Vec<OrderBookUpdate>,
 }
 
 impl SpotBook {
@@ -139,8 +151,21 @@ impl SpotBook {
         Self {
             state: OrderBookState::new(instrument),
             snapshot_task: None,
+            sync_generation: 0,
             sync_failures: 0,
+            next_reconcile_at: Instant::now() + RECONCILE_INTERVAL,
+            reconcile_buffer: Vec::new(),
         }
+    }
+
+    fn reset(&mut self) {
+        self.sync_generation += 1;
+        if let Some(task) = self.snapshot_task.take() {
+            task.abort();
+        }
+        self.state.reset();
+        self.sync_failures = 0;
+        self.reconcile_buffer.clear();
     }
 }
 
@@ -204,59 +229,101 @@ where
         for topic in topics {
             if is_spot_order_book(topic) {
                 self.spot_books.remove(&topic.instrument);
+                if self.reconciling_instrument == Some(topic.instrument) {
+                    self.reconciling_instrument = None;
+                }
             }
         }
         first_error_option.map_or(Ok(()), Err)
     }
 
-    /// Cancel-safe, as the trait requires: reads are, and an interrupted restore is simply retried.
-    /// Allocation-free per message: a fixed `select!` over the endpoints, no boxed futures.
-    /// The endpoint that last produced a frame is tried first without waiting, so a burst does
-    /// not poll every other connection once per message.
     async fn next_event(&mut self) -> MarketData {
         loop {
             if let Some(market_data) = self.pending.pop_front() {
                 return market_data;
             }
-            let next_restore_at_option = self.endpoint_set.next_restore_at();
-            if next_restore_at_option.is_some_and(|scheduled_at| scheduled_at <= Instant::now()) {
+            let now = Instant::now();
+            if self
+                .endpoint_set
+                .next_restore_at()
+                .is_some_and(|scheduled_at| scheduled_at <= now)
+            {
                 self.restore_due_endpoints().await;
                 continue;
             }
+            self.maybe_start_reconciliation(now);
             if self.try_handle_preferred().await {
                 continue;
             }
-            let clock = &self.clock;
-            let [spot_sbe, spot_json, futures_public, futures_market] =
-                self.endpoint_set.states_mut();
-            let spot_sbe_connected = spot_sbe.connection.is_connected();
-            let spot_json_connected = spot_json.connection.is_connected();
-            let futures_public_connected = futures_public.connection.is_connected();
-            let futures_market_connected = futures_market.connection.is_connected();
-            let (endpoint, message_result) = select! {
-                snapshot_option = self.snapshot_results.recv() => {
-                    if let Some((instrument, snapshot)) = snapshot_option {
-                        self.handle_snapshot_result(instrument, snapshot);
+            let next_wakeup = min_instant(
+                self.endpoint_set.next_restore_at(),
+                self.next_reconcile_at(),
+            );
+            let (endpoint, shard_index, message_result) = if !self.endpoint_set.any_sharded() {
+                let clock = &self.clock;
+                let [spot_sbe, spot_json, futures_public, futures_market] =
+                    self.endpoint_set.primary_states_mut();
+                let spot_sbe_connected = spot_sbe.connection.is_connected();
+                let spot_json_connected = spot_json.connection.is_connected();
+                let futures_public_connected = futures_public.connection.is_connected();
+                let futures_market_connected = futures_market.connection.is_connected();
+                select! {
+                    snapshot_option = self.snapshot_results.recv() => {
+                        if let Some((instrument, generation, kind, snapshot)) = snapshot_option {
+                            self.handle_snapshot_result(instrument, generation, kind, snapshot);
+                        }
+                        continue;
                     }
-                    continue;
+                    message_result = spot_sbe.connection.next_message(clock), if spot_sbe_connected => {
+                        (BinanceEndpoint::SpotSbe, 0, message_result)
+                    }
+                    message_result = spot_json.connection.next_message(clock), if spot_json_connected => {
+                        (BinanceEndpoint::SpotJson, 0, message_result)
+                    }
+                    message_result = futures_public.connection.next_message(clock), if futures_public_connected => {
+                        (BinanceEndpoint::FuturesPublic, 0, message_result)
+                    }
+                    message_result = futures_market.connection.next_message(clock), if futures_market_connected => {
+                        (BinanceEndpoint::FuturesMarket, 0, message_result)
+                    }
+                    Some(()) = OptionFuture::from(next_wakeup.map(sleep_until)) => continue,
+                    else => pending().await,
                 }
-                message_result = spot_sbe.connection.next_message(clock), if spot_sbe_connected => {
-                    (BinanceEndpoint::SpotSbe, message_result)
+            } else {
+                let clock = &self.clock;
+                let sharded_outcome = {
+                    let mut shard_futures = Vec::new();
+                    for (endpoint, shard_index, state) in self.endpoint_set.all_shards_mut() {
+                        if state.connection.is_connected() {
+                            shard_futures.push(Box::pin(async move {
+                                let message_result = state.connection.next_message(clock).await;
+                                (endpoint, shard_index, message_result)
+                            }));
+                        }
+                    }
+                    let has_shards = !shard_futures.is_empty();
+                    select! {
+                        snapshot_option = self.snapshot_results.recv() => {
+                            Err(snapshot_option)
+                        }
+                        (result, _, _) = select_all(shard_futures), if has_shards => Ok(result),
+                        Some(()) = OptionFuture::from(next_wakeup.map(sleep_until)) => Err(None),
+                        else => pending().await,
+                    }
+                };
+                match sharded_outcome {
+                    Ok(frame) => frame,
+                    Err(snapshot_option) => {
+                        if let Some((instrument, generation, kind, snapshot)) = snapshot_option {
+                            self.handle_snapshot_result(instrument, generation, kind, snapshot);
+                        }
+                        continue;
+                    }
                 }
-                message_result = spot_json.connection.next_message(clock), if spot_json_connected => {
-                    (BinanceEndpoint::SpotJson, message_result)
-                }
-                message_result = futures_public.connection.next_message(clock), if futures_public_connected => {
-                    (BinanceEndpoint::FuturesPublic, message_result)
-                }
-                message_result = futures_market.connection.next_message(clock), if futures_market_connected => {
-                    (BinanceEndpoint::FuturesMarket, message_result)
-                }
-                Some(()) = OptionFuture::from(next_restore_at_option.map(sleep_until)) => continue,
-                else => pending().await,
             };
-            self.preferred_endpoint = Some(endpoint);
-            self.handle_received(endpoint, message_result).await;
+            self.preferred_endpoint = Some((endpoint, shard_index));
+            self.handle_received(endpoint, shard_index, message_result)
+                .await;
         }
     }
 
@@ -274,10 +341,9 @@ where
     TimeSource: Clock,
     SnapshotsSource: DepthSnapshotSource,
 {
-    /// Connects nothing: an endpoint connects on its first stream. `create_websocket` makes each endpoint's client.
     pub(super) fn new(
         demo: bool,
-        create_websocket: impl FnMut(BinanceEndpoint) -> WebSocket,
+        create_websocket: impl FnMut(BinanceEndpoint) -> WebSocket + 'static,
         key_source: KeySource,
         alert: Alerter,
         clock: TimeSource,
@@ -300,6 +366,7 @@ where
             snapshot_sender,
             snapshot_results,
             spot_books: HashMap::new(),
+            reconciling_instrument: None,
             preferred_endpoint: None,
             background_runtime,
         }
@@ -311,45 +378,130 @@ where
         }
         self.spot_books
             .insert(instrument, SpotBook::new(instrument));
-        self.request_snapshot(instrument, Duration::ZERO);
+        self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
     }
 
-    fn request_snapshot(&mut self, instrument: Instrument, delay: Duration) {
+    fn request_snapshot(&mut self, instrument: Instrument, delay: Duration, kind: SnapshotKind) {
         let Some(book) = self.spot_books.get_mut(&instrument) else {
             return;
         };
         if book.snapshot_task.is_some() {
             return;
         }
+        let generation = book.sync_generation;
         let source = self.snapshot_source.clone();
         let sender = self.snapshot_sender.clone();
         let alert = self.alert.clone();
         let background_runtime = self.background_runtime.clone();
         book.snapshot_task = Some(background_runtime.spawn(fetch_snapshot_until_success(
-            source, alert, sender, instrument, delay,
+            source, alert, sender, instrument, generation, kind, delay,
         )));
     }
 
-    fn handle_snapshot_result(&mut self, instrument: Instrument, snapshot: OrderBookSnapshot) {
-        let (order_book_result, failures) = {
-            let Some(book) = self.spot_books.get_mut(&instrument) else {
+    fn next_reconcile_at(&self) -> Option<Instant> {
+        if self.reconciling_instrument.is_some() {
+            return None;
+        }
+        self.spot_books
+            .values()
+            .filter(|book| book.state.is_synced() && book.snapshot_task.is_none())
+            .map(|book| book.next_reconcile_at)
+            .min()
+    }
+
+    fn maybe_start_reconciliation(&mut self, now: Instant) {
+        if self.reconciling_instrument.is_some() {
+            return;
+        }
+        let due_instrument = self
+            .spot_books
+            .iter()
+            .filter(|(_, book)| {
+                book.state.is_synced()
+                    && book.snapshot_task.is_none()
+                    && book.next_reconcile_at <= now
+            })
+            .min_by_key(|(_, book)| book.next_reconcile_at)
+            .map(|(instrument, _)| *instrument);
+        let Some(instrument) = due_instrument else {
+            return;
+        };
+        if let Some(book) = self.spot_books.get_mut(&instrument) {
+            book.reconcile_buffer.clear();
+            book.next_reconcile_at = now + RECONCILE_INTERVAL;
+        }
+        self.reconciling_instrument = Some(instrument);
+        self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::Reconcile);
+    }
+
+    fn handle_snapshot_result(
+        &mut self,
+        instrument: Instrument,
+        generation: u64,
+        kind: SnapshotKind,
+        snapshot: OrderBookSnapshot,
+    ) {
+        let Some(book) = self.spot_books.get_mut(&instrument) else {
+            if self.reconciling_instrument == Some(instrument) {
+                self.reconciling_instrument = None;
+            }
+            return;
+        };
+        if book.sync_generation != generation {
+            debug!("discarding stale spot depth snapshot for {instrument} (gen {generation})");
+            return;
+        }
+        book.snapshot_task = None;
+
+        if kind == SnapshotKind::Reconcile {
+            if self.reconciling_instrument == Some(instrument) {
+                self.reconciling_instrument = None;
+            }
+            let buffered = std::mem::take(&mut book.reconcile_buffer);
+            if !book.state.is_synced() {
                 return;
-            };
-            book.snapshot_task = None;
-            match book.state.apply_snapshot(snapshot) {
-                Ok(order_book) => {
-                    book.sync_failures = 0;
-                    (Ok(order_book), 0)
+            }
+            let mut shadow = OrderBookState::new(instrument);
+            for update in buffered {
+                shadow.apply_update(update);
+            }
+            match shadow.apply_snapshot(snapshot) {
+                Ok(reconciled) if shadow.last_sequence() == book.state.last_sequence() => {
+                    if !book.state.top_levels_match(&shadow) {
+                        let sequence = reconciled.sequence;
+                        warn!(
+                            "spot order book drift detected for {instrument} at sequence {sequence}; applying reconciled book"
+                        );
+                        book.state = shadow;
+                        self.pending.push_back(MarketData::OrderBook(reconciled));
+                    }
                 }
-                Err(error) => {
-                    book.sync_failures += 1;
-                    (Err(error), book.sync_failures)
+                Ok(_) | Err(_) => {
+                    debug!("skipping spot order book reconciliation cycle for {instrument}");
                 }
             }
-        };
-        match order_book_result {
-            Ok(order_book) => self.pending.push_back(MarketData::OrderBook(order_book)),
+            return;
+        }
+
+        let outcome = book.state.apply_snapshot(snapshot);
+        match outcome {
+            Ok(order_book) => {
+                book.sync_failures = 0;
+                book.next_reconcile_at = Instant::now() + RECONCILE_INTERVAL;
+                self.pending.push_back(MarketData::OrderBook(order_book));
+            }
+            Err(
+                OrderBookError::NoBufferedUpdates { .. } | OrderBookError::SnapshotAhead { .. },
+            ) => {
+                self.request_snapshot(
+                    instrument,
+                    INITIAL_SYNC_RETRY_DELAY,
+                    SnapshotKind::InitialSync,
+                );
+            }
             Err(error) => {
+                book.sync_failures += 1;
+                let failures = book.sync_failures;
                 let delay = retry_delay(failures);
                 warn!(
                     "cannot sync the {instrument} spot order book: {error}; retrying in {delay:?}"
@@ -365,179 +517,255 @@ where
                         alert.send_alert(&title, &body).await;
                     });
                 }
-                self.request_snapshot(instrument, delay);
+                self.request_snapshot(instrument, delay, SnapshotKind::InitialSync);
             }
         }
     }
 
-    fn apply_spot_depth_update(&mut self, instrument: Instrument, update: OrderBookUpdate) {
+    fn apply_spot_depth_diff(
+        &mut self,
+        endpoint: BinanceEndpoint,
+        instrument: Instrument,
+        diff: &SbeDepthDiff<'_>,
+        latency_metric: LatencyMetric,
+    ) {
+        let is_reconciling = self.reconciling_instrument == Some(instrument);
         let outcome = {
             let Some(book) = self.spot_books.get_mut(&instrument) else {
                 return;
             };
-            book.state.apply_update(update)
+            if book.state.is_synced() && !is_reconciling {
+                if let Err(error) = validate_sbe_levels(diff) {
+                    let symbol = diff.symbol;
+                    warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
+                    self.reset_spot_book(instrument);
+                    return;
+                }
+                book.state.apply_synced_update(
+                    diff.first_update_id,
+                    diff.last_update_id,
+                    Some(diff.event_time_nanoseconds),
+                    latency_metric,
+                    diff.bids()
+                        .map(|level| PriceLevel::from(level.expect("validated above"))),
+                    diff.asks()
+                        .map(|level| PriceLevel::from(level.expect("validated above"))),
+                )
+            } else {
+                let update = match depth_update_from_sbe(diff, latency_metric) {
+                    Ok(update) => update,
+                    Err(error) => {
+                        let symbol = diff.symbol;
+                        warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
+                        self.reset_spot_book(instrument);
+                        return;
+                    }
+                };
+                if is_reconciling && book.reconcile_buffer.len() < MAX_RECONCILE_BUFFER {
+                    book.reconcile_buffer.push(update.clone());
+                }
+                book.state.apply_update(update)
+            }
         };
         match outcome {
             OrderBookUpdateOutcome::Published {
                 exchange_time_nanoseconds,
                 latency_metric,
             } => {
-                let Some(book) = self.spot_books.get(&instrument) else {
-                    return;
-                };
-                self.pending.push_back(MarketData::OrderBook(
-                    book.state
-                        .order_book(exchange_time_nanoseconds, latency_metric),
-                ));
+                if let Some(book) = self.spot_books.get(&instrument) {
+                    self.pending.push_back(MarketData::OrderBook(
+                        book.state
+                            .order_book(exchange_time_nanoseconds, latency_metric),
+                    ));
+                }
             }
             OrderBookUpdateOutcome::Buffered | OrderBookUpdateOutcome::Ignored => {}
             OrderBookUpdateOutcome::NeedsSnapshot => {
-                self.request_snapshot(instrument, Duration::ZERO)
+                self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
+            }
+            OrderBookUpdateOutcome::CrossedBook { best_bid, best_ask } => {
+                warn!(
+                    "crossed spot order book for {instrument} (best bid {best_bid} >= best ask {best_ask}); resyncing"
+                );
+                self.reset_spot_book(instrument);
             }
         }
     }
 
     fn reset_spot_book(&mut self, instrument: Instrument) {
-        if let Some(book) = self.spot_books.get_mut(&instrument) {
-            book.state.reset();
-            book.sync_failures = 0;
+        if self.reconciling_instrument == Some(instrument) {
+            self.reconciling_instrument = None;
         }
-        self.request_snapshot(instrument, Duration::ZERO);
+        if let Some(book) = self.spot_books.get_mut(&instrument) {
+            book.reset();
+        }
+        self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
     }
 
     fn resync_spot_books(&mut self) {
+        self.reconciling_instrument = None;
         let instruments: Vec<Instrument> = self.spot_books.keys().copied().collect();
         for instrument in instruments {
             if let Some(book) = self.spot_books.get_mut(&instrument) {
-                book.state.reset();
-                book.sync_failures = 0;
+                book.reset();
             }
-            self.request_snapshot(instrument, Duration::ZERO);
+            self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
         }
     }
 
-    fn endpoint_state_mut(&mut self, endpoint: BinanceEndpoint) -> &mut EndpointState<WebSocket> {
-        self.endpoint_set.state_mut(endpoint)
+    fn shard_mut(
+        &mut self,
+        endpoint: BinanceEndpoint,
+        shard_index: usize,
+    ) -> &mut EndpointState<WebSocket> {
+        self.endpoint_set.shard_mut(endpoint, shard_index)
     }
 
     #[cfg(test)]
     fn endpoint_state(&self, endpoint: BinanceEndpoint) -> &EndpointState<WebSocket> {
-        self.endpoint_set.state(endpoint)
+        self.endpoint_set.shard(endpoint, 0)
     }
 
-    /// Sends only streams the venue is not sending yet; a connection that is new or being restored is
-    /// sent every stream. On failure forgets `streams` again.
     async fn subscribe_streams(
         &mut self,
         endpoint: BinanceEndpoint,
         streams: &TopicsByKey,
     ) -> Result<()> {
-        let (added_keys, resubscribe_all) = self.endpoint_set.record_topics(endpoint, streams);
-        if added_keys.is_empty() {
+        let changes = self.endpoint_set.record_topics(
+            endpoint,
+            streams,
+            endpoint.max_streams_per_connection(),
+        );
+        if changes.is_empty() {
             return Ok(());
         }
-        let keys = if resubscribe_all {
-            self.endpoint_state_mut(endpoint)
-                .topics_by_key
-                .keys()
-                .cloned()
-                .collect()
-        } else {
-            added_keys.clone()
-        };
-        if !self.endpoint_state_mut(endpoint).connection.is_connected() {
-            self.connect_or_panic(endpoint).await;
-        }
-        match self.request(endpoint, SUBSCRIBE, &keys).await {
-            Ok(()) => {
-                self.endpoint_set.clear_restore(endpoint);
-                Ok(())
+        for (shard_index, added_keys, resubscribe_all) in changes {
+            let keys = if resubscribe_all {
+                self.shard_mut(endpoint, shard_index)
+                    .topics_by_key
+                    .keys()
+                    .cloned()
+                    .collect()
+            } else {
+                added_keys
+            };
+            if !self
+                .shard_mut(endpoint, shard_index)
+                .connection
+                .is_connected()
+            {
+                self.connect_or_panic(endpoint, shard_index).await;
             }
-            Err(error) => {
-                self.endpoint_set.forget_topics(endpoint, streams);
-                self.fail(endpoint).await;
-                Err(error)
+            match self.request(endpoint, shard_index, SUBSCRIBE, &keys).await {
+                Ok(()) => self.endpoint_set.clear_restore(endpoint, shard_index),
+                Err(error) => {
+                    self.endpoint_set.forget_topics(endpoint, streams);
+                    self.fail(endpoint, shard_index).await;
+                    self.endpoint_set.prune_empty_shards(endpoint);
+                    return Err(error);
+                }
             }
         }
+        Ok(())
     }
 
-    /// A stream is unsubscribed once no topic needs it, if the connection is up; the last stream
-    /// closes the connection.
     async fn unsubscribe_streams(
         &mut self,
         endpoint: BinanceEndpoint,
         streams: &TopicsByKey,
     ) -> Result<()> {
-        let removed = self.endpoint_set.forget_topics(endpoint, streams);
-        if removed.is_empty() {
+        let removed_by_shard = self.endpoint_set.forget_topics(endpoint, streams);
+        if removed_by_shard.is_empty() {
             return Ok(());
         }
-        if self.endpoint_state_mut(endpoint).topics_by_key.is_empty() {
-            self.endpoint_set.clear_restore(endpoint);
-            let state = self.endpoint_state_mut(endpoint);
-            if state.connection.is_connected() {
-                state.connection.close().await;
+        let mut first_error_option = None;
+        for (shard_index, removed) in removed_by_shard {
+            if self
+                .shard_mut(endpoint, shard_index)
+                .topics_by_key
+                .is_empty()
+            {
+                self.endpoint_set.clear_restore(endpoint, shard_index);
+                let state = self.shard_mut(endpoint, shard_index);
+                if state.connection.is_connected() {
+                    state.connection.close().await;
+                }
+                continue;
             }
-            return Ok(());
+            if !self
+                .shard_mut(endpoint, shard_index)
+                .connection
+                .is_connected()
+            {
+                continue;
+            }
+            if let Err(error) = self
+                .request(endpoint, shard_index, UNSUBSCRIBE, &removed)
+                .await
+            {
+                self.fail(endpoint, shard_index).await;
+                first_error_option.get_or_insert(error);
+            }
         }
-        if !self.endpoint_state_mut(endpoint).connection.is_connected() {
-            return Ok(());
-        }
-        if let Err(error) = self.request(endpoint, UNSUBSCRIBE, &removed).await {
-            self.fail(endpoint).await;
-            return Err(error);
-        }
-        Ok(())
+        self.endpoint_set.prune_empty_shards(endpoint);
+        first_error_option.map_or(Ok(()), Err)
     }
 
-    /// Closes the connection and, if streams remain, schedules their restore with backoff.
-    async fn fail(&mut self, endpoint: BinanceEndpoint) {
-        let state = self.endpoint_state_mut(endpoint);
+    async fn fail(&mut self, endpoint: BinanceEndpoint, shard_index: usize) {
+        let state = self.shard_mut(endpoint, shard_index);
         if state.connection.is_connected() {
             state.connection.close().await;
         }
-        self.endpoint_set
-            .schedule_restore(endpoint, FIRST_RETRY_DELAY, MAX_RETRY_DELAY);
+        self.endpoint_set.schedule_restore(
+            endpoint,
+            shard_index,
+            FIRST_RETRY_DELAY,
+            MAX_RETRY_DELAY,
+        );
     }
 
-    fn lost(&mut self, endpoint: BinanceEndpoint, error: &Error) {
+    fn lost(&mut self, endpoint: BinanceEndpoint, shard_index: usize, error: &Error) {
         let (url, streams) = {
-            let endpoint_state = self.endpoint_set.state(endpoint);
+            let endpoint_state = self.endpoint_set.shard(endpoint, shard_index);
             (
                 endpoint_state.connection.url().to_owned(),
                 endpoint_state.topics_by_key.len(),
             )
         };
         error!("lost {endpoint} connection to {url}: {error:#}; restoring its {streams} streams");
-        self.endpoint_set.schedule_immediate_restore(endpoint);
+        self.endpoint_set
+            .schedule_immediate_restore(endpoint, shard_index);
     }
 
     async fn restore_due_endpoints(&mut self) {
-        let due = self.endpoint_set.due_endpoints(Instant::now());
-        for endpoint in due {
+        let due = self.endpoint_set.due_shards(Instant::now());
+        for (endpoint, shard_index) in due {
             let names: Vec<String> = self
                 .endpoint_set
-                .state(endpoint)
+                .shard(endpoint, shard_index)
                 .topics_by_key
                 .keys()
                 .cloned()
                 .collect();
             if names.is_empty() {
-                self.endpoint_set.clear_restore(endpoint);
+                self.endpoint_set.clear_restore(endpoint, shard_index);
                 continue;
             }
-            match self.connect_and_request(endpoint, SUBSCRIBE, &names).await {
+            match self
+                .connect_and_request(endpoint, shard_index, SUBSCRIBE, &names)
+                .await
+            {
                 Ok(()) => {
                     let stream_count = names.len();
                     info!("restored {endpoint} with {stream_count} streams");
-                    self.endpoint_set.clear_restore(endpoint);
+                    self.endpoint_set.clear_restore(endpoint, shard_index);
                     if endpoint == BinanceEndpoint::SpotSbe {
                         self.resync_spot_books();
                     }
                 }
                 Err(error) => {
-                    self.fail(endpoint).await;
-                    let failures = self.endpoint_set.restore_failures(endpoint);
+                    self.fail(endpoint, shard_index).await;
+                    let failures = self.endpoint_set.restore_failures(endpoint, shard_index);
                     let next_retry_delay = retry_delay(failures);
                     error!(
                         "failed to restore {endpoint} ({failures} in a row): {error:#}; retrying in {next_retry_delay:?}"
@@ -557,16 +785,21 @@ where
     async fn connect_and_request(
         &mut self,
         endpoint: BinanceEndpoint,
+        shard_index: usize,
         method: &str,
         names: &[String],
     ) -> Result<()> {
-        if !self.endpoint_state_mut(endpoint).connection.is_connected() {
-            self.connect(endpoint).await?;
+        if !self
+            .shard_mut(endpoint, shard_index)
+            .connection
+            .is_connected()
+        {
+            self.connect(endpoint, shard_index).await?;
         }
-        self.request(endpoint, method, names).await
+        self.request(endpoint, shard_index, method, names).await
     }
 
-    async fn connect(&mut self, endpoint: BinanceEndpoint) -> Result<()> {
+    async fn connect(&mut self, endpoint: BinanceEndpoint, shard_index: usize) -> Result<()> {
         let header_option = match endpoint {
             BinanceEndpoint::SpotSbe => Some(Header {
                 name: API_KEY_HEADER,
@@ -577,17 +810,16 @@ where
             | BinanceEndpoint::FuturesMarket => None,
         };
         let url = endpoint.url(self.demo);
-        self.endpoint_state_mut(endpoint)
+        let state = self.shard_mut(endpoint, shard_index);
+        state.last_request_sent_at = None;
+        state
             .connection
             .connect(&WebSocketTarget::new(url), header_option)
             .await
     }
 
-    /// A subscription that cannot connect means a wrong URL, key or network, which no retry fixes:
-    /// alerts the phone, then panics with `ExitReason::ExchangeUnreachable`, which the binary's panic
-    /// hook turns into the exit code. Restoring a connection that worked before retries instead.
-    async fn connect_or_panic(&mut self, endpoint: BinanceEndpoint) {
-        if let Err(error) = self.connect(endpoint).await {
+    async fn connect_or_panic(&mut self, endpoint: BinanceEndpoint, shard_index: usize) {
+        if let Err(error) = self.connect(endpoint, shard_index).await {
             match alert_and_panic(
                 &self.alert,
                 &format!("Market Data Provider Cannot Connect to Binance {endpoint}"),
@@ -609,13 +841,22 @@ where
         sbe_api_key.api_key()
     }
 
-    /// Sends one request and waits for its answer; events arriving meanwhile are queued as usual.
+    /// Sends one request (paced to stay under Binance's per-connection WS control-frame rate limit)
+    /// and waits for its answer; events arriving meanwhile are queued as usual.
     async fn request(
         &mut self,
         endpoint: BinanceEndpoint,
+        shard_index: usize,
         method: &str,
         names: &[String],
     ) -> Result<()> {
+        let min_interval = endpoint.min_request_interval();
+        if let Some(last_sent_at) = self.shard_mut(endpoint, shard_index).last_request_sent_at {
+            let earliest = last_sent_at + min_interval;
+            if earliest > Instant::now() {
+                sleep_until(earliest).await;
+            }
+        }
         let id = self.next_request_id;
         self.next_request_id += 1;
         let request = Request {
@@ -626,13 +867,15 @@ where
         let text = serde_json::to_string(&request)?;
         let pretty = to_pretty_json(&request);
         info!("sending to {endpoint}:\n{pretty}");
-        self.endpoint_state_mut(endpoint)
-            .connection
-            .send_text(text)
-            .await?;
-        let answer = timeout(RESPONSE_TIMEOUT, self.await_response(endpoint, id))
-            .await
-            .map_err(|_| anyhow!("no answer to {method} within {RESPONSE_TIMEOUT:?}"))?;
+        let state = self.shard_mut(endpoint, shard_index);
+        state.last_request_sent_at = Some(Instant::now());
+        state.connection.send_text(text).await?;
+        let answer = timeout(
+            RESPONSE_TIMEOUT,
+            self.await_response(endpoint, shard_index, id),
+        )
+        .await
+        .map_err(|_| anyhow!("no answer to {method} within {RESPONSE_TIMEOUT:?}"))?;
         match &answer {
             Ok(()) => info!("{endpoint} accepted {method} {id}"),
             Err(error) => warn!("{endpoint} refused {method} {id}: {error:#}"),
@@ -640,11 +883,16 @@ where
         answer
     }
 
-    async fn await_response(&mut self, endpoint: BinanceEndpoint, id: u64) -> Result<()> {
+    async fn await_response(
+        &mut self,
+        endpoint: BinanceEndpoint,
+        shard_index: usize,
+        id: u64,
+    ) -> Result<()> {
         loop {
             let received = {
                 let clock = &self.clock;
-                let state = self.endpoint_set.state_mut(endpoint);
+                let state = self.endpoint_set.shard_mut(endpoint, shard_index);
                 state.connection.next_message(clock).await?
             };
             match self.handle_frame(endpoint, received) {
@@ -656,8 +904,11 @@ where
                 }
                 FrameOutcome::Response(response) => log_stray_response(endpoint, &response),
                 FrameOutcome::Reconnect => {
-                    self.endpoint_state_mut(endpoint).connection.close().await;
-                    self.lost(endpoint, &anyhow!("venue asked to reconnect"));
+                    self.shard_mut(endpoint, shard_index)
+                        .connection
+                        .close()
+                        .await;
+                    self.lost(endpoint, shard_index, &anyhow!("venue asked to reconnect"));
                     return Err(anyhow!("venue asked to reconnect"));
                 }
                 FrameOutcome::None => {}
@@ -665,46 +916,50 @@ where
         }
     }
 
-    /// Tries the endpoint that last produced a frame without waiting, and handles one message if
-    /// one is ready. Returns whether it handled a message.
     async fn try_handle_preferred(&mut self) -> bool {
-        let Some(endpoint) = self.preferred_endpoint else {
+        let Some((endpoint, shard_index)) = self.preferred_endpoint else {
             return false;
         };
+        if shard_index >= self.endpoint_set.shards(endpoint).len() {
+            self.preferred_endpoint = None;
+            return false;
+        }
         let clock = &self.clock;
         let message_result = {
-            let state = self.endpoint_set.state_mut(endpoint);
+            let state = self.endpoint_set.shard_mut(endpoint, shard_index);
             if !state.connection.is_connected() {
                 return false;
             }
-            // `ready(())` makes this a poll without waiting: if no complete frame is buffered,
-            // return false and let `next_event` wait on every endpoint.
             select! {
                 biased;
                 message_result = state.connection.next_message(clock) => message_result,
                 () = ready(()) => return false,
             }
         };
-        self.handle_received(endpoint, message_result).await;
+        self.handle_received(endpoint, shard_index, message_result)
+            .await;
         true
     }
 
-    /// Handles the result of reading one message: parses it, or reconnects a lost endpoint.
     async fn handle_received(
         &mut self,
         endpoint: BinanceEndpoint,
+        shard_index: usize,
         message_result: Result<ReceivedMessage>,
     ) {
         match message_result {
             Ok(received) => match self.handle_frame(endpoint, received) {
                 FrameOutcome::Response(response) => log_stray_response(endpoint, &response),
                 FrameOutcome::Reconnect => {
-                    self.endpoint_state_mut(endpoint).connection.close().await;
-                    self.lost(endpoint, &anyhow!("venue asked to reconnect"));
+                    self.shard_mut(endpoint, shard_index)
+                        .connection
+                        .close()
+                        .await;
+                    self.lost(endpoint, shard_index, &anyhow!("venue asked to reconnect"));
                 }
                 FrameOutcome::None => {}
             },
-            Err(error) => self.lost(endpoint, &error),
+            Err(error) => self.lost(endpoint, shard_index, &error),
         }
     }
 
@@ -869,18 +1124,9 @@ where
                     return;
                 };
                 let instrument = topic.instrument;
-                match depth_update_from_sbe(&diff, latency_metric) {
-                    Ok(mut update) => {
-                        let parse_time = self.clock.monotonic_now();
-                        update.latency_metric.record_parsed(parse_time);
-                        self.apply_spot_depth_update(instrument, update);
-                    }
-                    Err(error) => {
-                        let symbol = diff.symbol;
-                        warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
-                        self.reset_spot_book(instrument);
-                    }
-                }
+                let mut latency_metric = latency_metric;
+                latency_metric.record_parsed(self.clock.monotonic_now());
+                self.apply_spot_depth_diff(endpoint, instrument, &diff, latency_metric);
             }
             Ok(SbeFrame::Other { template_id }) => {
                 debug!("ignoring SBE template {template_id} from {endpoint}");
@@ -897,8 +1143,10 @@ where
 async fn fetch_snapshot_until_success<SnapshotsSource, Alerter>(
     source: SnapshotsSource,
     alert: Alerter,
-    sender: UnboundedSender<(Instrument, OrderBookSnapshot)>,
+    sender: UnboundedSender<SnapshotResult>,
     instrument: Instrument,
+    generation: u64,
+    kind: SnapshotKind,
     delay: Duration,
 ) where
     SnapshotsSource: DepthSnapshotSource,
@@ -909,7 +1157,7 @@ async fn fetch_snapshot_until_success<SnapshotsSource, Alerter>(
     loop {
         match source.fetch(instrument).await {
             Ok(snapshot) => {
-                let _ = sender.send((instrument, snapshot));
+                let _ = sender.send((instrument, generation, kind, snapshot));
                 return;
             }
             Err(error) => {
@@ -929,6 +1177,23 @@ async fn fetch_snapshot_until_success<SnapshotsSource, Alerter>(
             }
         }
     }
+}
+
+fn min_instant(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn validate_sbe_levels(diff: &SbeDepthDiff<'_>) -> Result<()> {
+    for level_result in diff.bids() {
+        level_result?;
+    }
+    for level_result in diff.asks() {
+        level_result?;
+    }
+    Ok(())
 }
 
 fn is_spot_order_book(topic: &Topic) -> bool {
@@ -966,16 +1231,13 @@ fn json_topics<'a, WebSocket: WebSocketClient>(
     endpoint: BinanceEndpoint,
     stream: &str,
 ) -> &'a [Topic] {
-    let topics_option = endpoint_set.state(endpoint).topics_by_key.get(stream);
-    let Some(topics) = topics_option else {
+    let Some(topics) = endpoint_set.topics_for_key(endpoint, stream) else {
         debug!("dropping {stream} from {endpoint}: not subscribed");
         return &[];
     };
     topics
 }
 
-/// The subscribed topics of an SBE event, found without allocating; none if nothing subscribes. A
-/// free function, so the caller can push to `pending` while it holds them.
 fn sbe_topics<'a, WebSocket: WebSocketClient>(
     endpoint_set: &'a BinanceEndpointSet<WebSocket>,
     endpoint: BinanceEndpoint,
@@ -984,7 +1246,7 @@ fn sbe_topics<'a, WebSocket: WebSocketClient>(
 ) -> &'a [Topic] {
     let mut buffer = [0; STREAM_NAME_CAPACITY];
     let topics_option = sbe_stream_name(symbol, channel, &mut buffer)
-        .and_then(|stream| endpoint_set.state(endpoint).topics_by_key.get(stream));
+        .and_then(|stream| endpoint_set.topics_for_key(endpoint, stream));
     let Some(topics) = topics_option else {
         debug!("dropping {symbol}@{channel} from {endpoint}: not subscribed");
         return &[];
@@ -1097,7 +1359,7 @@ mod tests {
         UnderlyingType,
     };
     use layline::websocket::testing::{
-        MockVenue, MockVenueConnection, MockWebSocketClient, Responder, mock_websocket,
+        MockVenue, MockVenueConnection, MockWebSocketClient, Responder,
     };
     use sbe::tests::{EncodedTrade, encode_best_bid_ask, encode_depth_diff, encode_trades};
 
@@ -1174,7 +1436,13 @@ mod tests {
 
     impl BinanceFixture {
         fn new(demo: bool) -> Self {
-            let mut venues = HashMap::new();
+            let venues: HashMap<BinanceEndpoint, MockVenue> = BinanceEndpoint::iter()
+                .map(|endpoint| {
+                    let venue = MockVenue::new();
+                    venue.respond_with(answer(json!(null)));
+                    (endpoint, venue)
+                })
+                .collect();
             let key_source = MockGnosisSource {
                 grants: HashMap::from([(sbe_gnosis_id(demo), SBE_GNOSIS.to_owned())]),
                 ..MockGnosisSource::default()
@@ -1183,14 +1451,10 @@ mod tests {
             let snapshots = MockDepthSnapshots::default();
             let clock = MockClock::new(NOW_NANOSECONDS);
             let time_source = clock.clone();
+            let closure_venues = venues.clone();
             let connector = BinanceConnector::new(
                 demo,
-                |endpoint| {
-                    let (websocket, venue) = mock_websocket(clock.clone());
-                    venue.respond_with(answer(json!(null)));
-                    venues.insert(endpoint, venue);
-                    websocket
-                },
+                move |endpoint| closure_venues[&endpoint].client(clock.clone()),
                 key_source,
                 alert.clone(),
                 time_source,
@@ -1244,12 +1508,7 @@ mod tests {
 
         fn expect_connected_endpoints(&self, endpoints: &[BinanceEndpoint]) {
             let connected: HashSet<BinanceEndpoint> = BinanceEndpoint::iter()
-                .filter(|endpoint| {
-                    self.connector
-                        .endpoint_state(*endpoint)
-                        .connection
-                        .is_connected()
-                })
+                .filter(|endpoint| self.connector.endpoint_set.is_connected(*endpoint))
                 .collect();
             assert_eq!(endpoints.iter().copied().collect::<HashSet<_>>(), connected);
         }
@@ -1571,13 +1830,14 @@ mod tests {
         fixture.subscribe(&[spot_order_book()]).await;
         let mut spot = fixture.expect_spot();
         expect_request(&mut spot, SUBSCRIBE, &["btcusdt@depth"]);
+        spot.send(depth_diff(1, 2));
 
         let produced = fixture.run_for(MILLISECOND).await;
         assert_eq!(vec![spot_order_book()], topics_of(&produced));
         let order_book = expect_order_book(&produced[0]);
-        assert_eq!(2, order_book.bids().len());
+        assert_eq!(1, order_book.bids().len());
         assert_eq!(1, order_book.asks().len());
-        assert_eq!(None, order_book.exchange_time_nanoseconds);
+        assert_eq!(2, order_book.sequence);
         assert_eq!(
             vec![spot_order_book().instrument],
             fixture.snapshots.requested()
@@ -1591,6 +1851,7 @@ mod tests {
         fixture.subscribe(&[spot_order_book()]).await;
         let mut spot = fixture.expect_spot();
         expect_request(&mut spot, SUBSCRIBE, &["btcusdt@depth"]);
+        spot.send(depth_diff(1, 1));
         fixture.run_for(MILLISECOND).await;
 
         spot.send(depth_diff(2, 2));
@@ -1612,6 +1873,7 @@ mod tests {
         fixture.subscribe(&[spot_order_book()]).await;
         let mut spot = fixture.expect_spot();
         expect_request(&mut spot, SUBSCRIBE, &["btcusdt@depth"]);
+        spot.send(depth_diff(1, 1));
         assert!(fixture.run_for(MILLISECOND).await.is_empty());
 
         fixture.snapshots.push(Ok(depth_snapshot(1)));
@@ -1627,6 +1889,7 @@ mod tests {
         fixture.subscribe(&[spot_order_book()]).await;
         let mut spot = fixture.expect_spot();
         expect_request(&mut spot, SUBSCRIBE, &["btcusdt@depth"]);
+        spot.send(depth_diff(1, 1));
         fixture.run_for(MILLISECOND).await;
 
         spot.send(depth_diff(10, 10));
@@ -1634,8 +1897,11 @@ mod tests {
             fixture.snapshots.push(Ok(depth_snapshot(5)));
         }
         fixture.snapshots.push(Ok(depth_snapshot(10)));
-        // The five stale snapshots back off for 1 + 2 + 4 + 8 + 16 seconds.
-        let produced = fixture.run_for(Duration::from_secs(31) + MILLISECOND).await;
+        // The five stale snapshots back off for 1 + 2 + 4 + 8 + 16 seconds. Keep the mock
+        // connection alive past `HEARTBEAT.dead_after_silence` (30 s) so it does not reconnect.
+        assert!(fixture.run_for(Duration::from_secs(20)).await.is_empty());
+        spot.send(Message::Pong(Bytes::new()));
+        let produced = fixture.run_for(Duration::from_secs(11) + MILLISECOND).await;
 
         let order_book = expect_order_book(&produced[0]);
         assert_eq!(2, order_book.bids().len());
@@ -1649,6 +1915,51 @@ mod tests {
         assert!(
             alerts[0].contains("Cannot Sync Binance Spot Depth"),
             "{alerts:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn crossed_spot_book_resyncs_and_periodic_reconciliation_heals_drift() {
+        let mut fixture = BinanceFixture::new(false);
+        fixture.snapshots.push(Ok(depth_snapshot(1)));
+        fixture.subscribe(&[spot_order_book()]).await;
+        let mut spot = fixture.expect_spot();
+        expect_request(&mut spot, SUBSCRIBE, &["btcusdt@depth"]);
+        spot.send(depth_diff(1, 1));
+        fixture.run_for(MILLISECOND).await;
+
+        // Cross the book (bid 102 >= ask 101) -> triggers immediate resync.
+        spot.send(Message::binary(encode_depth_diff(
+            "BTCUSDT",
+            1_792_881_786_559_123,
+            2,
+            2,
+            &[(10_200_000_000, 100_000_000)],
+            &[],
+        )));
+        fixture.snapshots.push(Ok(depth_snapshot(3)));
+        spot.send(depth_diff(3, 3));
+        let produced = fixture.run_for(Duration::from_millis(200)).await;
+        assert_eq!(3, expect_order_book(&produced[0]).sequence);
+
+        // Trigger periodic reconciliation immediately without idling the mock socket past 30 s.
+        let mut drifted = depth_snapshot(4);
+        drifted.asks[0].price = fixed("102");
+        fixture.snapshots.push(Ok(drifted));
+        fixture
+            .connector
+            .spot_books
+            .get_mut(&spot_order_book().instrument)
+            .expect("spot book exists")
+            .next_reconcile_at = Instant::now();
+        spot.send(depth_diff(4, 4));
+        let healed = fixture.run_for(Duration::from_millis(50)).await;
+        assert!(
+            healed
+                .iter()
+                .map(expect_order_book)
+                .any(|book| book.asks()[0].price == fixed("102")),
+            "expected reconciled ask 102 in {healed:?}"
         );
     }
 

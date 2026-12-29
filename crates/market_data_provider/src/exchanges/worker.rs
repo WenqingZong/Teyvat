@@ -219,6 +219,9 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                 data = self.connector.next_event() => self.publish(&data),
             }
         }
+        // Close the command channel before `disconnect().await` so `has_stopped()` becomes true
+        // immediately and no racing `SetTopics` command queues into an exiting worker.
+        drop(commands);
         self.connector.disconnect().await;
     }
 
