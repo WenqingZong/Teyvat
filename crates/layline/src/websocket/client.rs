@@ -1,7 +1,6 @@
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::future::Future;
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
@@ -14,7 +13,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 use tracing::info;
 
-use super::transport::{TimestampedTcpStream, TransportTimes};
+use super::transport::{ReadTimestamps, TimestampedTcpStream};
 
 /// A WebSocket URL and the URL to use in logs. They differ only when the real URL contains a
 /// credential, such as a Binance listenKey.
@@ -59,6 +58,7 @@ impl Display for WebSocketTarget {
 #[derive(Debug)]
 pub struct ReceivedFrame {
     pub message: Message,
+    pub kernel_receive_wall_time_nanoseconds: NonZeroU64,
     pub kernel_receive_time_nanoseconds: NonZeroU64,
     pub user_space_receive_time_nanoseconds: NonZeroU64,
 }
@@ -88,17 +88,9 @@ pub trait WebSocketClient: Send {
     fn disconnect(&mut self);
 }
 
-struct ActiveConnection {
-    stream: WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>,
-    /// The socket reader records every read's timestamps here. Tungstenite owns the socket inside
-    /// the TLS stream, so this is the only handle left after a read; `next` copies the latest
-    /// values into each `ReceivedFrame`. Multiple frames decoded from one read share its time.
-    times: Arc<TransportTimes>,
-}
-
 pub struct TungsteniteClient {
     /// Set while connected.
-    connection: Option<ActiveConnection>,
+    connection: Option<WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>>,
     /// The provider's background runtime. Hostnames are resolved there so the blocking DNS lookup
     /// and its thread stay off the pinned exchange worker thread.
     background_runtime: Handle,
@@ -112,7 +104,7 @@ impl TungsteniteClient {
         }
     }
 
-    fn connection(&mut self) -> Result<&mut ActiveConnection> {
+    fn connection(&mut self) -> Result<&mut WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>> {
         self.connection.as_mut().context("not connected")
     }
 }
@@ -164,8 +156,7 @@ impl WebSocketClient for TungsteniteClient {
         tcp_stream
             .set_nodelay(true)
             .with_context(|| format!("failed to enable TCP_NODELAY on {log_url}"))?;
-        let times = Arc::new(TransportTimes::default());
-        let transport = TimestampedTcpStream::new(tcp_stream, Arc::clone(&times))
+        let transport = TimestampedTcpStream::new(tcp_stream)
             .with_context(|| format!("failed to enable kernel receive timestamps on {log_url}"))?;
         // None selects tungstenite's default WebSocketConfig; this connection has no custom limits.
         // None for the connector selects its default TLS connector.
@@ -174,27 +165,31 @@ impl WebSocketClient for TungsteniteClient {
             .with_context(|| format!("failed to connect to {log_url}"))?;
         let status = response.status();
         info!("connected to {log_url}, status {status}");
-        self.connection = Some(ActiveConnection { stream, times });
+        self.connection = Some(stream);
         Ok(())
     }
 
     async fn send(&mut self, message: Message) -> Result<()> {
-        Ok(self.connection()?.stream.send(message).await?)
+        Ok(self.connection()?.send(message).await?)
     }
 
     async fn flush(&mut self) -> Result<()> {
-        Ok(self.connection()?.stream.flush().await?)
+        Ok(self.connection()?.flush().await?)
     }
 
     async fn next(&mut self) -> Option<Result<ReceivedFrame>> {
-        let ActiveConnection { stream, times } = self.connection.as_mut()?;
+        let stream = self.connection.as_mut()?;
         let frame_option = stream.next().await;
         match frame_option {
             Some(Ok(message)) => {
-                let (kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds) =
-                    times.latest();
+                let ReadTimestamps {
+                    kernel_receive_wall_time_nanoseconds,
+                    kernel_receive_time_nanoseconds,
+                    user_space_receive_time_nanoseconds,
+                } = stream.get_ref().get_ref().last_read();
                 Some(Ok(ReceivedFrame {
                     message,
+                    kernel_receive_wall_time_nanoseconds,
                     kernel_receive_time_nanoseconds,
                     user_space_receive_time_nanoseconds,
                 }))

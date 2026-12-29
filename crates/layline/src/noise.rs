@@ -15,6 +15,10 @@ use snow::{Builder, Error as NoiseError, HandshakeState, Keypair, TransportState
 pub const NOISE_PARAMETERS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 pub const KEY_LENGTH: usize = 32;
 pub const MAX_NOISE_MESSAGE_LENGTH: usize = 65535;
+/// ChaChaPoly AEAD authentication tag size in bytes.
+const AEAD_TAG_LENGTH: usize = 16;
+/// Worst-case Noise_IK framing overhead (message 1 carries e, encrypted s, and two AEAD tags).
+const MAX_NOISE_OVERHEAD: usize = KEY_LENGTH * 2 + AEAD_TAG_LENGTH * 2;
 
 /// An X25519 key, private or public; always held in a `SecretBox`.
 pub type StaticKey = [u8; KEY_LENGTH];
@@ -59,6 +63,12 @@ pub fn deserialize_key<'de, D: Deserializer<'de>>(
 ) -> Result<SecretBox<StaticKey>, D::Error> {
     let encoded_key = SecretString::deserialize(deserializer)?;
     decode_key(&encoded_key).map_err(|_| DeserializeError::custom("expected a base64 X25519 key"))
+}
+
+/// Clones a `SecretBox<StaticKey>` directly into a fresh heap allocation without leaving a
+/// plaintext stack copy behind.
+pub fn clone_key(key: &SecretBox<StaticKey>) -> SecretBox<StaticKey> {
+    secret_key_from_bytes(key.expose_secret())
 }
 
 /// `bytes` must be `KEY_LENGTH` long.
@@ -142,7 +152,11 @@ pub fn encrypt<State: NoiseState>(
     state: &mut State,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, NoiseError> {
-    let mut ciphertext = vec![0u8; MAX_NOISE_MESSAGE_LENGTH];
+    let buffer_length = plaintext
+        .len()
+        .saturating_add(MAX_NOISE_OVERHEAD)
+        .min(MAX_NOISE_MESSAGE_LENGTH);
+    let mut ciphertext = vec![0u8; buffer_length];
     let ciphertext_length = state.write(plaintext, &mut ciphertext)?;
     ciphertext.truncate(ciphertext_length);
     Ok(ciphertext)
@@ -152,7 +166,8 @@ pub fn decrypt<State: NoiseState>(
     state: &mut State,
     ciphertext: &[u8],
 ) -> Result<SecretBuffer, NoiseError> {
-    let mut plaintext = secret_buffer(vec![0u8; MAX_NOISE_MESSAGE_LENGTH]);
+    let buffer_length = ciphertext.len().min(MAX_NOISE_MESSAGE_LENGTH);
+    let mut plaintext = secret_buffer(vec![0u8; buffer_length]);
     let plaintext_length = state.read(ciphertext, plaintext.expose_secret_mut())?;
     plaintext.expose_secret_mut().truncate(plaintext_length);
     Ok(plaintext)

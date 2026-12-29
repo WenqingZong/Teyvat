@@ -16,7 +16,7 @@ use tempfile::{TempDir, tempdir, tempdir_in};
 use layline::provider_api::Subscription;
 use layline::shared_memory::{MarketDataReader, MarketDataWriter};
 use layline::testing::{test_kline, test_order_book};
-use layline::time::get_current_timestamp_nanoseconds;
+use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
 use layline::types::{
     Bbo, Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketData, MarketDataType,
     Price, Side, Topic, Trade, UnderlyingType,
@@ -99,7 +99,7 @@ fn bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         ask_price: fixed("101.5"),
         ask_size: fixed("2"),
         bid_price: fixed("101.4"),
@@ -112,7 +112,7 @@ fn price(instrument: Instrument) -> Price {
     Price {
         instrument,
         exchange_time_nanoseconds: get_current_timestamp_nanoseconds(),
-        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         price: fixed("101.5"),
     }
 }
@@ -121,7 +121,7 @@ fn trade(instrument: Instrument, sequence: u64) -> Trade {
     Trade {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         price: fixed("101.5"),
         size: fixed("0.25"),
         taker_side: Side::Buy,

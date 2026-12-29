@@ -62,7 +62,8 @@ impl SyntheticFeed {
             }
             self.ticker.tick().await;
             self.sequence += 1;
-            let latency_metric = LatencyMetric::new(clock.now());
+            let mut latency_metric = LatencyMetric::new(clock.monotonic_now());
+            latency_metric.kernel_receive_wall_time_nanoseconds = clock.now();
             for topic in &self.subscriptions {
                 self.pending
                     .push_back(synthetic_data(*topic, latency_metric, self.sequence));
@@ -144,7 +145,7 @@ fn synthetic_kline(
     latency_metric: LatencyMetric,
     size: FixedDecimal,
 ) -> Kline {
-    let now_nanoseconds = latency_metric.kernel_receive_time_nanoseconds.get();
+    let now_nanoseconds = latency_metric.kernel_receive_wall_time_nanoseconds.get();
     let open_time_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     synthetic_kline_at(
         instrument,
@@ -156,7 +157,7 @@ fn synthetic_kline(
 }
 
 fn synthetic_history(instrument: Instrument, latency_metric: LatencyMetric) -> Vec<Kline> {
-    let now_nanoseconds = latency_metric.kernel_receive_time_nanoseconds.get();
+    let now_nanoseconds = latency_metric.kernel_receive_wall_time_nanoseconds.get();
     let current_open_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     (0..SYNTHETIC_KLINE_HISTORY_BARS)
         .rev()

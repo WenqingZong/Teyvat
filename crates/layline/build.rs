@@ -1,6 +1,7 @@
 //! Bakes the commit being built into the `GIT_COMMIT_HASH` environment variable, which
 //! `layline::build::GIT_COMMIT_HASH` reads at compile time. A build outside a git checkout fails.
 
+use std::fs::read_to_string;
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,14 +14,21 @@ fn main() {
         "--path-format=absolute",
         "--git-common-dir",
     ]));
-    // HEAD moves when a checkout rewrites `HEAD` or a commit rewrites the branch's ref, which is a
-    // loose file under `refs/heads` or a line of `packed-refs`. A path that does not exist would
-    // make cargo rerun this script on every build, so only existing ones are watched.
-    let watched_paths = [
-        git_directory.join("HEAD"),
-        common_directory.join("refs").join("heads"),
-        common_directory.join("packed-refs"),
-    ];
+    // HEAD moves when a checkout rewrites `HEAD`, when a commit updates the active branch ref
+    // (including slash-containing names such as `feat/foo`), or when refs are packed. Watch only
+    // existing paths so cargo does not rerun this script on every build.
+    let head_path = git_directory.join("HEAD");
+    let mut watched_paths = vec![head_path.clone(), common_directory.join("packed-refs")];
+    if let Ok(head_contents) = read_to_string(&head_path)
+        && let Some(ref_path) = head_contents.trim().strip_prefix("ref: ")
+    {
+        let full_ref_path = common_directory.join(ref_path.trim());
+        if full_ref_path.exists() {
+            watched_paths.push(full_ref_path);
+        } else if let Some(ancestor) = full_ref_path.ancestors().find(|path| path.exists()) {
+            watched_paths.push(ancestor.to_path_buf());
+        }
+    }
     let mut directives = stdout().lock();
     for path in watched_paths.iter().filter(|path| path.exists()) {
         writeln!(directives, "cargo::rerun-if-changed={}", path.display())

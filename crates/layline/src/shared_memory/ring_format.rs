@@ -44,11 +44,11 @@ const SMALL_SLOT_STRIDE: usize = 128;
 const KLINE_SLOT_STRIDE: usize = 256;
 const ORDER_BOOK_SLOT_STRIDE: usize = 512;
 
-const BBO_PAYLOAD_WORDS: usize = 13;
-const TRADE_PAYLOAD_WORDS: usize = 12;
-const PRICE_PAYLOAD_WORDS: usize = 9;
-const KLINE_PAYLOAD_WORDS: usize = 16;
-const ORDER_BOOK_PAYLOAD_WORDS: usize = 10 + (ORDER_BOOK_DEPTH as usize) * 4;
+const BBO_PAYLOAD_WORDS: usize = 14;
+const TRADE_PAYLOAD_WORDS: usize = 13;
+const PRICE_PAYLOAD_WORDS: usize = 10;
+const KLINE_PAYLOAD_WORDS: usize = 17;
+const ORDER_BOOK_PAYLOAD_WORDS: usize = 11 + (ORDER_BOOK_DEPTH as usize) * 4;
 pub(super) const MAX_PAYLOAD_WORDS: usize = ORDER_BOOK_PAYLOAD_WORDS;
 
 /// Fixed 128-byte (two cache lines) ring header at offset 0 of every ring file.
@@ -339,25 +339,30 @@ pub(super) fn pack_instrument(instrument: Instrument) -> u64 {
 }
 
 fn write_latency(dst: &mut [u64], latency: LatencyMetric) {
-    dst[0] = latency.kernel_receive_time_nanoseconds.get();
-    dst[1] = latency.user_space_receive_time_nanoseconds.get();
-    dst[2] = latency.decode_start_time_nanoseconds.get();
-    dst[3] = latency.tls_decoded_time_nanoseconds.get();
-    dst[4] = latency.parsed_time_nanoseconds.get();
-    dst[5] = latency.write_time_nanoseconds.get();
+    dst[0] = latency.kernel_receive_wall_time_nanoseconds.get();
+    dst[1] = latency.kernel_receive_time_nanoseconds.get();
+    dst[2] = latency.user_space_receive_time_nanoseconds.get();
+    dst[3] = latency.decode_start_time_nanoseconds.get();
+    dst[4] = latency.tls_decoded_time_nanoseconds.get();
+    dst[5] = latency.parsed_time_nanoseconds.get();
+    dst[6] = latency.write_time_nanoseconds.get();
 }
 
 fn read_latency(src: &[u64]) -> Result<LatencyMetric> {
     Ok(LatencyMetric {
-        kernel_receive_time_nanoseconds: nonzero(src[0], "kernel_receive_time_nanoseconds")?,
+        kernel_receive_wall_time_nanoseconds: nonzero(
+            src[0],
+            "kernel_receive_wall_time_nanoseconds",
+        )?,
+        kernel_receive_time_nanoseconds: nonzero(src[1], "kernel_receive_time_nanoseconds")?,
         user_space_receive_time_nanoseconds: nonzero(
-            src[1],
+            src[2],
             "user_space_receive_time_nanoseconds",
         )?,
-        decode_start_time_nanoseconds: nonzero(src[2], "decode_start_time_nanoseconds")?,
-        tls_decoded_time_nanoseconds: nonzero(src[3], "tls_decoded_time_nanoseconds")?,
-        parsed_time_nanoseconds: nonzero(src[4], "parsed_time_nanoseconds")?,
-        write_time_nanoseconds: nonzero(src[5], "write_time_nanoseconds")?,
+        decode_start_time_nanoseconds: nonzero(src[3], "decode_start_time_nanoseconds")?,
+        tls_decoded_time_nanoseconds: nonzero(src[4], "tls_decoded_time_nanoseconds")?,
+        parsed_time_nanoseconds: nonzero(src[5], "parsed_time_nanoseconds")?,
+        write_time_nanoseconds: nonzero(src[6], "write_time_nanoseconds")?,
     })
 }
 
@@ -376,23 +381,23 @@ pub(super) fn encode_market_data(
             bbo.latency_metric.record_write(write_time_nanoseconds);
             words[0] = pack_instrument(bbo.instrument);
             words[1] = bbo.exchange_time_nanoseconds.map_or(0, NonZeroU64::get);
-            write_latency(&mut words[2..8], bbo.latency_metric);
-            words[8] = bbo.ask_price.raw() as u64;
-            words[9] = bbo.ask_size.raw() as u64;
-            words[10] = bbo.bid_price.raw() as u64;
-            words[11] = bbo.bid_size.raw() as u64;
-            words[12] = bbo.sequence;
+            write_latency(&mut words[2..9], bbo.latency_metric);
+            words[9] = bbo.ask_price.raw() as u64;
+            words[10] = bbo.ask_size.raw() as u64;
+            words[11] = bbo.bid_price.raw() as u64;
+            words[12] = bbo.bid_size.raw() as u64;
+            words[13] = bbo.sequence;
             BBO_PAYLOAD_WORDS
         }
         MarketData::Trade(mut trade) | MarketData::AggregateTrade(mut trade) => {
             trade.latency_metric.record_write(write_time_nanoseconds);
             words[0] = pack_instrument(trade.instrument);
             words[1] = trade.exchange_time_nanoseconds.map_or(0, NonZeroU64::get);
-            write_latency(&mut words[2..8], trade.latency_metric);
-            words[8] = trade.price.raw() as u64;
-            words[9] = trade.size.raw() as u64;
-            words[10] = u64::from(trade.taker_side as u8);
-            words[11] = trade.sequence;
+            write_latency(&mut words[2..9], trade.latency_metric);
+            words[9] = trade.price.raw() as u64;
+            words[10] = trade.size.raw() as u64;
+            words[11] = u64::from(trade.taker_side as u8);
+            words[12] = trade.sequence;
             TRADE_PAYLOAD_WORDS
         }
         MarketData::OrderBook(mut order_book) => {
@@ -403,10 +408,10 @@ pub(super) fn encode_market_data(
             words[1] = order_book
                 .exchange_time_nanoseconds
                 .map_or(0, NonZeroU64::get);
-            write_latency(&mut words[2..8], order_book.latency_metric);
-            words[8] = u64::from(order_book.bid_count) | (u64::from(order_book.ask_count) << 8);
-            words[9] = order_book.sequence;
-            let mut offset = 10;
+            write_latency(&mut words[2..9], order_book.latency_metric);
+            words[9] = u64::from(order_book.bid_count) | (u64::from(order_book.ask_count) << 8);
+            words[10] = order_book.sequence;
+            let mut offset = 11;
             for level in order_book.bid_levels {
                 words[offset] = level.price.raw() as u64;
                 words[offset + 1] = level.size.raw() as u64;
@@ -423,23 +428,23 @@ pub(super) fn encode_market_data(
             price.latency_metric.record_write(write_time_nanoseconds);
             words[0] = pack_instrument(price.instrument);
             words[1] = price.exchange_time_nanoseconds.get();
-            write_latency(&mut words[2..8], price.latency_metric);
-            words[8] = price.price.raw() as u64;
+            write_latency(&mut words[2..9], price.latency_metric);
+            words[9] = price.price.raw() as u64;
             PRICE_PAYLOAD_WORDS
         }
         MarketData::Kline(mut kline) => {
             kline.latency_metric.record_write(write_time_nanoseconds);
             words[0] = pack_instrument(kline.instrument);
             words[1] = kline.exchange_time_nanoseconds.map_or(0, NonZeroU64::get);
-            write_latency(&mut words[2..8], kline.latency_metric);
-            words[8] = kline.open_time_nanoseconds.get();
-            words[9] = kline.close_time_nanoseconds.get();
-            words[10] = kline.open_price.raw() as u64;
-            words[11] = kline.high_price.raw() as u64;
-            words[12] = kline.low_price.raw() as u64;
-            words[13] = kline.close_price.raw() as u64;
-            words[14] = kline.base_volume.raw() as u64;
-            words[15] = kline.quote_volume.raw() as u64;
+            write_latency(&mut words[2..9], kline.latency_metric);
+            words[9] = kline.open_time_nanoseconds.get();
+            words[10] = kline.close_time_nanoseconds.get();
+            words[11] = kline.open_price.raw() as u64;
+            words[12] = kline.high_price.raw() as u64;
+            words[13] = kline.low_price.raw() as u64;
+            words[14] = kline.close_price.raw() as u64;
+            words[15] = kline.base_volume.raw() as u64;
+            words[16] = kline.quote_volume.raw() as u64;
             KLINE_PAYLOAD_WORDS
         }
     }
@@ -451,29 +456,29 @@ pub(super) fn decode_market_data(
     instrument: Instrument,
     words: &[u64; MAX_PAYLOAD_WORDS],
 ) -> Result<MarketData> {
-    let latency_metric = read_latency(&words[2..8])?;
+    let latency_metric = read_latency(&words[2..9])?;
     match market_data_type {
         MarketDataType::Bbo => Ok(MarketData::Bbo(Bbo {
             instrument,
             exchange_time_nanoseconds: NonZeroU64::new(words[1]),
             latency_metric,
-            ask_price: FixedDecimal::from_raw(words[8] as i64),
-            ask_size: FixedDecimal::from_raw(words[9] as i64),
-            bid_price: FixedDecimal::from_raw(words[10] as i64),
-            bid_size: FixedDecimal::from_raw(words[11] as i64),
-            sequence: words[12],
+            ask_price: FixedDecimal::from_raw(words[9] as i64),
+            ask_size: FixedDecimal::from_raw(words[10] as i64),
+            bid_price: FixedDecimal::from_raw(words[11] as i64),
+            bid_size: FixedDecimal::from_raw(words[12] as i64),
+            sequence: words[13],
         })),
         MarketDataType::Trade | MarketDataType::AggregateTrade => {
-            let taker_side = Side::from_repr((words[10] & 0xFF) as u8)
+            let taker_side = Side::from_repr((words[11] & 0xFF) as u8)
                 .ok_or_else(|| anyhow!("invalid taker side code in ring payload"))?;
             let trade = Trade {
                 instrument,
                 exchange_time_nanoseconds: NonZeroU64::new(words[1]),
                 latency_metric,
-                price: FixedDecimal::from_raw(words[8] as i64),
-                size: FixedDecimal::from_raw(words[9] as i64),
+                price: FixedDecimal::from_raw(words[9] as i64),
+                size: FixedDecimal::from_raw(words[10] as i64),
                 taker_side,
-                sequence: words[11],
+                sequence: words[12],
             };
             if market_data_type == MarketDataType::Trade {
                 Ok(MarketData::Trade(trade))
@@ -482,15 +487,15 @@ pub(super) fn decode_market_data(
             }
         }
         MarketDataType::OrderBook => {
-            let bid_count = (words[8] & 0xFF) as u8;
-            let ask_count = ((words[8] >> 8) & 0xFF) as u8;
+            let bid_count = (words[9] & 0xFF) as u8;
+            let ask_count = ((words[9] >> 8) & 0xFF) as u8;
             ensure!(
                 bid_count <= ORDER_BOOK_DEPTH && ask_count <= ORDER_BOOK_DEPTH,
                 "invalid order book counts ({bid_count}, {ask_count})"
             );
             let mut bid_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
             let mut ask_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
-            let mut offset = 10;
+            let mut offset = 11;
             for level in &mut bid_levels {
                 level.price = FixedDecimal::from_raw(words[offset] as i64);
                 level.size = FixedDecimal::from_raw(words[offset + 1] as i64);
@@ -509,7 +514,7 @@ pub(super) fn decode_market_data(
                 ask_levels,
                 bid_count,
                 ask_count,
-                sequence: words[9],
+                sequence: words[10],
             }))
         }
         MarketDataType::MarkPrice | MarketDataType::IndexPrice => {
@@ -517,7 +522,7 @@ pub(super) fn decode_market_data(
                 instrument,
                 exchange_time_nanoseconds: nonzero(words[1], "exchange_time_nanoseconds")?,
                 latency_metric,
-                price: FixedDecimal::from_raw(words[8] as i64),
+                price: FixedDecimal::from_raw(words[9] as i64),
             };
             if market_data_type == MarketDataType::MarkPrice {
                 Ok(MarketData::MarkPrice(price))
@@ -529,14 +534,14 @@ pub(super) fn decode_market_data(
             instrument,
             exchange_time_nanoseconds: NonZeroU64::new(words[1]),
             latency_metric,
-            open_time_nanoseconds: nonzero(words[8], "open_time_nanoseconds")?,
-            close_time_nanoseconds: nonzero(words[9], "close_time_nanoseconds")?,
-            open_price: FixedDecimal::from_raw(words[10] as i64),
-            high_price: FixedDecimal::from_raw(words[11] as i64),
-            low_price: FixedDecimal::from_raw(words[12] as i64),
-            close_price: FixedDecimal::from_raw(words[13] as i64),
-            base_volume: FixedDecimal::from_raw(words[14] as i64),
-            quote_volume: FixedDecimal::from_raw(words[15] as i64),
+            open_time_nanoseconds: nonzero(words[9], "open_time_nanoseconds")?,
+            close_time_nanoseconds: nonzero(words[10], "close_time_nanoseconds")?,
+            open_price: FixedDecimal::from_raw(words[11] as i64),
+            high_price: FixedDecimal::from_raw(words[12] as i64),
+            low_price: FixedDecimal::from_raw(words[13] as i64),
+            close_price: FixedDecimal::from_raw(words[14] as i64),
+            base_volume: FixedDecimal::from_raw(words[15] as i64),
+            quote_volume: FixedDecimal::from_raw(words[16] as i64),
         })),
     }
 }

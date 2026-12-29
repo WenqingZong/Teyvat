@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use super::{
-    RateLimiter, RequestWeight, assert_weight_below_capacity, discounted_capacity, validate_window,
+    RateLimiter, RequestWeight, assert_weight_within_capacity, discounted_capacity, validate_window,
 };
 
 /// Allows at most `capacity` weight per window, resetting on absolute window boundaries.
@@ -65,7 +65,7 @@ impl FixedWindow {
     /// Reserves `weight` at `now`; the tests call this with explicit instants so that no window
     /// boundary depends on when a test ran.
     fn acquire_at(&self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
-        assert_weight_below_capacity(weight, self.capacity);
+        assert_weight_within_capacity(weight, self.capacity);
         let mut state = self.lock();
         if now >= state.next_reset {
             state.next_reset = next_boundary(now, state.next_reset, self.window);
@@ -214,11 +214,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a request weight must be smaller than the window capacity")]
-    fn a_request_that_fills_the_whole_window_is_a_bug() {
+    fn a_request_equal_to_capacity_is_allowed_including_capacity_one() {
+        let start = Instant::now();
+        let window = FixedWindow::with_next_reset(nonzero(1), MINUTE, start + MINUTE);
+        assert!(window.acquire_at(start, nonzero(1)).is_ok());
+        assert_eq!(Err(start + MINUTE), window.acquire_at(start, nonzero(1)));
+        assert!(window.acquire_at(start + MINUTE, nonzero(1)).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "a request weight must not exceed the window capacity")]
+    fn a_request_exceeding_the_window_capacity_is_a_bug() {
         let start = Instant::now();
         let window = limiter(start);
-        let _ = window.acquire_at(start, nonzero(ALLOWED_CAPACITY));
+        let _ = window.acquire_at(start, nonzero(ALLOWED_CAPACITY + 1));
     }
 
     #[test]

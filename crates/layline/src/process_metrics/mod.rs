@@ -1,11 +1,11 @@
-//! The process's own CPU, memory, threads and TCP traffic, read from `/proc/self` and netlink
-//! `sock_diag` by a task on the process's tokio runtime, logged every interval and optionally handed
-//! on to be reported to Phanes Celestia. The kernel answers these reads from memory, without taking
-//! locks the other threads hold; they hold up the task's worker for 1 to 3 ms per interval, so the
-//! task belongs on a runtime off the hot path.
+//! The process's own CPU, memory, threads and TCP traffic, read from `/proc/self` and
+//! `getsockopt(TCP_INFO)` by a task on the process's tokio runtime, logged every interval and
+//! optionally handed on to be reported to Phanes Celestia. The kernel answers these reads from
+//! memory, without taking locks the other threads hold; the task belongs on a runtime off the hot
+//! path.
 //!
-//! `/proc` and netlink exist only on Linux, so only Linux reports numbers; every other platform
-//! warns once and keeps the task idle.
+//! `/proc` and Linux `TCP_INFO` exist only on Linux, so only Linux reports numbers; every other
+//! platform warns once and keeps the task idle.
 
 mod process_reader;
 mod tcp_sockets;
@@ -47,7 +47,7 @@ pub async fn run_process_monitor<Reported: From<ProcessMetrics> + Send + 'static
     // the task still never returns.
     if cfg!(not(target_os = "linux")) {
         warn!(
-            "process metrics reads /proc and netlink, which only exists in Linux. This platform reports none"
+            "process metrics reads /proc and Linux TCP_INFO, which only exists on Linux. This platform reports none"
         );
         pending::<()>().await;
     }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{
-    RateLimiter, RequestWeight, assert_weight_below_capacity, discounted_capacity, validate_window,
+    RateLimiter, RequestWeight, assert_weight_within_capacity, discounted_capacity, validate_window,
 };
 
 /// Allows at most `capacity` weight in any window of `window` length, however the windows align.
@@ -48,7 +48,7 @@ impl SlidingWindow {
     /// Reserves `weight` at `now`; the tests call this with explicit instants so that no window
     /// boundary depends on when a test ran.
     fn acquire_at(&self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
-        assert_weight_below_capacity(weight, self.capacity);
+        assert_weight_within_capacity(weight, self.capacity);
         let mut state = self.lock();
         state.forget_expired(now, self.window);
         let used = u64::from(state.used) + u64::from(weight.get());
@@ -67,7 +67,7 @@ impl SlidingWindow {
                 return Err(*granted_at + self.window);
             }
         }
-        unreachable!("a request weight below the capacity leaves enough weight in the window")
+        unreachable!("a request weight within the capacity leaves enough weight in the window")
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -204,11 +204,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a request weight must be smaller than the window capacity")]
-    fn a_request_that_fills_the_whole_window_is_a_bug() {
+    fn a_request_equal_to_capacity_is_allowed_including_capacity_one() {
+        let start = Instant::now();
+        let window = SlidingWindow::new(nonzero(1), MINUTE);
+        assert!(window.acquire_at(start, nonzero(1)).is_ok());
+        assert_eq!(Err(start + MINUTE), window.acquire_at(start, nonzero(1)));
+        assert!(window.acquire_at(start + MINUTE, nonzero(1)).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "a request weight must not exceed the window capacity")]
+    fn a_request_exceeding_the_window_capacity_is_a_bug() {
         let start = Instant::now();
         let window = limiter();
-        let _ = window.acquire_at(start, nonzero(ALLOWED_CAPACITY));
+        let _ = window.acquire_at(start, nonzero(ALLOWED_CAPACITY + 1));
     }
 
     #[test]

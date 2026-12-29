@@ -7,6 +7,7 @@
 - [`audit_findings.md`](audit_findings.md)：13 项审计发现的完整问题清单、根因分析及双方确认的处理决策（含明确保留项与不改动边界）。
 - [`refactor_plan.md`](refactor_plan.md)：4 个正交重构批次的详细设计、数据结构契约、跨 crate 影响面与逐批验收标准。
 - [`study_guide_phase_1.md`](study_guide_phase_1.md)：批次 1 深度复盘学习资料（跨进程 SHM UB、Seqlock 内存模型、全局 SPMC 与 `FixedDecimal`）。
+- [`study_guide_phase_2.md`](study_guide_phase_2.md)：批次 2 深度复盘学习资料（单调时钟体系、Linux `SO_TIMESTAMPING` / `CMSG_*`、`TCP_INFO` 替代 Netlink 与 `layline` 基础设施清理）。
 
 ## 执行与交接纪律
 
@@ -30,7 +31,7 @@
 
 | 批次 | 内容 | 状态 |
 |---|---|---|
-| 批次 1 | `FixedDecimal(i64)` 定点数 + 无 UB 全局 SPMC 定长槽 Seqlock Ring + 写端/读端与下游适配 | 已完成（待 Review） |
-| 批次 2 | 单调时钟体系 + 网络时间戳修正 + `process_metrics` `TCP_INFO` + `layline` 基础设施清理 | 待执行 |
+| 批次 1 | `FixedDecimal(i64)` 定点数 + 无 UB 全局 SPMC 定长槽 Seqlock Ring + 写端/读端与下游适配 | 已完成（已推送 `antigravity_refactor_phase_1`） |
+| 批次 2 | 单调时钟体系 + 网络时间戳修正 + `process_metrics` `TCP_INFO` + `layline` 基础设施清理 | 已完成（已推送 `antigravity_refactor_phase_2`） |
 | 批次 3 | Spot `OrderBookState` 重写（5000 档 + 错峰对账 + 校验）+ 3 个非 Fail-Fast 真 Bug 修复 + 路由僵尸订阅与连接池限流 | 待执行 |
 | 批次 4 | 热核 I/O 引擎去阻塞（控制面剥离热核 + `SO_BUSY_POLL` + 有界批量排空） | 待执行 |

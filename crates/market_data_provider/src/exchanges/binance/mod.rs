@@ -716,15 +716,21 @@ where
     ) -> FrameOutcome {
         let ReceivedMessage {
             message,
+            kernel_receive_wall_time_nanoseconds,
             kernel_receive_time_nanoseconds,
             user_space_receive_time_nanoseconds,
             decode_start_time_nanoseconds,
             tls_decoded_time_nanoseconds,
         } = received;
-        let mut latency_metric = LatencyMetric::new(kernel_receive_time_nanoseconds);
-        latency_metric.record_user_space_receive(user_space_receive_time_nanoseconds);
-        latency_metric.record_decode_start(decode_start_time_nanoseconds);
-        latency_metric.record_tls_decoded(tls_decoded_time_nanoseconds);
+        let latency_metric = LatencyMetric {
+            kernel_receive_wall_time_nanoseconds,
+            kernel_receive_time_nanoseconds,
+            user_space_receive_time_nanoseconds,
+            decode_start_time_nanoseconds,
+            tls_decoded_time_nanoseconds,
+            parsed_time_nanoseconds: tls_decoded_time_nanoseconds,
+            write_time_nanoseconds: tls_decoded_time_nanoseconds,
+        };
         match message {
             Message::Text(text) => match classify_text_frame(&text) {
                 Ok(TextFrame::Response(response)) => return FrameOutcome::Response(response),
@@ -736,7 +742,7 @@ where
                     for topic in json_topics(&self.endpoint_set, endpoint, &stream) {
                         match event_to_market_data(*topic, &data, latency_metric) {
                             Ok(Some(mut market_data)) => {
-                                let parse_time = self.clock.now();
+                                let parse_time = self.clock.monotonic_now();
                                 market_data.record_parsed_time(parse_time);
                                 self.pending.push_back(market_data);
                             }
@@ -754,7 +760,7 @@ where
                         if let Some(mut market_data) =
                             kline_event_to_market_data(*topic, &data, latency_metric)
                         {
-                            let parse_time = self.clock.now();
+                            let parse_time = self.clock.monotonic_now();
                             market_data.record_parsed_time(parse_time);
                             self.pending.push_back(market_data);
                         }
@@ -764,7 +770,7 @@ where
                     for topic in json_topics(&self.endpoint_set, endpoint, &stream) {
                         let mut order_book =
                             depth_event_to_order_book(*topic, &data, latency_metric);
-                        let parse_time = self.clock.now();
+                        let parse_time = self.clock.monotonic_now();
                         order_book.latency_metric.record_parsed(parse_time);
                         self.pending.push_back(MarketData::OrderBook(order_book));
                     }
@@ -807,22 +813,18 @@ where
                     bid_size: best_bid_ask.bid_size,
                     sequence: best_bid_ask.update_id,
                 });
-                let parse_time = self.clock.now();
+                let parse_time = self.clock.monotonic_now();
                 market_data.record_parsed_time(parse_time);
                 self.pending.push_back(market_data);
             }
             Ok(SbeFrame::Trades(trades)) => {
                 let exchange_time_nanoseconds_option = Some(trades.transaction_time_nanoseconds);
+                let pending_start = self.pending.len();
                 for topic in sbe_topics(&self.endpoint_set, endpoint, trades.symbol, TRADE_CHANNEL)
                 {
                     if topic.market_data_type == MarketDataType::AggregateTrade {
                         match merge_trades(topic.instrument, &trades, latency_metric) {
-                            Ok(trade) => {
-                                let mut market_data = MarketData::AggregateTrade(trade);
-                                let parse_time = self.clock.now();
-                                market_data.record_parsed_time(parse_time);
-                                self.pending.push_back(market_data);
-                            }
+                            Ok(trade) => self.pending.push_back(MarketData::AggregateTrade(trade)),
                             Err(error) => {
                                 let symbol = trades.symbol;
                                 warn!(
@@ -835,7 +837,7 @@ where
                     for trade_result in trades.trades() {
                         match trade_result {
                             Ok(trade) => {
-                                let mut market_data = MarketData::Trade(Trade {
+                                self.pending.push_back(MarketData::Trade(Trade {
                                     instrument: topic.instrument,
                                     exchange_time_nanoseconds: exchange_time_nanoseconds_option,
                                     latency_metric,
@@ -843,16 +845,19 @@ where
                                     size: trade.size,
                                     taker_side: taker_side(trade.buyer_is_maker),
                                     sequence: trade.id,
-                                });
-                                let parse_time = self.clock.now();
-                                market_data.record_parsed_time(parse_time);
-                                self.pending.push_back(market_data);
+                                }));
                             }
                             Err(error) => {
                                 let symbol = trades.symbol;
                                 warn!("dropping a {symbol} trade from {endpoint}: {error:#}");
                             }
                         }
+                    }
+                }
+                if self.pending.len() > pending_start {
+                    let parse_time = self.clock.monotonic_now();
+                    for market_data in self.pending.iter_mut().skip(pending_start) {
+                        market_data.record_parsed_time(parse_time);
                     }
                 }
             }
@@ -866,7 +871,7 @@ where
                 let instrument = topic.instrument;
                 match depth_update_from_sbe(&diff, latency_metric) {
                     Ok(mut update) => {
-                        let parse_time = self.clock.now();
+                        let parse_time = self.clock.monotonic_now();
                         update.latency_metric.record_parsed(parse_time);
                         self.apply_spot_depth_update(instrument, update);
                     }

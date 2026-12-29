@@ -6,7 +6,7 @@ use std::pin::{Pin, pin};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::SecretBox;
 use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -25,7 +25,7 @@ use super::{Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Initiator, Sample, 
 use crate::backoff::exponential_backoff;
 use crate::build::RELEASE_BUILD;
 use crate::config::{LogUrl, transport_is_acceptable};
-use crate::noise::{StaticKey, deserialize_key};
+use crate::noise::{StaticKey, clone_key, deserialize_key};
 use crate::process_metrics::run_process_monitor;
 use crate::shutdown::{ShutdownSignal, shutdown_signal};
 use crate::time::since_unix_epoch;
@@ -99,14 +99,10 @@ impl Clone for CelestiaClientConfig {
     fn clone(&self) -> Self {
         Self {
             url: self.url.clone(),
-            client_celestia_private_key: copy_key(&self.client_celestia_private_key),
-            phanes_celestia_public_key: copy_key(&self.phanes_celestia_public_key),
+            client_celestia_private_key: clone_key(&self.client_celestia_private_key),
+            phanes_celestia_public_key: clone_key(&self.phanes_celestia_public_key),
         }
     }
-}
-
-fn copy_key(key: &SecretBox<StaticKey>) -> SecretBox<StaticKey> {
-    SecretBox::new(Box::new(*key.expose_secret()))
 }
 
 impl CelestiaClientConfig {
@@ -349,7 +345,9 @@ async fn connect(
     celestia_client: &CelestiaClientConfig,
     hello: &Hello,
 ) -> Result<Connection, ClientError> {
-    let (mut socket, _) = connect_async(celestia_url.as_str()).await?;
+    let (mut socket, _) = timeout(HANDSHAKE_TIMEOUT, connect_async(celestia_url.as_str()))
+        .await
+        .map_err(|_| ClientError::HandshakeTimeout)??;
     let session = handshake(
         &mut socket,
         &celestia_client.client_celestia_private_key,
@@ -493,6 +491,7 @@ mod tests {
     use std::future::{pending, ready};
     use std::sync::Arc;
 
+    use secrecy::ExposeSecret;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::spawn;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, channel, unbounded_channel};

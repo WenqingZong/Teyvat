@@ -14,7 +14,7 @@ use secrecy::SecretBox;
 use crate::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
 use crate::noise::{StaticKey, generate_keypair};
 use crate::process_metrics::{MemoryUsage, ProcessMetrics, ThreadSample};
-use crate::time::{Clock, get_current_timestamp_nanoseconds};
+use crate::time::{Clock, get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
 use crate::types::{
     Bbo, Currency, Exchange, FixedDecimal, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline,
     LatencyMetric, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side,
@@ -59,6 +59,10 @@ impl Clock for MockClock {
     fn now(&self) -> NonZeroU64 {
         NonZeroU64::new(self.now_nanoseconds.load(Ordering::SeqCst))
             .expect("MockClock starts above zero and only moves forward")
+    }
+
+    fn monotonic_now(&self) -> NonZeroU64 {
+        self.now()
     }
 }
 
@@ -170,7 +174,7 @@ pub fn test_bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         ask_price: fixed("101.5"),
         ask_size: fixed("2"),
         bid_price: fixed("101.4"),
@@ -183,7 +187,7 @@ pub fn test_trade(instrument: Instrument, sequence: u64) -> Trade {
     Trade {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         price: fixed("101.5"),
         size: fixed("0.25"),
         taker_side: Side::Buy,
@@ -192,11 +196,10 @@ pub fn test_trade(instrument: Instrument, sequence: u64) -> Trade {
 }
 
 pub fn test_price(instrument: Instrument) -> Price {
-    let now_nanoseconds = get_current_timestamp_nanoseconds();
     Price {
         instrument,
-        exchange_time_nanoseconds: now_nanoseconds,
-        latency_metric: LatencyMetric::new(now_nanoseconds),
+        exchange_time_nanoseconds: get_current_timestamp_nanoseconds(),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         price: fixed("101.5"),
     }
 }
@@ -205,7 +208,7 @@ pub fn test_kline(instrument: Instrument, open_time_nanoseconds: NonZeroU64) -> 
     Kline {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         open_time_nanoseconds,
         close_time_nanoseconds: NonZeroU64::new(
             open_time_nanoseconds.get() + KLINE_INTERVAL_NANOSECONDS,
@@ -239,7 +242,7 @@ pub fn test_order_book(instrument: Instrument, sequence: u64) -> OrderBook {
     OrderBook {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_current_timestamp_nanoseconds()),
+        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
         bid_levels,
         ask_levels,
         bid_count: ORDER_BOOK_DEPTH,

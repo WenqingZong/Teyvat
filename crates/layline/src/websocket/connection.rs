@@ -17,6 +17,7 @@ use crate::time::Clock;
 #[derive(Debug)]
 pub struct ReceivedMessage {
     pub message: Message,
+    pub kernel_receive_wall_time_nanoseconds: NonZeroU64,
     pub kernel_receive_time_nanoseconds: NonZeroU64,
     pub user_space_receive_time_nanoseconds: NonZeroU64,
     pub decode_start_time_nanoseconds: NonZeroU64,
@@ -141,17 +142,21 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
             // A control frame and the following data frame can arrive in the same socket read.
             // Sampling the receive-call start per iteration keeps the control-frame handling in
             // the queue rather than in decode.
-            let receive_call_start_time_nanoseconds = clock.now();
+            let receive_call_start_time_nanoseconds = clock.monotonic_now();
             select! {
                 frame_option = self.client.next() => {
                     self.last_received = Instant::now();
-                    let ReceivedFrame { message, kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds } = match frame_option {
+                    let ReceivedFrame {
+                        message,
+                        kernel_receive_wall_time_nanoseconds,
+                        kernel_receive_time_nanoseconds,
+                        user_space_receive_time_nanoseconds,
+                    } = match frame_option {
                         Some(Ok(received)) => received,
                         Some(Err(error)) => return Err(error.context("read failed")),
                         None => bail!("stream ended"),
                     };
-                    // Decoding cannot start before the bytes are in userspace; the effective start
-                    // is what the phase ordering checks expect.
+                    // Decoding cannot start before the bytes are in userspace.
                     let decode_start_time_nanoseconds =
                         receive_call_start_time_nanoseconds.max(user_space_receive_time_nanoseconds);
                     match message {
@@ -165,9 +170,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
                                     continue;
                                 }
                             }
-                            let tls_decoded_time_nanoseconds = clock.now();
+                            let tls_decoded_time_nanoseconds = clock.monotonic_now();
                             return Ok(ReceivedMessage {
                                 message: Message::Text(text),
+                                kernel_receive_wall_time_nanoseconds,
                                 kernel_receive_time_nanoseconds,
                                 user_space_receive_time_nanoseconds,
                                 decode_start_time_nanoseconds,
@@ -175,9 +181,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
                             });
                         }
                         Message::Binary(bytes) => {
-                            let tls_decoded_time_nanoseconds = clock.now();
+                            let tls_decoded_time_nanoseconds = clock.monotonic_now();
                             return Ok(ReceivedMessage {
                                 message: Message::Binary(bytes),
+                                kernel_receive_wall_time_nanoseconds,
                                 kernel_receive_time_nanoseconds,
                                 user_space_receive_time_nanoseconds,
                                 decode_start_time_nanoseconds,
@@ -584,11 +591,13 @@ mod tests {
         let frames = VecDeque::from([
             ReceivedFrame {
                 message: Message::Ping(Bytes::new()),
+                kernel_receive_wall_time_nanoseconds: read_time,
                 kernel_receive_time_nanoseconds: read_time,
                 user_space_receive_time_nanoseconds: read_time,
             },
             ReceivedFrame {
                 message: Message::Text(Utf8Bytes::from_static("data")),
+                kernel_receive_wall_time_nanoseconds: read_time,
                 kernel_receive_time_nanoseconds: read_time,
                 user_space_receive_time_nanoseconds: read_time,
             },

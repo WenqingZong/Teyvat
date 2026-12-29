@@ -9,7 +9,7 @@ use super::ring_format::{
     MAX_PAYLOAD_WORDS, RING_MAGIC, RawMmap, RingSpec, SLOT_VERSION_BYTES, encode_market_data,
     header_matches_spec, lock_exclusive_nonblocking,
 };
-use crate::time::get_current_timestamp_nanoseconds;
+use crate::time::get_monotonic_timestamp_nanoseconds;
 use crate::types::{MarketData, RingKey};
 
 /// The single exclusive writer of one global SPMC shared-memory ring.
@@ -113,7 +113,7 @@ impl MarketDataWriter {
             data.topic(),
             self.ring_key
         );
-        let write_time_nanoseconds = get_current_timestamp_nanoseconds();
+        let write_time_nanoseconds = get_monotonic_timestamp_nanoseconds();
         let mut words = [0_u64; MAX_PAYLOAD_WORDS];
         let word_count = encode_market_data(data, write_time_nanoseconds, &mut words);
         debug_assert_eq!(word_count, self.spec.payload_words);

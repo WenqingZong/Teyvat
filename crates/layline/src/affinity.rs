@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Debug, Display, Formatter};
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::io::Error as IoError;
+use std::io::{Error as IoError, ErrorKind};
 #[cfg(target_os = "linux")]
 use std::mem::{size_of, zeroed};
 use std::path::Path;
@@ -190,35 +190,55 @@ fn read_host_topology(sysfs_root: &Path) -> Result<Topology> {
         .with_context(|| format!("invalid online CPU list in {}", online_path.display()))?;
     let node_directory = sysfs_root.join("devices/system/node");
     let mut nodes = BTreeMap::new();
+    match fs::read_dir(&node_directory) {
+        Ok(entries) => {
+            for entry_result in entries {
+                let entry = entry_result.with_context(|| {
+                    format!("failed to read an entry of {}", node_directory.display())
+                })?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some(node) = name
+                    .strip_prefix("node")
+                    .and_then(|number| number.parse::<NumaId>().ok())
+                else {
+                    continue;
+                };
+                let cpulist_path = entry.path().join("cpulist");
+                let text = fs::read_to_string(&cpulist_path)
+                    .with_context(|| format!("failed to read {}", cpulist_path.display()))?;
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let cpus = text
+                    .parse::<CpuSet>()
+                    .with_context(|| format!("invalid CPU list in {}", cpulist_path.display()))?;
+                let cpus: CpuSet = cpus.iter().filter(|cpu| online.contains(*cpu)).collect();
+                if !cpus.is_empty() {
+                    nodes.insert(node, cpus);
+                }
+            }
+            ensure!(
+                !nodes.is_empty(),
+                "no NUMA node with CPUs found under {}",
+                node_directory.display()
+            );
+        }
+        // Single-socket kernels built with CONFIG_NUMA=n expose no sysfs node directory: treat
+        // all online CPUs as NUMA node 0.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            nodes.insert(0, online);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read {}", node_directory.display()));
+        }
+    }
+
     let mut siblings = BTreeMap::new();
-    for entry_result in fs::read_dir(&node_directory)
-        .with_context(|| format!("failed to read {}", node_directory.display()))?
-    {
-        let entry = entry_result
-            .with_context(|| format!("failed to read an entry of {}", node_directory.display()))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(node) = name
-            .strip_prefix("node")
-            .and_then(|number| number.parse::<NumaId>().ok())
-        else {
-            continue;
-        };
-        let cpulist_path = entry.path().join("cpulist");
-        let text = fs::read_to_string(&cpulist_path)
-            .with_context(|| format!("failed to read {}", cpulist_path.display()))?;
-        if text.trim().is_empty() {
-            continue;
-        }
-        let cpus = text
-            .parse::<CpuSet>()
-            .with_context(|| format!("invalid CPU list in {}", cpulist_path.display()))?;
-        let cpus: CpuSet = cpus.iter().filter(|cpu| online.contains(*cpu)).collect();
-        if cpus.is_empty() {
-            continue;
-        }
+    for cpus in nodes.values() {
         for cpu in cpus.iter() {
             let sibling_path = sysfs_root
                 .join("devices/system/cpu")
@@ -238,14 +258,7 @@ fn read_host_topology(sysfs_root: &Path) -> Result<Topology> {
             );
             siblings.insert(cpu, sibling_set);
         }
-        nodes.insert(node, cpus);
     }
-    // A host without any node cannot provide a topology to validate against.
-    ensure!(
-        !nodes.is_empty(),
-        "no NUMA node with CPUs found under {}",
-        node_directory.display()
-    );
     Ok(Topology {
         nodes,
         siblings,
@@ -740,6 +753,32 @@ mod tests {
         );
         assert_eq!(
             cpuset("0,2"),
+            *topology.siblings(cpu(0)).expect("CPU 0 has siblings")
+        );
+    }
+
+    #[test]
+    fn a_sysfs_tree_without_numa_nodes_falls_back_to_node_zero() {
+        let root = tempdir().expect("temp dir creation is expected to not fail");
+        let online_directory = root.path().join("devices/system/cpu");
+        create_dir_all(&online_directory).expect("the fixture directory is created");
+        write(online_directory.join("online"), "0-1").expect("the fixture is written");
+        for (cpu_number, sibling) in [(0, "0"), (1, "1")] {
+            let directory = root
+                .path()
+                .join("devices/system/cpu")
+                .join(format!("cpu{cpu_number}"))
+                .join("topology");
+            create_dir_all(&directory).expect("the fixture directory is created");
+            write(directory.join("thread_siblings_list"), sibling).expect("the fixture is written");
+        }
+        let topology = read_host_topology(root.path()).expect("non-NUMA fixture is read");
+        assert_eq!(
+            cpuset("0-1"),
+            *topology.node_cpus(0).expect("fallback node 0 exists")
+        );
+        assert_eq!(
+            cpuset("0"),
             *topology.siblings(cpu(0)).expect("CPU 0 has siblings")
         );
     }

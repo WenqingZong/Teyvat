@@ -56,10 +56,10 @@ fn validate_window(window: Duration) {
 
 /// Rejects a request that could never fit. Its weight is a property of the endpoint, so this is a
 /// configuration error: without the check the caller would wait for a window that never comes.
-fn assert_weight_below_capacity(weight: RequestWeight, capacity: RequestWeight) {
+fn assert_weight_within_capacity(weight: RequestWeight, capacity: RequestWeight) {
     assert!(
-        weight < capacity,
-        "a request weight must be smaller than the window capacity, or the request can never be allowed"
+        weight <= capacity,
+        "a request weight must not exceed the window capacity, or the request can never be allowed"
     );
 }
 

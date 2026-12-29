@@ -75,16 +75,16 @@ Teyvat 是一个个人量化交易系统的唯一代码库，命名取自原神�
 - **Celestia**：`celestia`（`mod.rs` 是协议：Noise 握手的 `Initiator` / `Responder`、`Session`、`Batch`、`Sample`、`Ack`；`Batch.samples` 的每一项是 `Sample::Process(ProcessMetrics)` 或 `Sample::Latency(LatencyReport)`；`client.rs` 是上报端：`[celestia_client]` 配置表 `CelestiaClientConfig`、`ReporterConfig`、async 任务 `run_celestia_reporter`、`spawn_reporting`），Phanes 用协议的服务端那一半，market_data_provider 和所有通过 framework 运行的策略用上报端。策略一个窗口的延迟报告类型和打印格式在 `celestia::latency`；steal 的采样在 latency_analyzer binary 内联的 `steal` 模块。
 - **进程监控**：`process_metrics`（`run_process_monitor(interval, sample_sender_option)` 是一个 async 任务，由各进程 spawn 到自己的 tokio runtime 上：每个间隔读一次本进程的计数器、打两行 info 日志，有 sender 时再把 `ProcessMetrics` 经 `From` 转换后交出去，所以同一条 channel 也能运延迟报告；供上报 Phanes Celestia。见下文「进程监控」和「线程模型」）。
 - **WebSocket**：`websocket`（MDP 和策略共用的异步连接层：`WebSocketClient`、`TungsteniteClient`、`WebSocketConnection`、`Heartbeat`、`Keepalive`、`WebSocketTarget`、测试用 mock venue；`WebSocketTarget` 把实际 URL 放在 `SecretString` 里并单独保存日志 URL；每个连接都启用内核接收时间戳，读取方决定是否使用这些字段；`EndpointSet` 和 topic 订阅逻辑留在 MDP）。
-- **服务基础设施**：`config`（`LogUrl`：让配置用 `#[derive(Debug)]` 也能把 URL 打成一行）、`bark`（Bark 加密推送和 `Notifier`：release 构建走 Bark，debug 构建打日志）、`secrets`（读取权限必须为 600 的密钥文件；`read_secret_toml` 读取并解析 600 的 TOML 配置，解析错误不引用原文）、`logging`（`init_tracing`）、`build`（`RELEASE_BUILD`、`build_profile`、`GIT_COMMIT_HASH`：layline 的 `build.rs` 在编译时执行 `git rev-parse HEAD` 写入，只在 HEAD、`refs/heads` 或 `packed-refs` 变化时重跑；不反映未提交的改动，不在 git 仓库里构建会失败）、`time`（墙钟时间、交易所时间戳的毫秒/微秒换算、`NANOSECONDS_PER_SECOND`、`/info` 的时间格式、可注入的 `Clock`/`RealClock`）、`http`（各 HTTP 客户端共用的请求超时 `REQUEST_TIMEOUT` 和重试退避常量 `INITIAL_RETRY_DELAY` / `MAX_RETRY_DELAY`）、`rate_limit`（交易所 REST 的限速契约 `RateLimiter` 和 fixed window / sliding window 两种实现：固定窗口对齐到绝对窗口边界，两者都只放行交易所文档容量的 95%，超限时返回最早能放行的时刻；同步实现，状态在 mutex 里，等待由调用方做）、`rest`（交易所 REST 的限速客户端 `Client`：每个 host 一个 `RateLimiter` 预算，请求前等待额度；429/418 说明 limiter 记账有 bug，记 error 并 panic；`Host`、`HostBudget`）、`backoff`（指数退避）、`shutdown`（`shutdown_signal` 等待 SIGINT 或 SIGTERM，返回 `ShutdownSignal`；三个服务和 `examples/celestia.rs` 共用）。
-- **CPU 亲和性**：`affinity`（`CoreId`、`CpuSet`、从 sysfs 读取的 `Topology`、布局校验和亲和性应用；见 [`affinity.md`](affinity.md)）。
-- **`testing`**：所有 crate 的测试共用的 fixture（`test_keypair`、`test_instrument`、`test_topic`、`test_bbo`、`test_trade`、`MockClock`、`write_secret_file`），以及 `websocket::testing` 的 mock venue。它是 public 的，因为其他 crate 的测试要用（`#[cfg(test)]` 只对 layline 自己的测试生效），所以生产代码不调用它只靠约定。三个源码检查（模块循环、import 分组、格式串）在独立的 dev-dependency crate `layline-testing` 里，用 `syn`、`toml` 解析源码，只在测试时编译。`MarketDataWriter` 同理：只有行情服务的交易所 worker 会创建它，也是约定。
+- **服务基础设施**：`config`（`LogUrl`：让配置用 `#[derive(Debug)]` 也能把 URL 打成一行）、`bark`（Bark 加密推送和 `Notifier`：release 构建走 Bark，debug 构建打日志）、`secrets`（读取权限必须为 600 的密钥文件；`read_secret_toml` 读取并解析 600 的 TOML 配置，解析错误不引用原文）、`logging`（`init_tracing`）、`build`（`RELEASE_BUILD`、`build_profile`、`GIT_COMMIT_HASH`：layline 的 `build.rs` 在编译时执行 `git rev-parse HEAD` 写入，解析 `HEAD` 指向的具体分支 ref 文件并在 `HEAD`、当前分支 ref 文件或 `packed-refs` 变化时重跑，支持带 `/` 的分支名；不反映未提交的改动，不在 git 仓库里构建会失败）、`time`（`CLOCK_REALTIME` 墙钟时间与 Linux vDSO `CLOCK_MONOTONIC` 单调时间、交易所时间戳的毫秒/微秒换算、`NANOSECONDS_PER_SECOND`、`/info` 的时间格式、可注入的 `Clock`/`RealClock`）、`http`（各 HTTP 客户端共用的请求超时 `REQUEST_TIMEOUT` 和重试退避常量 `INITIAL_RETRY_DELAY` / `MAX_RETRY_DELAY`）、`rate_limit`（交易所 REST 的限速契约 `RateLimiter` 和 fixed window / sliding window 两种实现：固定窗口对齐到绝对窗口边界，两者都只放行交易所文档容量的 95%，允许 `weight <= capacity`，超限时返回最早能放行的时刻；同步实现，状态在 mutex 里，等待由调用方做）、`rest`（交易所 REST 的限速客户端 `Client`：每个 host 一个 `RateLimiter` 预算，请求前等待额度；429/418 说明 limiter 记账有 bug，记 error 并 panic；`Host`、`HostBudget`）、`backoff`（指数退避）、`shutdown`（`shutdown_signal` 等待 SIGINT 或 SIGTERM，返回 `ShutdownSignal`；三个服务和 `examples/celestia.rs` 共用）。
+- **CPU 亲和性**：`affinity`（`CoreId`、`CpuSet`、从 sysfs 读取的 `Topology`——在无 `/sys/devices/system/node` 的 `CONFIG_NUMA=n` 单路内核上自动回退到单一 node 0、布局校验和亲和性应用；见 [`affinity.md`](affinity.md)）。
+- **`testing`**：所有 crate 的测试共用的 fixture（`test_keypair`、`test_instrument`、`test_topic`、`test_bbo`、`test_trade`、`MockClock`、`write_secret_file`），以及 `websocket::testing` 的 mock venue。两者都通过 `#[cfg(any(test, feature = "testing"))]` 门控，只在各 crate 的 `[dev-dependencies]` 启用 `layline` 的 `testing` feature，生产二进制在编译期完全看不到测试代码。三个源码检查（模块循环、import 分组、格式串）在独立的 dev-dependency crate `layline-testing` 里，用 `syn`、`toml` 解析源码，只在测试时编译。`MarketDataWriter` 同理：只有行情服务的交易所 worker 会创建它。
 
 ## 公共约定
 
 - **配置**：每个服务的配置来自权限 600 的 TOML 文件（经 `layline::secrets::read_secret_toml` 读取），不读环境变量。策略共用 `strategy.toml` 的格式；market_data_recorder 的 ClickHouse 连接放在另一个文件里，用 `--irminsul-config` 传入。
 - **日志**：只用 `tracing`；二进制和 example 调用一次 `layline::logging::init_tracing()`，并持有返回的 guard 直到退出（drop 时 flush）。每行是 `时间 级别 文件:行号: 消息`，不打印模块路径（文件和行号已经定位）。和交易所之间的每条控制请求及其应答都记日志，负载按 jq 风格（`serde_json::to_string_pretty`）多行打印；行情数据帧不逐条记录（每秒上千条），只在解析失败或意外时记。每个服务启动时先以 info 打印构建类型和 commit（`debug build of commit <hash>`），配置 `load` 成功后再打印整份配置（多行 `Debug`，`{:#?}`）；公钥、私钥、gnosis 和 Bark 凭据都是 `secrecy` 类型，打印为 `[REDACTED]`。含 `Url` 或 topic 集合的配置类型手写 `Debug`（解构 `Self` 列出全部字段，加字段时编译器会提醒）：URL 打印为一行，topic 按 `Display` 排序、每行一个。各 crate 的 config 测试用完整的期望输出检查这一点。
 - **推送**：release 构建通过 Bark 推送到手机，缺少 `[bark]` 配置就拒绝启动；debug 构建不需要 Bark，推送改为 `info!` 日志。
-- **时间**：墙钟时间统一来自 `layline::time::get_current_timestamp_nanoseconds()`（`SystemTime`，`NonZeroU64` 纳秒）；热路径只用整数，不格式化日期。
+- **时间**：对外协议（Gnosis、Celestia、ClickHouse、交易所签名及交易所时间戳对比）使用 `layline::time::get_current_timestamp_nanoseconds()`（`CLOCK_REALTIME`，`NonZeroU64` 纳秒）；进程内部与跨进程共享内存的延迟和耗时测量统一使用 `layline::time::get_monotonic_timestamp_nanoseconds()`（Linux vDSO `CLOCK_MONOTONIC`，`NonZeroU64` 纳秒），免疫 NTP 回拨；热路径只用整数，不格式化日期。
 
 ## 进程监控
 
@@ -95,7 +95,7 @@ process metrics: cpu 99.8%, memory anon 6.0 MiB / file 9.0 MiB / shmem 16.0 MiB,
 thread metrics (cpu, voluntary/involuntary context switches per second): latency_analyzer#1234 99.7% 0.0/0.3; latency-report#1235 0.0% 0.1/0.0; ...
 ```
 
-这些读数全部来自 Linux 的 `/proc` 和 netlink，别的平台没有对应接口：非 Linux 上 `run_process_monitor` 启动时打一条 warn 说明本平台不报数，然后空着不再采样；`ProcessMetrics` 等类型照旧存在，调用方不需要判断平台。生产环境永远是 Ubuntu，那里的行为就是下表。
+这些读数全部来自 Linux 的 `/proc` 和 `getsockopt(TCP_INFO)`，别的平台没有对应接口：非 Linux 上 `run_process_monitor` 启动时打一条 warn 说明本平台不报数，然后空着不再采样；`ProcessMetrics` 等类型照旧存在，调用方不需要判断平台。生产环境永远是 Ubuntu，那里的行为就是下表。
 
 | 指标 | 来源 | 说明 |
 |---|---|---|
@@ -103,8 +103,8 @@ thread metrics (cpu, voluntary/involuntary context switches per second): latency
 | 内存 | `/proc/self/status` 的 `RssAnon` / `RssFile` / `RssShmem` | 以 KiB 存为 `u32`（与 `/proc` 的单位相同，不损失精度，上限 4 TiB）。三者之和即 RSS。分开报是因为 `/dev/shm` 里的 ring 是共享页，行情服务和每个映射它的策略都会再算一遍 |
 | 线程 CPU、上下文切换 | `/proc/self/task/<tid>/stat` 和 `status` | 进程级的上下文切换是现存线程之和（`/proc/self/status` 里的只算主线程）。非自愿切换高说明线程被抢占 |
 | fd 数 | `/proc/self/fd` | 含监控列目录时自己占的那一个 |
-| TCP 收发 | netlink `sock_diag` 列出本网络命名空间的 TCP socket 及其 `tcp_info`，按 inode 与 `/proc/self/fd` 里的 socket 匹配 | 进程口径，不依赖 systemd，本地运行也有数。收取 `tcpi_bytes_received`，发送取 `tcpi_bytes_acked`（对端已确认，不重复计算重传；SYN 和 FIN 各多算 1）。两次采样之间建立又关闭的连接看不到；UDP 不统计 |
-| 采样耗时 | 读数前后的 `Instant` | 监控自身每次的开销。sock_diag 每次 dump 要遍历内核的整张 TCP 哈希表，耗时随哈希表大小（随内存）而非 socket 数增长：31 GB 的开发机上约 1 ms，其余读取共约 0.1 ms |
+| TCP 收发 | 遍历 `/proc/self/fd` 中的 socket fd，直接调用 `getsockopt(IPPROTO_TCP, TCP_INFO)` | 进程口径、只查本进程打开的 socket，O(本进程 socket 数)，零堆分配、不扫描内核全局 TCP 哈希表。收取 `tcpi_bytes_received`，发送取 `tcpi_bytes_acked`（对端已确认，不重复计算重传；SYN 和 FIN 各多算 1）；非 TCP socket 返回错误自动跳过，两次采样之间建立又关闭的连接看不到 |
+| 采样耗时 | 读数前后的 `Instant` | 监控自身每次的开销，通常在几十至百余微秒量级 |
 
 速率和百分比都是 `f32`：监控用七位有效数字足够，发送时比 `f64` 省一半。
 

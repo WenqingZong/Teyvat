@@ -1,74 +1,56 @@
-//! The TCP socket under the WebSocket. Every read records when the Linux kernel received its last
-//! byte and when `recvmsg` returned the bytes to this process; readers that do not need the
-//! timestamps ignore them.
+//! The TCP socket under the WebSocket. Every read records when the Linux kernel received the
+//! last `skb` delivered by that `recvmsg` call (`SO_TIMESTAMPING`) and when `recvmsg` returned to
+//! userspace; readers that do not need the timestamps ignore them.
 
-use std::io;
-use std::mem::size_of;
+use std::io::{self, ErrorKind};
+use std::mem::{size_of, zeroed};
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::warn;
 
-use crate::time::get_current_timestamp_nanoseconds;
+use crate::time::{
+    NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds,
+};
 
-/// The two timestamps of the most recent socket read: the kernel's software receive time and when
-/// `recvmsg` returned the bytes to this process.
-#[derive(Default)]
-pub(crate) struct TransportTimes {
-    kernel_receive_time_nanoseconds: AtomicU64,
-    user_space_receive_time_nanoseconds: AtomicU64,
-}
-
-impl TransportTimes {
-    fn record(
-        &self,
-        kernel_receive_time_nanoseconds: NonZeroU64,
-        user_space_receive_time_nanoseconds: NonZeroU64,
-    ) {
-        self.kernel_receive_time_nanoseconds
-            .store(kernel_receive_time_nanoseconds.get(), Ordering::Release);
-        self.user_space_receive_time_nanoseconds
-            .store(user_space_receive_time_nanoseconds.get(), Ordering::Release);
-    }
-
-    /// The timestamps of the read that supplied the message just decoded.
-    pub(crate) fn latest(&self) -> (NonZeroU64, NonZeroU64) {
-        let kernel_receive_time_nanoseconds = NonZeroU64::new(
-            self.kernel_receive_time_nanoseconds.load(Ordering::Acquire),
-        )
-        .expect("a WebSocket message follows a socket read with a kernel receive timestamp");
-        let user_space_receive_time_nanoseconds = NonZeroU64::new(
-            self.user_space_receive_time_nanoseconds
-                .load(Ordering::Acquire),
-        )
-        .expect("a WebSocket message follows a socket read");
-        (
-            kernel_receive_time_nanoseconds,
-            user_space_receive_time_nanoseconds,
-        )
-    }
+/// Timestamps captured on the most recent successful `recvmsg` on a [`TimestampedTcpStream`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadTimestamps {
+    /// Wall-clock (`CLOCK_REALTIME`) software receive timestamp from `SO_TIMESTAMPING` (`ts[0]`),
+    /// used only to compare against a venue's Unix-epoch `exchange_time_nanoseconds`.
+    pub kernel_receive_wall_time_nanoseconds: NonZeroU64,
+    /// Monotonic (`CLOCK_MONOTONIC`) kernel receive timestamp, anchored at `recvmsg` return.
+    pub kernel_receive_time_nanoseconds: NonZeroU64,
+    /// Monotonic (`CLOCK_MONOTONIC`) timestamp taken immediately after `recvmsg` returned.
+    pub user_space_receive_time_nanoseconds: NonZeroU64,
 }
 
 /// A TCP stream whose every successful read records the kernel receive timestamp and the userspace
 /// read time for the bytes it returned.
-pub(crate) struct TimestampedTcpStream {
+pub struct TimestampedTcpStream {
     inner: TcpStream,
-    times: Arc<TransportTimes>,
+    last_read_option: Option<ReadTimestamps>,
 }
 
 impl TimestampedTcpStream {
-    /// Enables software receive timestamps on the socket; reads from this stream then always carry
-    /// one. Linux is the only supported runtime, so failure to enable them is a bug.
-    pub(crate) fn new(inner: TcpStream, times: Arc<TransportTimes>) -> io::Result<Self> {
+    /// Enables software receive timestamps on the socket. Linux is the only supported runtime.
+    pub fn new(inner: TcpStream) -> io::Result<Self> {
         enable_software_receive_timestamps(&inner)?;
-        Ok(Self { inner, times })
+        Ok(Self {
+            inner,
+            last_read_option: None,
+        })
+    }
+
+    /// Timestamps of the read that supplied the bytes just decoded.
+    pub fn last_read(&self) -> ReadTimestamps {
+        self.last_read_option
+            .expect("a WebSocket message follows a socket read")
     }
 }
 
@@ -88,11 +70,16 @@ impl AsyncRead for TimestampedTcpStream {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => return Poll::Pending,
             }
-            match this.inner.try_io(Interest::READABLE, || {
-                recv_with_timestamp(&this.inner, &this.times, buf)
-            }) {
-                Ok(()) => return Poll::Ready(Ok(())),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            match this
+                .inner
+                .try_io(Interest::READABLE, || recv_with_timestamp(&this.inner, buf))
+            {
+                Ok(Some(timestamps)) => {
+                    this.last_read_option = Some(timestamps);
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(None) => return Poll::Ready(Ok(())),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
@@ -118,11 +105,11 @@ impl AsyncWrite for TimestampedTcpStream {
 }
 
 /// One `recvmsg`: the bytes go into `buf`, and the control messages hold the kernel receive time.
+/// Returns `Ok(None)` on EOF (`received == 0`).
 fn recv_with_timestamp(
     stream: &TcpStream,
-    times: &TransportTimes,
     buf: &mut ReadBuf<'_>,
-) -> io::Result<()> {
+) -> io::Result<Option<ReadTimestamps>> {
     // The bytes `recvmsg` writes are initialized by the kernel; avoid zeroing the whole read buffer
     // first, which on the hot path would be a 128 KiB memset per socket read.
     let unfilled = unsafe { buf.unfilled_mut() };
@@ -131,7 +118,7 @@ fn recv_with_timestamp(
         iov_len: unfilled.len(),
     };
     let mut control = ControlBuffer::default();
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    let mut message: libc::msghdr = unsafe { zeroed() };
     message.msg_iov = &mut iovec;
     message.msg_iovlen = 1;
     message.msg_control = control.bytes.as_mut_ptr().cast();
@@ -143,33 +130,56 @@ fn recv_with_timestamp(
             break result as usize;
         }
         let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
+        if error.kind() == ErrorKind::Interrupted {
             continue;
         }
         return Err(error);
     };
     if received == 0 {
-        return Ok(());
+        return Ok(None);
     }
-    let user_space_receive_time_nanoseconds = get_current_timestamp_nanoseconds();
-    let kernel_receive_time_nanoseconds = match software_receive_timestamp(
-        &control.bytes[..message.msg_controllen],
-    ) {
-        Some(timestamp) => timestamp,
-        None => {
-            warn!(
-                "missing SO_TIMESTAMPING software receive timestamp; using userspace receive time"
-            );
-            user_space_receive_time_nanoseconds
-        }
-    };
-    times.record(
-        kernel_receive_time_nanoseconds,
-        user_space_receive_time_nanoseconds,
-    );
+    let user_space_receive_time_nanoseconds = get_monotonic_timestamp_nanoseconds();
+    let user_space_wall_time_nanoseconds = get_current_timestamp_nanoseconds();
+    if (message.msg_flags & libc::MSG_CTRUNC) != 0 {
+        warn!(
+            "recvmsg control buffer truncated (MSG_CTRUNC); kernel receive timestamp may be missing"
+        );
+    }
+    let (kernel_receive_wall_time_nanoseconds, kernel_receive_time_nanoseconds) =
+        match software_receive_timestamp(&message) {
+            Some(kernel_wall) => {
+                // `SO_TIMESTAMPING` (`ts[0]`) is always `CLOCK_REALTIME`. Convert the kernel wait
+                // span onto `CLOCK_MONOTONIC` at the `recvmsg` boundary so all internal phases use
+                // one monotonic clock across processes.
+                let kernel_wait_nanoseconds = user_space_wall_time_nanoseconds
+                    .get()
+                    .saturating_sub(kernel_wall.get());
+                let kernel_monotonic = NonZeroU64::new(
+                    user_space_receive_time_nanoseconds
+                        .get()
+                        .saturating_sub(kernel_wait_nanoseconds)
+                        .max(1),
+                )
+                .expect("clamped to at least 1");
+                (kernel_wall, kernel_monotonic)
+            }
+            None => {
+                warn!(
+                    "missing SO_TIMESTAMPING software receive timestamp; using userspace receive time"
+                );
+                (
+                    user_space_wall_time_nanoseconds,
+                    user_space_receive_time_nanoseconds,
+                )
+            }
+        };
     unsafe { buf.assume_init(received) };
     buf.advance(received);
-    Ok(())
+    Ok(Some(ReadTimestamps {
+        kernel_receive_wall_time_nanoseconds,
+        kernel_receive_time_nanoseconds,
+        user_space_receive_time_nanoseconds,
+    }))
 }
 
 #[repr(C, align(8))]
@@ -183,33 +193,23 @@ impl Default for ControlBuffer {
     }
 }
 
-/// The software receive timestamp (`SCM_TIMESTAMPING`, `ts[0]`) in a `recvmsg` control buffer.
-fn software_receive_timestamp(control: &[u8]) -> Option<NonZeroU64> {
-    let header_length = align_up(size_of::<libc::cmsghdr>());
-    let mut offset = 0;
-    while offset + size_of::<libc::cmsghdr>() <= control.len() {
-        let header =
-            unsafe { ptr::read_unaligned(control.as_ptr().add(offset).cast::<libc::cmsghdr>()) };
-        let cmsg_length = header.cmsg_len;
-        if cmsg_length < size_of::<libc::cmsghdr>() || cmsg_length > control.len() - offset {
-            break;
-        }
+/// Extracts the software receive timestamp (`SCM_TIMESTAMPING`, `ts[0]`) using POSIX `CMSG_*`
+/// macros so alignment and header sizing always match the platform ABI.
+fn software_receive_timestamp(message: &libc::msghdr) -> Option<NonZeroU64> {
+    let min_length = unsafe { libc::CMSG_LEN(size_of::<[libc::timespec; 3]>() as libc::c_uint) };
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(message) };
+    while !cmsg.is_null() {
+        let header = unsafe { *cmsg };
         if header.cmsg_level == libc::SOL_SOCKET
             && header.cmsg_type == libc::SCM_TIMESTAMPING
-            && cmsg_length >= header_length + size_of::<[libc::timespec; 3]>()
+            && header.cmsg_len >= min_length as usize
         {
-            let timestamps = unsafe {
-                ptr::read_unaligned(
-                    control
-                        .as_ptr()
-                        .add(offset + header_length)
-                        .cast::<[libc::timespec; 3]>(),
-                )
-            };
+            let timestamps =
+                unsafe { ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<[libc::timespec; 3]>()) };
             let seconds = i128::from(timestamps[0].tv_sec);
             let nanoseconds = i128::from(timestamps[0].tv_nsec);
             let total_nanoseconds = seconds
-                .checked_mul(1_000_000_000)
+                .checked_mul(i128::from(NANOSECONDS_PER_SECOND))
                 .and_then(|value| value.checked_add(nanoseconds));
             if let Some(total_nanoseconds) = total_nanoseconds
                 && let Ok(total_nanoseconds) = u64::try_from(total_nanoseconds)
@@ -218,14 +218,9 @@ fn software_receive_timestamp(control: &[u8]) -> Option<NonZeroU64> {
                 return Some(total_nanoseconds);
             }
         }
-        offset += align_up(cmsg_length);
+        cmsg = unsafe { libc::CMSG_NXTHDR(message, cmsg) };
     }
     None
-}
-
-fn align_up(length: usize) -> usize {
-    let alignment = size_of::<usize>();
-    (length + alignment - 1) & !(alignment - 1)
 }
 
 fn enable_software_receive_timestamps(stream: &TcpStream) -> io::Result<()> {
@@ -268,9 +263,8 @@ mod tests {
         let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
         let client = client.expect("connecting is expected to not fail");
         let (mut server, _) = accepted.expect("the listener is expected to accept");
-        let times = Arc::new(TransportTimes::default());
-        let mut stream = TimestampedTcpStream::new(client, Arc::clone(&times))
-            .expect("Linux enables software receive timestamps");
+        let mut stream =
+            TimestampedTcpStream::new(client).expect("Linux enables software receive timestamps");
         // Allow Linux's asynchronous CONFIG_JUMP_LABEL static key for RX software timestamping to
         // flip on before sending the loopback packet.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -286,8 +280,8 @@ mod tests {
             .await
             .expect("reading is expected to not fail");
 
-        let (kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds) = times.latest();
-        assert!(kernel_receive_time_nanoseconds < user_space_receive_time_nanoseconds);
+        let times = stream.last_read();
+        assert!(times.kernel_receive_time_nanoseconds < times.user_space_receive_time_nanoseconds);
     }
 
     #[tokio::test]
@@ -301,8 +295,8 @@ mod tests {
         let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
         let client = client.expect("connecting is expected to not fail");
         let _accepted = accepted.expect("the listener is expected to accept");
-        let mut stream = TimestampedTcpStream::new(client, Arc::new(TransportTimes::default()))
-            .expect("Linux enables software receive timestamps");
+        let mut stream =
+            TimestampedTcpStream::new(client).expect("Linux enables software receive timestamps");
         let mut buffer = [];
         let mut read_buf = ReadBuf::new(&mut buffer);
 
