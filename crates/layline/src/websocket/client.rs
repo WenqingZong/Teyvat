@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 use tracing::info;
 
-use super::transport::{ReadTimestamps, TimestampedTcpStream};
+use super::transport::{ReadTimestamps, TimestampedTcpStream, enable_busy_poll};
 
 /// A WebSocket URL and the URL to use in logs. They differ only when the real URL contains a
 /// credential, such as a Binance listenKey.
@@ -94,6 +94,8 @@ pub struct TungsteniteClient {
     /// The provider's background runtime. Hostnames are resolved there so the blocking DNS lookup
     /// and its thread stay off the pinned exchange worker thread.
     background_runtime: Handle,
+    /// Optional Linux `SO_BUSY_POLL` budget (microseconds), enabled for pinned exchange workers.
+    busy_poll_microseconds: Option<u32>,
 }
 
 impl TungsteniteClient {
@@ -101,7 +103,13 @@ impl TungsteniteClient {
         Self {
             connection: None,
             background_runtime,
+            busy_poll_microseconds: None,
         }
+    }
+
+    pub fn with_busy_poll(mut self, microseconds: u32) -> Self {
+        self.busy_poll_microseconds = Some(microseconds);
+        self
     }
 
     fn connection(&mut self) -> Result<&mut WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>> {
@@ -156,6 +164,9 @@ impl WebSocketClient for TungsteniteClient {
         tcp_stream
             .set_nodelay(true)
             .with_context(|| format!("failed to enable TCP_NODELAY on {log_url}"))?;
+        if let Some(microseconds) = self.busy_poll_microseconds {
+            enable_busy_poll(&tcp_stream, microseconds);
+        }
         let transport = TimestampedTcpStream::new(tcp_stream)
             .with_context(|| format!("failed to enable kernel receive timestamps on {log_url}"))?;
         // None selects tungstenite's default WebSocketConfig; this connection has no custom limits.

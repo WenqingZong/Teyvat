@@ -32,6 +32,10 @@ pub(crate) struct EndpointState<Client> {
     pub(crate) topics_by_key: TopicsByKey,
     /// Set while the venue may lack some of `topics_by_key`: after a lost connection or failed request.
     pub(crate) restore_plan: Option<RestorePlan>,
+    /// True while a background task is performing TCP/TLS/WS reconnect for this shard.
+    pub(crate) restoring: bool,
+    /// In-flight non-blocking `SUBSCRIBE` sent after a background reconnect: `(request_id, deadline)`.
+    pub(crate) pending_restore_request: Option<(u64, Instant)>,
     /// When the last outbound control frame was sent on this shard, for per-connection pacing.
     pub(crate) last_request_sent_at: Option<Instant>,
 }
@@ -75,8 +79,14 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
             connection: WebSocketConnection::new(client, heartbeat),
             topics_by_key: HashMap::new(),
             restore_plan: None,
+            restoring: false,
+            pending_restore_request: None,
             last_request_sent_at: None,
         }
+    }
+
+    pub(crate) fn new_client(&mut self, endpoint: Endpoint) -> Client {
+        (self.create_websocket)(endpoint)
     }
 
     pub(crate) fn any_sharded(&self) -> bool {
@@ -137,12 +147,40 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
         self.endpoints
             .iter()
             .flat_map(|shards| shards.iter())
+            .filter(|state| !state.restoring && state.pending_restore_request.is_none())
             .filter_map(|state| {
                 state
                     .restore_plan
                     .map(|restore_plan| restore_plan.scheduled_at)
             })
             .min()
+    }
+
+    pub(crate) fn next_restore_timeout(&self) -> Option<Instant> {
+        self.endpoints
+            .iter()
+            .flat_map(|shards| shards.iter())
+            .filter_map(|state| state.pending_restore_request.map(|(_, deadline)| deadline))
+            .min()
+    }
+
+    pub(crate) fn expired_restore_requests(&self, now: Instant) -> Vec<(Endpoint, usize)> {
+        self.endpoints
+            .iter()
+            .enumerate()
+            .flat_map(|(endpoint_index, shards)| {
+                let endpoint = Endpoint::from_index(endpoint_index);
+                shards
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, state)| {
+                        state
+                            .pending_restore_request
+                            .is_some_and(|(_, deadline)| deadline <= now)
+                    })
+                    .map(move |(shard_index, _)| (endpoint, shard_index))
+            })
+            .collect()
     }
 
     pub(crate) fn due_shards(&self, now: Instant) -> Vec<(Endpoint, usize)> {
@@ -155,9 +193,11 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
                     .iter()
                     .enumerate()
                     .filter(move |(_, state)| {
-                        state
-                            .restore_plan
-                            .is_some_and(|restore_plan| restore_plan.scheduled_at <= now)
+                        !state.restoring
+                            && state.pending_restore_request.is_none()
+                            && state
+                                .restore_plan
+                                .is_some_and(|restore_plan| restore_plan.scheduled_at <= now)
                     })
                     .map(move |(shard_index, _)| (endpoint, shard_index))
             })
@@ -266,7 +306,10 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     }
 
     pub(crate) fn clear_restore(&mut self, endpoint: Endpoint, shard_index: usize) {
-        self.shard_mut(endpoint, shard_index).restore_plan = None;
+        let state = self.shard_mut(endpoint, shard_index);
+        state.restore_plan = None;
+        state.restoring = false;
+        state.pending_restore_request = None;
     }
 
     pub(crate) fn restore_failures(&self, endpoint: Endpoint, shard_index: usize) -> u32 {
@@ -318,6 +361,8 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
             for state in shards.iter_mut() {
                 state.topics_by_key.clear();
                 state.restore_plan = None;
+                state.restoring = false;
+                state.pending_restore_request = None;
                 if state.connection.is_connected() {
                     state.connection.close().await;
                 }

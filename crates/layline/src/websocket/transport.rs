@@ -260,6 +260,30 @@ fn enable_software_receive_timestamps(stream: &TcpStream) -> IoResult<()> {
     }
 }
 
+/// Best-effort Linux `SO_BUSY_POLL`: tells the kernel to poll the NIC RX queue for up to
+/// `microseconds` before parking a pinned worker in `epoll_wait`. Warns and continues if the host
+/// lacks kernel support or privileges.
+#[cfg(target_os = "linux")]
+pub(crate) fn enable_busy_poll(stream: &TcpStream, microseconds: u32) {
+    let value = microseconds as libc::c_int;
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BUSY_POLL,
+            (&value as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        warn!("failed to enable SO_BUSY_POLL={microseconds}µs (continuing without it): {error}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn enable_busy_poll(_stream: &TcpStream, _microseconds: u32) {}
+
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;

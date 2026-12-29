@@ -12,6 +12,9 @@ use layline::affinity::CoreId;
 use layline::types::{Exchange, StrategyName, Topic};
 use layline::websocket::TungsteniteClient;
 
+/// Linux `SO_BUSY_POLL` budget applied to market data sockets on pinned exchange workers.
+const SOCKET_BUSY_POLL_MICROSECONDS: u32 = 50;
+
 /// Routes each topic to the worker of its exchange. A worker starts with its first topic and stops with its last.
 pub(crate) struct ExchangeRouter {
     root_directory: PathBuf,
@@ -117,12 +120,20 @@ fn spawn_exchange_worker(
     match exchange {
         Exchange::Binance => {
             let context = context.clone();
+            let busy_poll = pinned_cpu.is_some();
             spawn_worker(root_directory, demo, pinned_cpu, move || {
                 let background_runtime = context.background_runtime.clone();
                 let ws_runtime = context.background_runtime;
                 BinanceConnector::new(
                     demo,
-                    move |_| TungsteniteClient::with_background_runtime(ws_runtime.clone()),
+                    move |_| {
+                        let client = TungsteniteClient::with_background_runtime(ws_runtime.clone());
+                        if busy_poll {
+                            client.with_busy_poll(SOCKET_BUSY_POLL_MICROSECONDS)
+                        } else {
+                            client
+                        }
+                    },
                     context.gnosis_client,
                     context.notifier,
                     RealClock,

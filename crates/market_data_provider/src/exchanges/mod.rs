@@ -135,8 +135,14 @@ pub(crate) trait ExchangeConnector {
     async fn unsubscribe(&mut self, topics: &HashSet<Topic>) -> Result<()>;
 
     /// Must be cancel-safe: the worker races it against subscription commands.
-    // TODO: provisional shape; its design still needs a detailed discussion.
     async fn next_event(&mut self) -> MarketData;
+
+    /// Returns an already-buffered event without awaiting I/O, letting the worker drain a full
+    /// batch (such as every trade in one SBE frame) straight to shared memory before returning to
+    /// `select!`.
+    fn try_next_event(&mut self) -> Option<MarketData> {
+        None
+    }
 
     /// Called once before the worker stops, to close venue connections gracefully.
     async fn disconnect(&mut self);

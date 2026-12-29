@@ -8,10 +8,8 @@ use anyhow::{Result, bail};
 use strum::EnumCount;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::select;
-use tokio::spawn;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
-use tokio::task::yield_now;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
@@ -68,18 +66,12 @@ pub(super) fn failed_reply(topics: &HashSet<Topic>, reason: &str) -> WorkerReply
 }
 
 const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
-/// A pinned worker must not park its runtime: the I/O driver is polled after every yielded task,
-/// so an always-ready task keeps the worker's socket reads off the idle-CPU wake path.
+/// Maximum consecutive already-buffered events drained directly to shared memory before returning
+/// to `select!`, bounding latency for both SBE multi-trade bursts and incoming `SetTopics` commands.
+const MAX_EVENTS_PER_BATCH: usize = 32;
+/// Pinned workers keep `event_interval = 1` so the Tokio I/O driver polls the kernel (`SO_BUSY_POLL`)
+/// on every loop tick without an artificial user-space `yield_now` spin task.
 const BUSY_POLL_EVENT_INTERVAL: u32 = 1;
-
-/// Keeps a pinned worker's current-thread runtime from parking. The task is always ready, so the
-/// runtime continuously polls its I/O driver and the worker thread stays at 100% CPU while the
-/// worker exists.
-async fn keep_worker_awake() {
-    loop {
-        yield_now().await;
-    }
-}
 
 /// Thread-safe entry point to one exchange worker; dropping it stops the worker.
 pub(crate) struct WorkerHandle {
@@ -152,9 +144,6 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
                 pin_current_thread(cpu).expect("the affinity config was validated at startup");
             }
             runtime.block_on(async {
-                if busy_poll {
-                    spawn(keep_worker_awake());
-                }
                 run_worker(root_directory, new_connector, receiver).await;
             });
             info!("{} worker stopped", Connector::EXCHANGE);
@@ -216,7 +205,15 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                         break;
                     }
                 }
-                data = self.connector.next_event() => self.publish(&data),
+                data = self.connector.next_event() => {
+                    self.publish(&data);
+                    for _ in 1..MAX_EVENTS_PER_BATCH {
+                        let Some(next) = self.connector.try_next_event() else {
+                            break;
+                        };
+                        self.publish(&next);
+                    }
+                }
             }
         }
         // Close the command channel before `disconnect().await` so `has_stopped()` becomes true

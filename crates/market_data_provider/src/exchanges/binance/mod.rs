@@ -43,7 +43,7 @@ use layline::types::{
 };
 use layline::websocket::{
     Header, Heartbeat, Keepalive, ReceivedMessage, TungsteniteClient, WebSocketClient,
-    WebSocketTarget,
+    WebSocketConnection, WebSocketTarget,
 };
 use message::{
     Request, Response, TextFrame, classify_text_frame, depth_event_to_order_book,
@@ -72,6 +72,9 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// Periodic background snapshot reconciliation interval per synced spot book (staggered, 1 in flight).
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(600);
 const MAX_RECONCILE_BUFFER: usize = 1024;
+/// Maximum consecutive frames drained from the last-active endpoint before fairly polling every
+/// other endpoint, snapshot channel, reconnect channel, and timer.
+const MAX_PREFERRED_STREAK: usize = 16;
 const SUBSCRIBE: &str = "SUBSCRIBE";
 const UNSUBSCRIBE: &str = "UNSUBSCRIBE";
 
@@ -88,6 +91,11 @@ enum SnapshotKind {
 }
 
 type SnapshotResult = (Instrument, u64, SnapshotKind, OrderBookSnapshot);
+type ReconnectResult<WebSocket> = (
+    BinanceEndpoint,
+    usize,
+    Result<WebSocketConnection<WebSocket>>,
+);
 
 pub(crate) struct BinanceConnector<
     WebSocket = TungsteniteClient,
@@ -110,12 +118,15 @@ pub(crate) struct BinanceConnector<
     snapshot_source: SnapshotsSource,
     snapshot_sender: UnboundedSender<SnapshotResult>,
     snapshot_results: UnboundedReceiver<SnapshotResult>,
+    reconnect_sender: UnboundedSender<ReconnectResult<WebSocket>>,
+    reconnect_results: UnboundedReceiver<ReconnectResult<WebSocket>>,
     spot_books: HashMap<Instrument, SpotBook>,
     /// At most one spot book reconciles against a background REST snapshot at a time.
     reconciling_instrument: Option<Instrument>,
-    /// The `(endpoint, shard)` that last produced a frame, tried first on bursts.
+    /// The `(endpoint, shard)` that last produced a frame, tried first on bursts up to `MAX_PREFERRED_STREAK`.
     preferred_endpoint: Option<(BinanceEndpoint, usize)>,
-    /// Non-hot work (depth snapshots and phone alerts) runs here, off the pinned exchange worker.
+    preferred_streak: usize,
+    /// Non-hot work (depth snapshots, background reconnects, and phone alerts) runs here.
     background_runtime: Handle,
 }
 
@@ -178,7 +189,7 @@ impl Drop for SpotBook {
 impl<WebSocket, KeySource, Alerter, TimeSource, SnapshotsSource> ExchangeConnector
     for BinanceConnector<WebSocket, KeySource, Alerter, TimeSource, SnapshotsSource>
 where
-    WebSocket: WebSocketClient,
+    WebSocket: WebSocketClient + 'static,
     KeySource: GnosisSource,
     Alerter: SendAlert + Clone + Send + 'static,
     TimeSource: Clock,
@@ -235,26 +246,33 @@ where
         first_error_option.map_or(Ok(()), Err)
     }
 
+    fn try_next_event(&mut self) -> Option<MarketData> {
+        self.pending.pop_front()
+    }
+
     async fn next_event(&mut self) -> MarketData {
         loop {
             if let Some(market_data) = self.pending.pop_front() {
                 return market_data;
             }
             let now = Instant::now();
+            self.expire_restore_requests(now).await;
             if self
                 .endpoint_set
                 .next_restore_at()
                 .is_some_and(|scheduled_at| scheduled_at <= now)
             {
                 self.restore_due_endpoints().await;
-                continue;
             }
             self.maybe_start_reconciliation(now);
             if self.try_handle_preferred().await {
                 continue;
             }
             let next_wakeup = min_instant(
-                self.endpoint_set.next_restore_at(),
+                min_instant(
+                    self.endpoint_set.next_restore_at(),
+                    self.endpoint_set.next_restore_timeout(),
+                ),
                 self.next_reconcile_at(),
             );
             let (endpoint, shard_index, message_result) = if !self.endpoint_set.any_sharded() {
@@ -269,6 +287,12 @@ where
                     snapshot_option = self.snapshot_results.recv() => {
                         if let Some((instrument, generation, kind, snapshot)) = snapshot_option {
                             self.handle_snapshot_result(instrument, generation, kind, snapshot);
+                        }
+                        continue;
+                    }
+                    reconnect_option = self.reconnect_results.recv() => {
+                        if let Some((endpoint, shard_index, connect_result)) = reconnect_option {
+                            self.handle_reconnect_result(endpoint, shard_index, connect_result).await;
                         }
                         continue;
                     }
@@ -288,8 +312,15 @@ where
                     else => pending().await,
                 }
             } else {
+                enum ShardedEvent<WebSocket> {
+                    Frame(BinanceEndpoint, usize, Result<ReceivedMessage>),
+                    Snapshot(Option<SnapshotResult>),
+                    Reconnect(Option<ReconnectResult<WebSocket>>),
+                    Timer,
+                }
+
                 let clock = &self.clock;
-                let sharded_outcome = {
+                let sharded_event = {
                     let mut shard_futures = Vec::new();
                     for (endpoint, shard_index, state) in self.endpoint_set.all_shards_mut() {
                         if state.connection.is_connected() {
@@ -302,24 +333,42 @@ where
                     let has_shards = !shard_futures.is_empty();
                     select! {
                         snapshot_option = self.snapshot_results.recv() => {
-                            Err(snapshot_option)
+                            ShardedEvent::Snapshot(snapshot_option)
                         }
-                        (result, _, _) = select_all(shard_futures), if has_shards => Ok(result),
-                        Some(()) = OptionFuture::from(next_wakeup.map(sleep_until)) => Err(None),
+                        reconnect_option = self.reconnect_results.recv() => {
+                            ShardedEvent::Reconnect(reconnect_option)
+                        }
+                        ((endpoint, shard_index, message_result), _, _) = select_all(shard_futures), if has_shards => {
+                            ShardedEvent::Frame(endpoint, shard_index, message_result)
+                        }
+                        Some(()) = OptionFuture::from(next_wakeup.map(sleep_until)) => {
+                            ShardedEvent::Timer
+                        }
                         else => pending().await,
                     }
                 };
-                match sharded_outcome {
-                    Ok(frame) => frame,
-                    Err(snapshot_option) => {
+                match sharded_event {
+                    ShardedEvent::Frame(endpoint, shard_index, message_result) => {
+                        (endpoint, shard_index, message_result)
+                    }
+                    ShardedEvent::Snapshot(snapshot_option) => {
                         if let Some((instrument, generation, kind, snapshot)) = snapshot_option {
                             self.handle_snapshot_result(instrument, generation, kind, snapshot);
                         }
                         continue;
                     }
+                    ShardedEvent::Reconnect(reconnect_option) => {
+                        if let Some((endpoint, shard_index, connect_result)) = reconnect_option {
+                            self.handle_reconnect_result(endpoint, shard_index, connect_result)
+                                .await;
+                        }
+                        continue;
+                    }
+                    ShardedEvent::Timer => continue,
                 }
             };
             self.preferred_endpoint = Some((endpoint, shard_index));
+            self.preferred_streak = 1;
             self.handle_received(endpoint, shard_index, message_result)
                 .await;
         }
@@ -333,7 +382,7 @@ where
 impl<WebSocket, KeySource, Alerter, TimeSource, SnapshotsSource>
     BinanceConnector<WebSocket, KeySource, Alerter, TimeSource, SnapshotsSource>
 where
-    WebSocket: WebSocketClient,
+    WebSocket: WebSocketClient + 'static,
     KeySource: GnosisSource,
     Alerter: SendAlert + Clone + Send + 'static,
     TimeSource: Clock,
@@ -351,6 +400,7 @@ where
         info!("BinanceConnector::new is called, demo: {demo}");
         let endpoints = EndpointSet::new(create_websocket, HEARTBEAT);
         let (snapshot_sender, snapshot_results) = unbounded_channel();
+        let (reconnect_sender, reconnect_results) = unbounded_channel();
         Self {
             demo,
             key_source,
@@ -363,9 +413,12 @@ where
             snapshot_source,
             snapshot_sender,
             snapshot_results,
+            reconnect_sender,
+            reconnect_results,
             spot_books: HashMap::new(),
             reconciling_instrument: None,
             preferred_endpoint: None,
+            preferred_streak: 0,
             background_runtime,
         }
     }
@@ -713,6 +766,8 @@ where
 
     async fn fail(&mut self, endpoint: BinanceEndpoint, shard_index: usize) {
         let state = self.shard_mut(endpoint, shard_index);
+        state.restoring = false;
+        state.pending_restore_request = None;
         if state.connection.is_connected() {
             state.connection.close().await;
         }
@@ -737,66 +792,136 @@ where
             .schedule_immediate_restore(endpoint, shard_index);
     }
 
+    /// Launches non-blocking background TCP/TLS/WS reconnects on `background_runtime` so a slow
+    /// or hung endpoint never stalls live market data on other endpoints.
     async fn restore_due_endpoints(&mut self) {
         let due = self.endpoint_set.due_shards(Instant::now());
         for (endpoint, shard_index) in due {
-            let names: Vec<String> = self
+            if self
                 .endpoint_set
                 .shard(endpoint, shard_index)
                 .topics_by_key
-                .keys()
-                .cloned()
-                .collect();
-            if names.is_empty() {
+                .is_empty()
+            {
                 self.endpoint_set.clear_restore(endpoint, shard_index);
                 continue;
             }
-            match self
-                .connect_and_request(endpoint, shard_index, SUBSCRIBE, &names)
-                .await
-            {
-                Ok(()) => {
-                    let stream_count = names.len();
-                    info!("restored {endpoint} with {stream_count} streams");
-                    self.endpoint_set.clear_restore(endpoint, shard_index);
-                    if endpoint == BinanceEndpoint::SpotSbe {
-                        self.resync_spot_books();
-                    }
-                }
-                Err(error) => {
-                    self.fail(endpoint, shard_index).await;
-                    let failures = self.endpoint_set.restore_failures(endpoint, shard_index);
-                    let next_retry_delay = retry_delay(failures);
-                    error!(
-                        "failed to restore {endpoint} ({failures} in a row): {error:#}; retrying in {next_retry_delay:?}"
-                    );
-                    if let Some((title, body)) = repeated_failure_alert(
-                        &format!("Restore Binance {endpoint}"),
-                        failures,
-                        &format!("{error:#}"),
-                    ) {
-                        self.alert.send_alert(&title, &body).await;
-                    }
-                }
-            }
+            let header_option = match endpoint {
+                BinanceEndpoint::SpotSbe => Some(Header {
+                    name: API_KEY_HEADER,
+                    value: self.sbe_api_key().await,
+                }),
+                BinanceEndpoint::SpotJson
+                | BinanceEndpoint::FuturesPublic
+                | BinanceEndpoint::FuturesMarket => None,
+            };
+            self.shard_mut(endpoint, shard_index).restoring = true;
+            let client = self.endpoint_set.new_client(endpoint);
+            let url = endpoint.url(self.demo);
+            let sender = self.reconnect_sender.clone();
+            self.background_runtime.spawn(async move {
+                let mut connection = WebSocketConnection::new(client, HEARTBEAT);
+                let connect_result = connection
+                    .connect(&WebSocketTarget::new(url), header_option)
+                    .await;
+                let _ = sender.send((endpoint, shard_index, connect_result.map(|()| connection)));
+            });
         }
     }
 
-    async fn connect_and_request(
+    async fn handle_reconnect_result(
         &mut self,
         endpoint: BinanceEndpoint,
         shard_index: usize,
-        method: &str,
-        names: &[String],
-    ) -> Result<()> {
-        if !self
-            .shard_mut(endpoint, shard_index)
-            .connection
-            .is_connected()
-        {
-            self.connect(endpoint, shard_index).await?;
+        connect_result: Result<WebSocketConnection<WebSocket>>,
+    ) {
+        if shard_index >= self.endpoint_set.shards(endpoint).len() {
+            return;
         }
-        self.request(endpoint, shard_index, method, names).await
+        self.shard_mut(endpoint, shard_index).restoring = false;
+        let names: Vec<String> = self
+            .endpoint_set
+            .shard(endpoint, shard_index)
+            .topics_by_key
+            .keys()
+            .cloned()
+            .collect();
+        if names.is_empty() {
+            self.endpoint_set.clear_restore(endpoint, shard_index);
+            return;
+        }
+        let new_connection = match connect_result {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.record_restore_failure(endpoint, shard_index, &error)
+                    .await;
+                return;
+            }
+        };
+        let state = self.shard_mut(endpoint, shard_index);
+        state.connection = new_connection;
+        state.last_request_sent_at = None;
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        let request = Request {
+            method: SUBSCRIBE,
+            params: &names,
+            id,
+        };
+        let text = match serde_json::to_string(&request) {
+            Ok(text) => text,
+            Err(error) => {
+                self.record_restore_failure(endpoint, shard_index, &error.into())
+                    .await;
+                return;
+            }
+        };
+        let pretty = to_pretty_json(&request);
+        info!("sending to {endpoint}:\n{pretty}");
+        let state = self.shard_mut(endpoint, shard_index);
+        state.last_request_sent_at = Some(Instant::now());
+        if let Err(error) = state.connection.send_text(text).await {
+            self.record_restore_failure(endpoint, shard_index, &error)
+                .await;
+            return;
+        }
+        self.shard_mut(endpoint, shard_index)
+            .pending_restore_request = Some((id, Instant::now() + RESPONSE_TIMEOUT));
+    }
+
+    async fn expire_restore_requests(&mut self, now: Instant) {
+        let expired = self.endpoint_set.expired_restore_requests(now);
+        for (endpoint, shard_index) in expired {
+            self.shard_mut(endpoint, shard_index)
+                .pending_restore_request = None;
+            let error = anyhow!("no answer to {SUBSCRIBE} within {RESPONSE_TIMEOUT:?}");
+            self.record_restore_failure(endpoint, shard_index, &error)
+                .await;
+        }
+    }
+
+    async fn record_restore_failure(
+        &mut self,
+        endpoint: BinanceEndpoint,
+        shard_index: usize,
+        error: &Error,
+    ) {
+        self.fail(endpoint, shard_index).await;
+        let failures = self.endpoint_set.restore_failures(endpoint, shard_index);
+        let next_retry_delay = retry_delay(failures);
+        error!(
+            "failed to restore {endpoint} ({failures} in a row): {error:#}; retrying in {next_retry_delay:?}"
+        );
+        if let Some((title, body)) = repeated_failure_alert(
+            &format!("Restore Binance {endpoint}"),
+            failures,
+            &format!("{error:#}"),
+        ) {
+            let alert = self.alert.clone();
+            self.background_runtime.spawn(async move {
+                alert.send_alert(&title, &body).await;
+            });
+        }
     }
 
     async fn connect(&mut self, endpoint: BinanceEndpoint, shard_index: usize) -> Result<()> {
@@ -917,6 +1042,10 @@ where
     }
 
     async fn try_handle_preferred(&mut self) -> bool {
+        if self.preferred_streak >= MAX_PREFERRED_STREAK {
+            self.preferred_streak = 0;
+            return false;
+        }
         let Some((endpoint, shard_index)) = self.preferred_endpoint else {
             return false;
         };
@@ -936,6 +1065,7 @@ where
                 () = ready(()) => return false,
             }
         };
+        self.preferred_streak += 1;
         self.handle_received(endpoint, shard_index, message_result)
             .await;
         true
@@ -949,7 +1079,36 @@ where
     ) {
         match message_result {
             Ok(received) => match self.handle_frame(endpoint, received) {
-                FrameOutcome::Response(response) => log_stray_response(endpoint, &response),
+                FrameOutcome::Response(response) => {
+                    let matches_restore = self
+                        .shard_mut(endpoint, shard_index)
+                        .pending_restore_request
+                        .is_some_and(|(id, _)| response.id == Some(id));
+                    if !matches_restore {
+                        log_stray_response(endpoint, &response);
+                        return;
+                    }
+                    self.shard_mut(endpoint, shard_index)
+                        .pending_restore_request = None;
+                    match response.error {
+                        None => {
+                            let stream_count = self
+                                .endpoint_set
+                                .shard(endpoint, shard_index)
+                                .topics_by_key
+                                .len();
+                            info!("restored {endpoint} with {stream_count} streams");
+                            self.endpoint_set.clear_restore(endpoint, shard_index);
+                            if endpoint == BinanceEndpoint::SpotSbe {
+                                self.resync_spot_books();
+                            }
+                        }
+                        Some(error) => {
+                            self.record_restore_failure(endpoint, shard_index, &anyhow!("{error}"))
+                                .await;
+                        }
+                    }
+                }
                 FrameOutcome::Reconnect => {
                     self.shard_mut(endpoint, shard_index)
                         .connection
@@ -959,7 +1118,19 @@ where
                 }
                 FrameOutcome::None => {}
             },
-            Err(error) => self.lost(endpoint, shard_index, &error),
+            Err(error) => {
+                if self
+                    .shard_mut(endpoint, shard_index)
+                    .pending_restore_request
+                    .take()
+                    .is_some()
+                {
+                    self.record_restore_failure(endpoint, shard_index, &error)
+                        .await;
+                } else {
+                    self.lost(endpoint, shard_index, &error);
+                }
+            }
         }
     }
 
@@ -2696,5 +2867,60 @@ mod tests {
             assert!(order_book.exchange_time_nanoseconds.is_some());
             connector.disconnect().await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnecting_endpoint_does_not_block_live_endpoints() {
+        let mut fixture = BinanceFixture::new(false);
+        let spot_kline = topic(Currency::Btc, UnderlyingType::Spot, MarketDataType::Kline);
+        fixture.subscribe(&[spot_kline, perpetual_bbo()]).await;
+        let spot_json = fixture.expect_connection(BinanceEndpoint::SpotJson, None);
+        let futures = fixture.expect_futures();
+
+        // Break SpotJson and make its reconnect hang/refuse while FuturesPublic sends a live BBO.
+        fixture
+            .venue(BinanceEndpoint::SpotJson)
+            .refuse_connections();
+        spot_json.break_read();
+        futures.send(book_ticker("btcusdt@bookTicker", 42));
+
+        let produced = fixture.run_for(MILLISECOND).await;
+        assert_eq!(vec![perpetual_bbo()], topics_of(&produced));
+        assert_eq!(42, expect_bbo(&produced[0]).sequence);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_preferred_streak_prevents_starving_other_endpoints() {
+        let mut fixture = BinanceFixture::new(false);
+        fixture.subscribe(&[spot_bbo(), perpetual_bbo()]).await;
+        let spot = fixture.expect_spot();
+        let futures = fixture.expect_futures();
+
+        // Flood FuturesPublic with more than MAX_PREFERRED_STREAK frames alongside one SpotSbe frame.
+        let flood_count = (MAX_PREFERRED_STREAK + 4) as u64;
+        for sequence in 1..=flood_count {
+            futures.send(book_ticker("btcusdt@bookTicker", sequence));
+        }
+        spot.send(Message::binary(encode_best_bid_ask(
+            "BTCUSDT",
+            1_792_881_786_559_123,
+            999,
+        )));
+
+        let mut saw_spot_index = None;
+        for step in 0..=flood_count {
+            let event = fixture.connector.next_event().await;
+            if event.topic() == spot_bbo() {
+                saw_spot_index = Some(step as usize);
+                break;
+            }
+        }
+        let saw_spot_index =
+            saw_spot_index.expect("SpotSbe must not be starved by a futures flood");
+        let max_wait = MAX_PREFERRED_STREAK + 1;
+        assert!(
+            saw_spot_index <= max_wait,
+            "SpotSbe waited {saw_spot_index} frames (limit {max_wait})"
+        );
     }
 }
