@@ -8,6 +8,7 @@ use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::num::NonZeroU64;
 
 use anyhow::{Context, Result, anyhow};
+use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
@@ -62,11 +63,53 @@ pub(super) struct DepthEventData {
     transaction_time_milliseconds: NonZeroU64,
     #[serde(rename = "u")]
     last_update_id: u64,
-    /// Each level as `[price, quantity]`, as Binance sends it.
     #[serde(rename = "b")]
-    bids: Vec<(FixedDecimal, FixedDecimal)>,
+    bids: TopLevels,
     #[serde(rename = "a")]
-    asks: Vec<(FixedDecimal, FixedDecimal)>,
+    asks: TopLevels,
+}
+
+/// Deserializes up to `ORDER_BOOK_DEPTH` `[price, quantity]` pairs directly onto the stack and
+/// drains any trailing levels without heap allocation.
+struct TopLevels {
+    levels: [PriceLevel; ORDER_BOOK_DEPTH as usize],
+    count: u8,
+}
+
+impl<'de> Deserialize<'de> for TopLevels {
+    fn deserialize<DeserializerType: Deserializer<'de>>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error> {
+        struct TopLevelsVisitor;
+
+        impl<'de> Visitor<'de> for TopLevelsVisitor {
+            type Value = TopLevels;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> FormatResult {
+                formatter.write_str("an array of [price, quantity] levels")
+            }
+
+            fn visit_seq<Sequence: SeqAccess<'de>>(
+                self,
+                mut sequence: Sequence,
+            ) -> Result<Self::Value, Sequence::Error> {
+                let mut levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
+                let mut count: usize = 0;
+                while let Some(pair) = sequence.next_element::<(FixedDecimal, FixedDecimal)>()? {
+                    if count < levels.len() {
+                        levels[count] = PriceLevel::from(pair);
+                        count += 1;
+                    }
+                }
+                Ok(TopLevels {
+                    levels,
+                    count: count as u8,
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(TopLevelsVisitor)
+    }
 }
 
 /// A k line event's payload. Only completed bars are published; the bar still forming is ignored.
@@ -193,27 +236,29 @@ pub(super) fn classify_text_frame(text: &str) -> Result<TextFrame<'_>> {
     if text.starts_with(SERVER_SHUTDOWN_PREFIX) {
         return Ok(TextFrame::ServerShutdown);
     }
-    if let Some(stream) = compact_stream(text)
-        && is_partial_depth_stream(stream)
-    {
-        return Ok(TextFrame::Depth {
-            stream: Cow::Borrowed(stream),
-            data: depth_event_data(text)?,
-        });
-    }
-    if let Some(stream) = compact_stream(text)
-        && is_kline_stream(stream)
-    {
-        return Ok(TextFrame::Kline {
-            stream: Cow::Borrowed(stream),
-            data: kline_event_data(text)?,
-        });
-    }
-    if let Some((stream, data)) = parse_compact_event(text) {
-        return Ok(TextFrame::Event {
-            stream: Cow::Borrowed(stream),
-            data,
-        });
+    if let Some(stream) = compact_stream(text) {
+        if is_partial_depth_stream(stream) {
+            let data = match parse_compact_depth(text) {
+                Some(parsed) => parsed,
+                None => depth_event_data(text)?,
+            };
+            return Ok(TextFrame::Depth {
+                stream: Cow::Borrowed(stream),
+                data,
+            });
+        }
+        if is_kline_stream(stream) {
+            return Ok(TextFrame::Kline {
+                stream: Cow::Borrowed(stream),
+                data: kline_event_data(text)?,
+            });
+        }
+        if let Some((_, data)) = parse_compact_event(text) {
+            return Ok(TextFrame::Event {
+                stream: Cow::Borrowed(stream),
+                data,
+            });
+        }
     }
     if let Some(id) = parse_compact_acknowledgement(text) {
         return Ok(TextFrame::Response(Response {
@@ -270,6 +315,66 @@ fn parse_compact_acknowledgement(text: &str) -> Option<u64> {
         .strip_suffix(COMPACT_ACKNOWLEDGEMENT_SUFFIX)?
         .parse()
         .ok()
+}
+
+/// Fast zero-allocation single-pass parser for compact `@depth10@100ms` JSON frames; returns `None`
+/// on any unexpected layout or missing required field so `classify_text_frame` falls back to serde.
+fn parse_compact_depth(text: &str) -> Option<DepthEventData> {
+    let mut cursor = Cursor { text, position: 0 };
+    cursor.expect(COMPACT_STREAM_PREFIX)?;
+    let stream = cursor.string()?;
+    if !is_partial_depth_stream(stream) {
+        return None;
+    }
+    cursor.expect(COMPACT_DATA_PREFIX)?;
+    let mut transaction_time_option: Option<NonZeroU64> = None;
+    let mut last_update_id_option: Option<u64> = None;
+    let mut bids_option: Option<TopLevels> = None;
+    let mut asks_option: Option<TopLevels> = None;
+    loop {
+        cursor.expect("\"")?;
+        let key = cursor.string()?;
+        cursor.expect(":")?;
+        match key {
+            "T" => {
+                let milliseconds: u64 = cursor.scalar()?.parse().ok()?;
+                transaction_time_option = Some(NonZeroU64::new(milliseconds)?);
+            }
+            "u" => {
+                last_update_id_option = Some(cursor.scalar()?.parse().ok()?);
+            }
+            "b" => {
+                bids_option = Some(cursor.top_levels()?);
+            }
+            "a" => {
+                asks_option = Some(cursor.top_levels()?);
+            }
+            _ => match cursor.peek()? {
+                b'"' => {
+                    cursor.position += 1;
+                    cursor.string()?;
+                }
+                b'{' | b'[' => return None,
+                _ => {
+                    cursor.scalar()?;
+                }
+            },
+        }
+        match cursor.peek()? {
+            b',' => cursor.position += 1,
+            _ => {
+                if cursor.rest() != COMPACT_SUFFIX {
+                    return None;
+                }
+                return Some(DepthEventData {
+                    transaction_time_milliseconds: transaction_time_option?,
+                    last_update_id: last_update_id_option?,
+                    bids: bids_option?,
+                    asks: asks_option?,
+                });
+            }
+        }
+    }
 }
 
 /// Reads `{"stream":"…","data":{…}}` with a flat `data` object and no whitespace, escapes or nesting,
@@ -343,6 +448,39 @@ impl<'a> Cursor<'a> {
             self.position += 1;
         }
         self.text.get(start..self.position)
+    }
+
+    /// Reads `[["price","qty"],…]` up to `ORDER_BOOK_DEPTH` levels onto the stack.
+    fn top_levels(&mut self) -> Option<TopLevels> {
+        self.expect("[")?;
+        let mut levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
+        let mut count: usize = 0;
+        if self.peek()? == b']' {
+            self.position += 1;
+            return Some(TopLevels { levels, count: 0 });
+        }
+        loop {
+            self.expect("[\"")?;
+            let price = FixedDecimal::from_str_exact(self.string()?).ok()?;
+            self.expect(",\"")?;
+            let size = FixedDecimal::from_str_exact(self.string()?).ok()?;
+            self.expect("]")?;
+            if count < levels.len() {
+                levels[count] = PriceLevel { price, size };
+                count += 1;
+            }
+            match self.peek()? {
+                b',' => self.position += 1,
+                b']' => {
+                    self.position += 1;
+                    return Some(TopLevels {
+                        levels,
+                        count: count as u8,
+                    });
+                }
+                _ => return None,
+            }
+        }
     }
 }
 
@@ -487,31 +625,16 @@ pub(super) fn depth_event_to_order_book(
     let exchange_time_nanoseconds = Some(milliseconds_to_nanoseconds(
         data.transaction_time_milliseconds.get(),
     ));
-    let (bid_levels, bid_count) = top_price_levels(&data.bids);
-    let (ask_levels, ask_count) = top_price_levels(&data.asks);
     OrderBook {
         instrument: topic.instrument,
         exchange_time_nanoseconds,
         latency_metric,
-        bid_levels,
-        ask_levels,
-        bid_count,
-        ask_count,
+        bid_levels: data.bids.levels,
+        ask_levels: data.asks.levels,
+        bid_count: data.bids.count,
+        ask_count: data.asks.count,
         sequence: data.last_update_id,
     }
-}
-
-/// The first `ORDER_BOOK_DEPTH` of a partial-depth event, which may be shorter on a thin book.
-fn top_price_levels(
-    levels: &[(FixedDecimal, FixedDecimal)],
-) -> ([PriceLevel; ORDER_BOOK_DEPTH as usize], u8) {
-    let mut output = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
-    let mut count = 0;
-    for (slot, level) in output.iter_mut().zip(levels) {
-        *slot = PriceLevel::from(*level);
-        count += 1;
-    }
-    (output, count)
 }
 
 fn required<Value>(value_option: Option<Value>, field: &str) -> Result<Value> {
@@ -852,6 +975,7 @@ mod tests {
 
     #[test]
     fn a_live_futures_depth_frame_parses_into_ten_levels() {
+        assert!(parse_compact_depth(LIVE_FUTURES_DEPTH).is_some());
         let order_book = parse_depth(LIVE_FUTURES_DEPTH);
         assert_eq!(10, order_book.bids().len());
         assert_eq!(10, order_book.asks().len());

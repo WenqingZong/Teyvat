@@ -371,6 +371,7 @@ fn nonzero(value: u64, field: &str) -> Result<NonZeroU64> {
 }
 
 /// Encodes `data` (with `write_time_nanoseconds` stamped) into `words`, returning the word count.
+#[inline]
 pub(super) fn encode_market_data(
     data: &MarketData,
     write_time_nanoseconds: NonZeroU64,
@@ -451,6 +452,7 @@ pub(super) fn encode_market_data(
 }
 
 /// Decodes a consistent snapshot of `words` (after seqlock verification) into [`MarketData`].
+#[inline]
 pub(super) fn decode_market_data(
     market_data_type: MarketDataType,
     instrument: Instrument,

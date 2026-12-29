@@ -16,6 +16,10 @@ use layline::backoff::exponential_backoff;
 use layline::types::Topic;
 use layline::websocket::{Heartbeat, WebSocketClient, WebSocketConnection};
 
+/// Maximum WebSocket connection shards per endpoint (`2 * 1024 = 2048` streams per endpoint),
+/// keeping hot-path polling 100% stack-allocated without `Box::pin` or `select_all`.
+pub(crate) const MAX_SHARDS_PER_ENDPOINT: usize = 2;
+
 /// A venue's websocket endpoint enum.
 pub(crate) trait EndpointId: Copy + Eq + Ord + Display {
     fn index(self) -> usize;
@@ -89,29 +93,22 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
         (self.create_websocket)(endpoint)
     }
 
+    #[cfg(test)]
     pub(crate) fn any_sharded(&self) -> bool {
         self.endpoints.iter().any(|shards| shards.len() > 1)
     }
 
-    /// Disjoint mutable borrows of shard 0 of every endpoint when `!self.any_sharded()`, allowing
-    /// a fixed zero-allocation `select!` in the common single-shard hot path.
-    pub(crate) fn primary_states_mut(&mut self) -> [&mut EndpointState<Client>; COUNT] {
-        self.endpoints.each_mut().map(|shards| &mut shards[0])
-    }
-
-    pub(crate) fn all_shards_mut(
+    /// Disjoint mutable borrows of up to two shards per endpoint for zero-allocation stack `select!`.
+    pub(crate) fn shards_pair_mut(
         &mut self,
-    ) -> impl Iterator<Item = (Endpoint, usize, &mut EndpointState<Client>)> {
-        self.endpoints
-            .iter_mut()
-            .enumerate()
-            .flat_map(|(endpoint_index, shards)| {
-                let endpoint = Endpoint::from_index(endpoint_index);
-                shards
-                    .iter_mut()
-                    .enumerate()
-                    .map(move |(shard_index, state)| (endpoint, shard_index, state))
-            })
+    ) -> [(
+        &mut EndpointState<Client>,
+        Option<&mut EndpointState<Client>>,
+    ); COUNT] {
+        self.endpoints.each_mut().map(|shards| {
+            let (first, rest) = shards.split_first_mut().expect("shard 0 always exists");
+            (first, rest.first_mut())
+        })
     }
 
     pub(crate) fn shards(&self, endpoint: Endpoint) -> &[EndpointState<Client>] {
@@ -130,10 +127,17 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
         &mut self.endpoints[endpoint.index()][shard_index]
     }
 
-    pub(crate) fn topics_for_key(&self, endpoint: Endpoint, key: &str) -> Option<&[Topic]> {
-        self.endpoints[endpoint.index()]
-            .iter()
-            .find_map(|shard| shard.topics_by_key.get(key).map(Vec::as_slice))
+    #[inline]
+    pub(crate) fn topics_for_shard_key(
+        &self,
+        endpoint: Endpoint,
+        shard_index: usize,
+        key: &str,
+    ) -> Option<&[Topic]> {
+        self.endpoints[endpoint.index()][shard_index]
+            .topics_by_key
+            .get(key)
+            .map(Vec::as_slice)
     }
 
     #[cfg(test)]
@@ -245,6 +249,10 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
             {
                 Some(index) => index,
                 None => {
+                    assert!(
+                        shards.len() < MAX_SHARDS_PER_ENDPOINT,
+                        "endpoint {endpoint} exceeded {MAX_SHARDS_PER_ENDPOINT} connection shards"
+                    );
                     let client = (self.create_websocket)(endpoint);
                     shards.push(Self::new_shard(client, self.heartbeat));
                     shards.len() - 1
