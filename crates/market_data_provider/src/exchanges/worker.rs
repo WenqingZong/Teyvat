@@ -136,6 +136,7 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     root_directory: &Path,
     demo: bool,
     pinned_cpu: Option<CoreId>,
+    worker_label: String,
     new_connector: impl FnOnce() -> Connector + Send + 'static,
 ) -> Result<WorkerHandle> {
     let busy_poll = pinned_cpu.is_some();
@@ -147,8 +148,9 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     let runtime = runtime_builder.build()?;
     let (commands, receiver) = unbounded_channel();
     let root_directory = root_directory.to_owned();
+    let thread_label = worker_label.clone();
     thread::Builder::new()
-        .name(format!("{}-worker", Connector::EXCHANGE))
+        .name(thread_label.clone())
         .spawn(move || {
             if let Some(cpu) = pinned_cpu {
                 pin_current_thread(cpu).expect("the affinity config was validated at startup");
@@ -159,10 +161,9 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
                 }
                 run_worker(root_directory, new_connector, receiver).await;
             });
-            info!("{} worker stopped", Connector::EXCHANGE);
+            info!("{thread_label} stopped");
         })?;
-    let exchange = Connector::EXCHANGE;
-    info!("{exchange} worker started, demo: {demo}");
+    info!("{worker_label} started, demo: {demo}");
     Ok(WorkerHandle {
         exchange: Connector::EXCHANGE,
         commands,
@@ -467,8 +468,14 @@ pub(super) mod tests {
         root_directory: &Path,
         new_connector: impl FnOnce() -> Connector + Send + 'static,
     ) -> WorkerHandle {
-        spawn_worker(root_directory, false, None, new_connector)
-            .expect("spawning a worker is expected to not fail")
+        spawn_worker(
+            root_directory,
+            false,
+            None,
+            format!("{}-worker", Connector::EXCHANGE),
+            new_connector,
+        )
+        .expect("spawning a worker is expected to not fail")
     }
 
     /// The distinct topics observed by a reader subscribed to `subscriptions`.

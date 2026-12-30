@@ -39,28 +39,55 @@ pub struct MarketDataProviderConfig {
 }
 
 /// The provider's CPU placement: one NUMA node, the CPUs for every thread that is not a pinned
-/// worker, and one CPU per pinned exchange worker.
+/// worker, and the CPU list of each exchange's pinned worker shards.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderAffinity {
     pub numa_node: NumaId,
     pub housekeeping: CpuSet,
     #[serde(default, deserialize_with = "deserialize_exchange_workers")]
-    pub exchange_workers: BTreeMap<Exchange, CoreId>,
+    pub exchange_workers: BTreeMap<Exchange, Vec<CoreId>>,
+}
+
+/// The worker partition divides an exchange's market data into at most three hot groups:
+/// BBO, trades/order books, and prices/klines. More CPUs would have no topics to serve.
+pub(crate) const MAX_WORKERS_PER_EXCHANGE: usize = 3;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerCpus {
+    One(usize),
+    Many(Vec<usize>),
 }
 
 /// `CoreId` is not serde-aware, so TOML integers are converted here.
 fn deserialize_exchange_workers<'de, DeserializerType>(
     deserializer: DeserializerType,
-) -> Result<BTreeMap<Exchange, CoreId>, DeserializerType::Error>
+) -> Result<BTreeMap<Exchange, Vec<CoreId>>, DeserializerType::Error>
 where
     DeserializerType: Deserializer<'de>,
 {
-    let workers = BTreeMap::<Exchange, usize>::deserialize(deserializer)?;
-    Ok(workers
-        .into_iter()
-        .map(|(exchange, cpu)| (exchange, CoreId { id: cpu }))
-        .collect())
+    let workers = BTreeMap::<Exchange, WorkerCpus>::deserialize(deserializer)?;
+    let mut converted = BTreeMap::new();
+    for (exchange, worker_cpus) in workers {
+        let cpus = match worker_cpus {
+            WorkerCpus::One(cpu) => vec![cpu],
+            WorkerCpus::Many(cpus) => cpus,
+        };
+        if cpus.is_empty() {
+            return Err(serde::de::Error::custom(format!(
+                "{exchange} has no worker CPUs"
+            )));
+        }
+        if cpus.len() > MAX_WORKERS_PER_EXCHANGE {
+            return Err(serde::de::Error::custom(format!(
+                "{exchange} lists {count} workers; at most {MAX_WORKERS_PER_EXCHANGE} are supported",
+                count = cpus.len()
+            )));
+        }
+        converted.insert(exchange, cpus.into_iter().map(|id| CoreId { id }).collect());
+    }
+    Ok(converted)
 }
 
 impl ProviderAffinity {
@@ -69,7 +96,17 @@ impl ProviderAffinity {
         let hot_roles = self
             .exchange_workers
             .iter()
-            .map(|(exchange, cpu)| HotRole::new(&format!("{exchange} worker"), *cpu))
+            .flat_map(|(exchange, cpus)| {
+                let multiple = cpus.len() > 1;
+                cpus.iter().enumerate().map(move |(index, cpu)| {
+                    let name = if multiple {
+                        format!("{exchange} worker {index}")
+                    } else {
+                        format!("{exchange} worker")
+                    };
+                    HotRole::new(&name, *cpu)
+                })
+            })
             .collect();
         AffinityLayout::new(
             "market_data_provider",
@@ -235,6 +272,7 @@ mod tests {
             affinity
                 .exchange_workers
                 .get(&Exchange::Binance)
+                .and_then(|cpus| cpus.first())
                 .map(|cpu| cpu.id)
         );
         let layout = affinity.layout();
@@ -249,6 +287,21 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn affinity_accepts_multiple_worker_cpus() {
+        let fixture = ConfigFixture::new();
+        let text = format!(
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"4-5\"\n\n[affinity.exchange_workers]\nBinance = [0, 1, 2]\n",
+            fixture.valid_text()
+        );
+        let config = fixture.load(&text).expect("the affinity config is valid");
+        let affinity = config.affinity.expect("the affinity table is parsed");
+        let layout = affinity.layout();
+        assert_eq!(3, layout.hot_roles.len());
+        assert_eq!("Binance worker 0", layout.hot_roles[0].name);
+        assert_eq!(2, layout.hot_roles[2].cpu.id);
     }
 
     #[test]

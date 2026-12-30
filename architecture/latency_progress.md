@@ -1,11 +1,12 @@
 # 延迟优化记录
 
-本文记录开发机上的延迟实测，用来比较每一层优化的实际收益。测试平台固定为下面这台双路开发机，不是 Tokyo/Osaka 的 VPS；不同机器的绝对数字不能直接对比。每次增加一层优化后，在本文追加一个阶段，并保留当时的测试条件、版本和消息速率。服务侧的绑核/忙轮询配置与校验规则见 [`affinity.md`](affinity.md)。当前记录截至 2026-12-20，覆盖四轮：
+本文记录开发机上的延迟实测，用来比较每一层优化的实际收益。测试平台固定为下面这台双路开发机，不是 Tokyo/Osaka 的 VPS；不同机器的绝对数字不能直接对比。每次增加一层优化后，在本文追加一个阶段，并保留当时的测试条件、版本和消息速率。服务侧的绑核/忙轮询配置与校验规则见 [`affinity.md`](affinity.md)。当前记录截至 2026-12-30，覆盖阶段 0~3 和文末的当前工作区补充实测（未提交）：
 
 - 阶段 0：完全无优化；
 - 阶段 1：绑核 + provider 忙轮询；
 - 阶段 2：绑核 + provider 忙轮询 + 内核隔离（`isolcpus` / `nohz_full` / `rcu_nocbs` / `irqaffinity`）；
 - 阶段 3：在阶段 2 之上，Binance connector 优先轮询上一次收到帧的 endpoint。
+- 2026-12-30 当前工作区补充实测：三 Binance worker 与 analyzer 窗口直方图复用（未提交，见文末）。
 
 ## 测试平台
 
@@ -172,3 +173,39 @@
 当前阶段 3 是阶段 2 加上 Binance connector 的优先 endpoint 轮询。全量订阅所有 ring 的 provider p99 中位数从阶段 2 的 5144.57 µs 降到 822.27 µs，但距离 600 µs 仍有差距；剩余尾部主要是同一 worker 上多个 endpoint/stream 仍串行处理，以及每条消息仍要经过 async `select!`、payload 解析、序列化和 ring 写入。
 
 尚未测试的方向仍在 [`plan/latency.md`](../plan/latency.md)，主要是 ring 大页和现货 trades 帧整帧发布；ring 预分配（`posix_fallocate` + `MAP_POPULATE`）和自研定长槽 ring 已经实现，见 [`market_data_provider.md`](market_data_provider.md)。阶段 3 之后的优先候选是把不同 endpoint/stream group 拆成独立 worker（一连接一 worker，ring 仍单写者），或在单连接内做有界 drain 和批量 ring 写入；这些需要先补设计再实现。每完成一层，用相同的 180 秒方法补一个阶段，并更新上面的表格。
+
+## 当前工作区补充实测（2026-12-30，未提交）
+
+这一节测的是 `92491ac` 之上的未提交工作区改动，不是已提交基线；提交前应把结果并入正式阶段记录。
+
+### 平台与配置
+
+- 阶段 0~3 的 Ubuntu 26.04.1 / 7.0.0-48-generic 记录来自重装前；当前机器是 Debian 13（trixie），内核 `6.12.122+deb13-amd64`，硬件仍是同一台双路 E5-2680 v4（28 物理核 / 56 线程 / 约 15 GiB）。
+- 当前启动参数是 `isolcpus=1-4,29-32 nohz_full=1-4,29-32 rcu_nocbs=1-4,29-32 irqaffinity=0,5-28,33-55`；`irqbalance` 未安装、未运行，`/proc/irq/default_smp_affinity` 为 `fffffe,1fffffe1`。
+- provider 使用 `Binance = [1, 3, 4]`：三个 worker 分别处理 BBO、成交与盘口、价格与 K 线；`housekeeping = "0,5-13,28,33-41"`，`numa_node = 0`。`latency_analyzer` 的 `poller = 2`，轮询线程也独占一个物理核。三个 provider worker 和 analyzer 都保持 100% 忙轮询，窗口 steal 为 0.0%。
+- 链路仍是本地 relay 经 8080 HTTP proxy 连接 Binance；release `market_data_provider` + release `latency_analyzer` + debug Phanes；实盘 SBE；1414 个 topic（`deploy/latency_analyzer/strategy.example.toml`）；10 分钟，60 个 10 秒窗口；消息速率 4278.60 msg/s。
+
+### 结果
+
+单位 µs；all-rings 是每个窗口内各 ring 的中位数，再对 60 个窗口取中位数：
+
+| 指标 | p50 | p99 | p99.9 | max |
+|---|---:|---:|---:|---:|
+| provider | 30.96 | 123.23 | 160.32 | 162.75 |
+| transport | 0.48 | 3.04 | 5.10 | 8.57 |
+| internal | 32.79 | 124.25 | 161.08 | 164.35 |
+
+作为同一机器上的上下文：未拆 worker 的旧单 worker 10 分钟运行（3604.85 msg/s）provider p99.9 为 356.48 µs、internal p99.9 为 435.59 µs；两个 worker（4558.25 msg/s）时分别为 201.28 / 203.51 µs；三个 worker 后达到上表。这里的样本速率、时段不同，不是严格的同负载 A/B。
+
+### 这轮改动
+
+- `latency_analyzer`：每 10 秒窗口关闭后，报告任务把已用完的 HDR 直方图清零并归还给轮询线程，下一个窗口复用。此前每个窗口每个 ring 的第一次记录都会在轮询线程上重新分配 8 个约 200 KiB 的直方图，低流量 ring 的第一批消息会把后续消息的 transport 推高；只订阅 mark/index price 的诊断里，transport p99.9 从 1771.51 µs 降到 15.43 µs。
+- `market_data_provider`：`[affinity.exchange_workers]` 的交易所值可以是单个 CPU 或最多 3 个 CPU 的列表；router 按 `MarketDataType` 把 topic 分到互斥 worker 组（2 组：BBO / 其余；3 组：BBO / 成交与盘口 / 价格与 K 线），每个 ring 仍只有一个写者。多个 worker 的线程名带上组号（`Binance-w0` 等）。
+- 恢复 worker 常驻自旋、删除 `SO_BUSY_POLL` 传递链（已在 `92491ac` 中）是这轮的前提；analyzer 直方图复用和 worker 拆分是本轮未提交的改动。
+
+### 限制
+
+- 上表的 161.08 µs 是 all-rings 口径；单个 ring 仍有超过 200 µs 的 p99.9 尾部：PERP/BBO provider 320.89 µs、internal 321.53 µs；PERP/TRADE provider 225.41 µs、internal 228.03 µs；SPOT/BBO provider 213.25 µs、internal 213.50 µs；PERP/ORDER_BOOK internal 201.15 µs；SPOT/K_LINE transport 531.01 µs、internal 577.50 µs。不能宣称每个 ring 都低于 200 µs。
+- 测试仍经本地 relay/loopback 和 8080 代理；它排除了公网延迟，但不是生产直连网卡的路径。结论只适用于这台机器上的本地实测。
+- 这是单次 10 分钟运行，时段和消息速率与之前的 main/phase 3 记录不同；要给出稳定的跨版本结论，需要在同一时段重复或做同负载 A/B。
+- 这些改动尚未提交到 git；`92491ac` 是提交时的快照。
