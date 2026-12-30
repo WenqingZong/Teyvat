@@ -30,9 +30,9 @@ pub struct LatencyMetric {
 }
 
 impl LatencyMetric {
-    /// A message that carries no measured provider phases, such as a REST backfill, synthetic data
-    /// or a test fixture. Every timestamp starts at `timestamp_nanoseconds`; the writer overwrites
-    /// the write time.
+    /// A message that carries no measured provider phases, such as a test fixture. Every timestamp,
+    /// including the wall-clock receive time, starts at `timestamp_nanoseconds`. Real data with
+    /// separate wall-clock and monotonic readings uses [`Self::new_with_wall_time`].
     pub fn new(timestamp_nanoseconds: NonZeroU64) -> Self {
         Self {
             kernel_receive_wall_time_nanoseconds: timestamp_nanoseconds,
@@ -42,6 +42,18 @@ impl LatencyMetric {
             tls_decoded_time_nanoseconds: timestamp_nanoseconds,
             parsed_time_nanoseconds: timestamp_nanoseconds,
             write_time_nanoseconds: timestamp_nanoseconds,
+        }
+    }
+
+    /// A message that carries no measured provider phases whose wall-clock and monotonic receive
+    /// times are known separately, such as synthetic data, REST history or a test fixture.
+    pub fn new_with_wall_time(
+        wall_time_nanoseconds: NonZeroU64,
+        timestamp_nanoseconds: NonZeroU64,
+    ) -> Self {
+        Self {
+            kernel_receive_wall_time_nanoseconds: wall_time_nanoseconds,
+            ..Self::new(timestamp_nanoseconds)
         }
     }
 
@@ -84,6 +96,18 @@ mod tests {
         assert_eq!(metric.tls_decoded_time_nanoseconds, time(1_000));
         assert_eq!(metric.parsed_time_nanoseconds, time(1_000));
         assert_eq!(metric.write_time_nanoseconds, time(1_000));
+    }
+
+    #[test]
+    fn new_with_wall_time_keeps_the_wall_clock_separate_from_the_monotonic_phases() {
+        let metric = LatencyMetric::new_with_wall_time(time(1_000), time(2_000));
+        assert_eq!(metric.kernel_receive_wall_time_nanoseconds, time(1_000));
+        assert_eq!(metric.kernel_receive_time_nanoseconds, time(2_000));
+        assert_eq!(metric.user_space_receive_time_nanoseconds, time(2_000));
+        assert_eq!(metric.decode_start_time_nanoseconds, time(2_000));
+        assert_eq!(metric.tls_decoded_time_nanoseconds, time(2_000));
+        assert_eq!(metric.parsed_time_nanoseconds, time(2_000));
+        assert_eq!(metric.write_time_nanoseconds, time(2_000));
     }
 
     #[test]

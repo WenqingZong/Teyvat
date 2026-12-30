@@ -95,11 +95,18 @@ fn bbo_and_trade_topics() -> [Topic; 2] {
     })
 }
 
+fn latency_metric() -> LatencyMetric {
+    LatencyMetric::new_with_wall_time(
+        get_current_timestamp_nanoseconds(),
+        get_monotonic_timestamp_nanoseconds(),
+    )
+}
+
 fn bbo(instrument: Instrument, sequence: u64) -> Bbo {
     Bbo {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
+        latency_metric: latency_metric(),
         ask_price: fixed("101.5"),
         ask_size: fixed("2"),
         bid_price: fixed("101.4"),
@@ -109,10 +116,14 @@ fn bbo(instrument: Instrument, sequence: u64) -> Bbo {
 }
 
 fn price(instrument: Instrument) -> Price {
+    let exchange_time_nanoseconds = get_current_timestamp_nanoseconds();
     Price {
         instrument,
-        exchange_time_nanoseconds: get_current_timestamp_nanoseconds(),
-        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
+        exchange_time_nanoseconds,
+        latency_metric: LatencyMetric::new_with_wall_time(
+            exchange_time_nanoseconds,
+            get_monotonic_timestamp_nanoseconds(),
+        ),
         price: fixed("101.5"),
     }
 }
@@ -121,7 +132,7 @@ fn trade(instrument: Instrument, sequence: u64) -> Trade {
     Trade {
         instrument,
         exchange_time_nanoseconds: None,
-        latency_metric: LatencyMetric::new(get_monotonic_timestamp_nanoseconds()),
+        latency_metric: latency_metric(),
         price: fixed("101.5"),
         size: fixed("0.25"),
         taker_side: Side::Buy,

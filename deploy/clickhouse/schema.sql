@@ -60,7 +60,8 @@ SETTINGS fsync_after_insert = 1;
 -- windows), so the row is the report's per-ring entry. Rings with no samples in a window have no
 -- row, and a window with no samples at all stores nothing. `window_start`/`window_end` are the
 -- wall-clock bounds the strategy measured; `received_at` is when Phanes stored the batch.
--- `network_*` is NULL for every ring except BBO and for a BBO window with negative samples.
+-- `network_*` is NULL for every ring except BBO and for a BBO window with no positive samples;
+-- negative samples are counted separately and do not clear the window's positive percentiles.
 -- The repeated `server`, `process`, `commit_hash` and ring columns are `LowCardinality(String)`:
 -- ClickHouse keeps one dictionary per part and a small index per row, so keeping the metadata in
 -- every row is cheap and every query stays on one table. A metadata table with ids plus a Phanes

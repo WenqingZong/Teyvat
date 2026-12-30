@@ -14,6 +14,9 @@ use snow::{Builder, Error as NoiseError, HandshakeState, Keypair, TransportState
 
 pub const NOISE_PARAMETERS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 pub const KEY_LENGTH: usize = 32;
+/// The Noise protocol's maximum message length, and the WebSocket frame cap the Celestia server
+/// enforces. Encryption sizes its buffer from the input and caps it here, so an oversized message
+/// fails in `snow` instead of allocating unbounded memory.
 pub const MAX_NOISE_MESSAGE_LENGTH: usize = 65535;
 /// ChaChaPoly AEAD authentication tag size in bytes.
 const AEAD_TAG_LENGTH: usize = 16;

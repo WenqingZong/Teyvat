@@ -1093,7 +1093,8 @@ mod tests {
     use layline::gnosis::{Gnosis, GnosisId};
     use layline::testing::{test_instrument, test_topic};
     use layline::types::{
-        Bbo, Currency, Exchange, MarketDataType, OrderBook, PriceLevel, Side, UnderlyingType,
+        Bbo, Currency, Exchange, LatencyMetric, MarketDataType, OrderBook, PriceLevel, Side,
+        UnderlyingType,
     };
     use layline::websocket::testing::{
         MockVenue, MockVenueConnection, MockWebSocketClient, Responder, mock_websocket,
@@ -1426,7 +1427,7 @@ mod tests {
         OrderBookSnapshot {
             sequence,
             exchange_time_nanoseconds: None,
-            received_time_nanoseconds: NOW_NANOSECONDS,
+            latency_metric: LatencyMetric::new_with_wall_time(NOW_NANOSECONDS, NOW_NANOSECONDS),
             bids: vec![
                 PriceLevel {
                     price: fixed("100"),

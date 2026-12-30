@@ -114,7 +114,7 @@ impl SnapshotPrinter {
     }
 }
 
-/// Whether `interval` has passed since the topic was last printed. A wall clock that went backwards
+/// Whether `interval` has passed since the topic was last printed. A receive time that went backwards
 /// makes nothing due until it catches up, rather than printing every message.
 fn snapshot_is_due(
     last_printed_at_option: Option<NonZeroU64>,
@@ -1245,6 +1245,18 @@ mod latency_bench {
                 now,
             );
             bench.close_window();
+        }
+
+        #[test]
+        fn a_wall_clock_that_did_not_advance_clamps_the_window_end() {
+            let (reports, mut receiver) = unbounded_channel();
+            let mut bench = LatencyBench::with_manual_window(reports);
+            let window_start = NonZeroU64::new(u64::MAX).expect("u64::MAX is not zero");
+            bench.window_start_nanoseconds = window_start;
+            bench.close_window();
+            let record = receiver.try_recv().expect("a record is expected");
+            assert_eq!(window_start, record.window_start_nanoseconds);
+            assert_eq!(window_start, record.window_end_nanoseconds);
         }
 
         #[tokio::test]

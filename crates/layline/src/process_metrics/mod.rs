@@ -42,7 +42,7 @@ pub async fn run_process_monitor<Reported: From<ProcessMetrics> + Send + 'static
     interval: Duration,
     sample_sender_option: Option<Sender<Reported>>,
 ) {
-    // `/proc` and netlink exist only on Linux, and no other platform exposes these counters, so
+    // `/proc` and TCP_INFO exist only on Linux, and no other platform exposes these counters, so
     // elsewhere the monitor says so once and then stays idle: callers need no platform check, and
     // the task still never returns.
     if cfg!(not(target_os = "linux")) {
@@ -463,7 +463,7 @@ mod tests {
         );
     }
 
-    /// The counters of this process itself, which only `/proc` and netlink provide.
+    /// The counters of this process itself, which only `/proc` and Linux TCP_INFO provide.
     #[cfg(target_os = "linux")]
     mod linux_only {
         use std::fs::read_link;

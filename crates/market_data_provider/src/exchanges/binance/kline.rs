@@ -14,7 +14,10 @@ use super::endpoint::{kline as kline_endpoint, kline_limit};
 use super::venue_stream::venue_symbol;
 use layline::rate_limit::RateLimiter;
 use layline::rest::RestClient;
-use layline::time::{get_current_timestamp_nanoseconds, milliseconds_to_nanoseconds};
+use layline::time::{
+    get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds,
+    milliseconds_to_nanoseconds,
+};
 use layline::types::{
     FixedDecimal, Instrument, KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline,
     LatencyMetric,
@@ -194,10 +197,16 @@ async fn fetch_instrument_klines<R: RateLimiter>(
         .await
         .with_context(|| format!("{url} returned unexpected JSON"))?;
     let kline_payloads: Vec<KlinePayload> = raw_klines.into_iter().map(Into::into).collect();
+    let received_wall_time_nanoseconds = get_current_timestamp_nanoseconds();
+    let latency_metric = LatencyMetric::new_with_wall_time(
+        received_wall_time_nanoseconds,
+        get_monotonic_timestamp_nanoseconds(),
+    );
     let mut klines = history_klines(
         instrument,
         kline_payloads,
-        get_current_timestamp_nanoseconds(),
+        received_wall_time_nanoseconds,
+        latency_metric,
     );
     // The venue answers oldest first; sorting makes the ring's history order a property of this
     // code rather than of an answer shape no test can pin down.
@@ -215,6 +224,7 @@ fn history_klines(
     instrument: Instrument,
     kline_payloads: Vec<KlinePayload>,
     received_at_nanoseconds: NonZeroU64,
+    latency_metric: LatencyMetric,
 ) -> Vec<Kline> {
     let last_kline = kline_payloads
         .last()
@@ -230,13 +240,7 @@ fn history_klines(
     kline_payloads
         .into_iter()
         .take(finished_count)
-        .map(|payload| {
-            payload.into_kline(
-                instrument,
-                None,
-                LatencyMetric::new(received_at_nanoseconds),
-            )
-        })
+        .map(|payload| payload.into_kline(instrument, None, latency_metric))
         .collect()
 }
 
@@ -287,8 +291,22 @@ mod tests {
     const FORMING_NOW_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_796_203_600_000_000_000).expect("not zero");
 
+    fn history_klines_at(
+        kline_payloads: Vec<KlinePayload>,
+        received_at_nanoseconds: NonZeroU64,
+    ) -> Vec<Kline> {
+        let latency_metric =
+            LatencyMetric::new_with_wall_time(received_at_nanoseconds, received_at_nanoseconds);
+        history_klines(
+            instrument(),
+            kline_payloads,
+            received_at_nanoseconds,
+            latency_metric,
+        )
+    }
+
     fn history() -> Vec<Kline> {
-        history_klines(instrument(), parsed(), FORMING_NOW_NANOSECONDS)
+        history_klines_at(parsed(), FORMING_NOW_NANOSECONDS)
     }
 
     #[test]
@@ -317,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_completed_last_bar_is_kept_when_the_venue_has_no_forming_bar() {
-        let klines = history_klines(instrument(), parsed(), NOW_NANOSECONDS);
+        let klines = history_klines_at(parsed(), NOW_NANOSECONDS);
         assert_eq!(2, klines.len());
         assert_eq!(
             NonZeroU64::new(1_796_203_500_000_000_000).expect("not zero"),
@@ -370,7 +388,35 @@ mod tests {
     #[test]
     #[should_panic(expected = "always returns at least one bar")]
     fn an_empty_klines_answer_is_a_bug() {
-        history_klines(instrument(), Vec::new(), NOW_NANOSECONDS);
+        history_klines_at(Vec::new(), NOW_NANOSECONDS);
+    }
+
+    #[test]
+    fn history_klines_keep_the_wall_and_monotonic_times_separate() {
+        let received_wall_time_nanoseconds = NOW_NANOSECONDS;
+        let monotonic_time_nanoseconds = NonZeroU64::new(1_234).expect("not zero");
+        let latency_metric = LatencyMetric::new_with_wall_time(
+            received_wall_time_nanoseconds,
+            monotonic_time_nanoseconds,
+        );
+        let klines = history_klines(
+            instrument(),
+            parsed(),
+            received_wall_time_nanoseconds,
+            latency_metric,
+        );
+        assert_eq!(2, klines.len());
+        for kline in klines {
+            assert_eq!(None, kline.exchange_time_nanoseconds);
+            assert_eq!(
+                received_wall_time_nanoseconds,
+                kline.latency_metric.kernel_receive_wall_time_nanoseconds
+            );
+            assert_eq!(
+                monotonic_time_nanoseconds,
+                kline.latency_metric.kernel_receive_time_nanoseconds
+            );
+        }
     }
 
     #[test]
