@@ -85,15 +85,17 @@ impl LatencyReport {
     }
 }
 
-/// The network column. A window with any negative sample reports no percentiles; the count says so
-/// instead of making the column indistinguishable from a ring without BBO samples.
+/// The network column. Positive percentiles are always shown when present, with any negative
+/// sample count appended so clock skew is visible without hiding the rest of the window.
 fn format_network(report: &LatencyPercentiles) -> String {
-    if let Some(network) = &report.network {
-        return format_percentiles(network);
-    }
-    match report.negative_network_sample_count {
-        0 => "-".to_owned(),
-        negative => format!("- ({negative} negative)"),
+    match (&report.network, report.negative_network_sample_count) {
+        (Some(network), 0) => format_percentiles(network),
+        (Some(network), negative) => {
+            let percentiles = format_percentiles(network);
+            format!("{percentiles} ({negative} negative)")
+        }
+        (None, 0) => "-".to_owned(),
+        (None, negative) => format!("- ({negative} negative)"),
     }
 }
 
@@ -117,11 +119,11 @@ pub struct LatencyPercentiles {
     pub strategy_parse: Percentiles,
     /// How long after the venue's event time the kernel received the message, for BBO only. The
     /// difference includes the clock offset between the venue and the machine, so it is an
-    /// observed value, not a pure network round trip. `None` when there were no usable BBO exchange
-    /// times, or when any of them was negative.
+    /// observed value, not a pure network round trip. `None` only when there were no positive BBO
+    /// network samples in this window.
     pub network: Option<Percentiles>,
     /// How many BBO samples of this ring had a venue time later than the kernel receive time.
-    /// Such a sample is not recorded in `network`; a non-zero count is why `network` is `None`.
+    /// Such samples are counted here rather than recorded in `network`.
     pub negative_network_sample_count: u64,
 }
 
@@ -272,19 +274,33 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_network_column_names_the_negative_samples() {
-        let report = report(
+    fn network_column_shows_negative_count_with_or_without_percentiles() {
+        let missing = report(
             0.0,
             HashMap::from([(
                 ring_key(MarketDataType::Bbo),
                 percentiles_report(5, None, 3),
             )]),
         );
-        let lines = report.format_lines();
+        let missing_lines = missing.format_lines();
         assert!(
-            lines[1].ends_with("| network - (3 negative)"),
+            missing_lines[1].ends_with("| network - (3 negative)"),
             "{}",
-            lines[1]
+            missing_lines[1]
+        );
+
+        let mixed = report(
+            0.0,
+            HashMap::from([(
+                ring_key(MarketDataType::Bbo),
+                percentiles_report(5, Some(percentiles(5_000)), 2),
+            )]),
+        );
+        let mixed_lines = mixed.format_lines();
+        assert!(
+            mixed_lines[1].ends_with("| network 5.00/10.00/15.00/20.00/25.00 (2 negative)"),
+            "{}",
+            mixed_lines[1]
         );
     }
 }

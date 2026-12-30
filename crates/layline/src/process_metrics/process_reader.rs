@@ -45,7 +45,7 @@ pub(super) struct ThreadReading {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::time::Instant;
 
     use anyhow::{Context, Result};
@@ -53,13 +53,7 @@ mod linux {
     use procfs::process::{FDTarget, Process, Status, Task};
 
     use super::{MemoryUsage, ProcessReading, ThreadReading};
-    use crate::process_metrics::tcp_sockets::linux::read_tcp_byte_counts;
-
-    /// The file descriptors this process holds, and the inodes of the sockets among them.
-    struct OpenFileDescriptors {
-        count: u32,
-        socket_inodes: HashSet<u32>,
-    }
+    use crate::process_metrics::tcp_sockets::{TcpByteCount, read_tcp_byte_count};
 
     pub(crate) fn read() -> Result<ProcessReading> {
         let taken_at = Instant::now();
@@ -67,14 +61,14 @@ mod linux {
         let stat = process.stat().context("cannot read /proc/self/stat")?;
         let status = process.status().context("cannot read /proc/self/status")?;
         let memory = memory_usage(&status)?;
-        let open_file_descriptors = read_open_file_descriptors(&process)?;
+        let (open_file_descriptors, tcp_byte_counts_by_inode) =
+            read_open_file_descriptors(&process)?;
         let threads_by_id = read_threads(&process)?;
-        let tcp_byte_counts_by_inode = read_tcp_byte_counts(&open_file_descriptors.socket_inodes)?;
         Ok(ProcessReading {
             taken_at,
             cpu_ticks: stat.utime.saturating_add(stat.stime),
             memory,
-            open_file_descriptors: open_file_descriptors.count,
+            open_file_descriptors,
             threads_by_id,
             tcp_byte_counts_by_inode,
         })
@@ -93,9 +87,9 @@ mod linux {
         })
     }
 
-    fn read_open_file_descriptors(process: &Process) -> Result<OpenFileDescriptors> {
+    fn read_open_file_descriptors(process: &Process) -> Result<(u32, HashMap<u32, TcpByteCount>)> {
         let mut count = 0u32;
-        let mut socket_inodes = HashSet::new();
+        let mut tcp_byte_counts_by_inode = HashMap::new();
         for fd_result in process.fd().context("cannot list /proc/self/fd")? {
             let fd = match fd_result {
                 Ok(fd) => fd,
@@ -106,14 +100,13 @@ mod linux {
             };
             count = count.saturating_add(1);
             if let FDTarget::Socket(inode) = fd.target {
-                socket_inodes
-                    .insert(u32::try_from(inode).context("socket inode does not fit in u32")?);
+                let inode = u32::try_from(inode).context("socket inode does not fit in u32")?;
+                if let Some(byte_count) = read_tcp_byte_count(fd.fd) {
+                    tcp_byte_counts_by_inode.insert(inode, byte_count);
+                }
             }
         }
-        Ok(OpenFileDescriptors {
-            count,
-            socket_inodes,
-        })
+        Ok((count, tcp_byte_counts_by_inode))
     }
 
     fn read_threads(process: &Process) -> Result<HashMap<u32, ThreadReading>> {

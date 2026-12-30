@@ -194,8 +194,9 @@ impl WebSocketClient for MockWebSocketClient {
         match frame_option {
             Some(Ok(message)) => Some(Ok(ReceivedFrame {
                 message,
-                kernel_receive_time_nanoseconds: clock.now(),
-                user_space_receive_time_nanoseconds: clock.now(),
+                kernel_receive_wall_time_nanoseconds: clock.now(),
+                kernel_receive_time_nanoseconds: clock.monotonic_now(),
+                user_space_receive_time_nanoseconds: clock.monotonic_now(),
             })),
             Some(Err(error)) => Some(Err(error)),
             None => None,

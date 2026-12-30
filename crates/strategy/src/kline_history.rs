@@ -15,7 +15,7 @@ use url::Url;
 use layline::backoff::exponential_backoff;
 use layline::http::{INITIAL_RETRY_DELAY, MAX_RETRY_DELAY, REQUEST_TIMEOUT};
 use layline::provider_api::{KLINE_HISTORY_PATH, KlineHistoryRequest, KlineHistoryResponse};
-use layline::time::get_current_timestamp_nanoseconds;
+use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
 use layline::types::{Instrument, Kline, LatencyMetric};
 
 /// How many instruments one request carries. The provider still fetches their venue histories
@@ -58,7 +58,10 @@ impl KlineHistoryClient {
         for batch in instruments.chunks(KLINE_HISTORY_BATCH_SIZE) {
             let batch: HashSet<Instrument> = batch.iter().copied().collect();
             let response = self.post_with_retry(&batch).await?;
-            let latency_metric = LatencyMetric::new(get_current_timestamp_nanoseconds());
+            let latency_metric = LatencyMetric::new_with_wall_time(
+                get_current_timestamp_nanoseconds(),
+                get_monotonic_timestamp_nanoseconds(),
+            );
             for (instrument, result) in response.results {
                 let klines = result.map(|bars| {
                     bars.into_iter()
@@ -211,6 +214,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_returns_each_instruments_history() {
+        let before_wall = get_current_timestamp_nanoseconds();
+        let before_monotonic = get_monotonic_timestamp_nanoseconds();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind is expected to not fail");
         let address = listener
             .local_addr()
@@ -238,6 +243,8 @@ mod tests {
             .expect("the requested instrument is present")
             .as_ref()
             .expect("its history succeeds");
+        let after_monotonic = get_monotonic_timestamp_nanoseconds();
+        let after_wall = get_current_timestamp_nanoseconds();
         assert_eq!(1, history.len());
         assert_eq!(
             kline.open_time_nanoseconds,
@@ -254,6 +261,20 @@ mod tests {
         assert_eq!(kline.base_volume, history[0].base_volume);
         assert_eq!(kline.quote_volume, history[0].quote_volume);
         assert_eq!(None, history[0].exchange_time_nanoseconds);
+        assert!(
+            history[0]
+                .latency_metric
+                .kernel_receive_wall_time_nanoseconds
+                >= before_wall
+        );
+        assert!(
+            history[0]
+                .latency_metric
+                .kernel_receive_wall_time_nanoseconds
+                <= after_wall
+        );
+        assert!(history[0].latency_metric.kernel_receive_time_nanoseconds >= before_monotonic);
+        assert!(history[0].latency_metric.kernel_receive_time_nanoseconds <= after_monotonic);
         let (path, request) =
             spawn_blocking(move || received.recv().expect("a request is expected"))
                 .await

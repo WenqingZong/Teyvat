@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
+[features]
+testing = []
+
 [dependencies]
 aes.workspace = true
 anyhow.workspace = true
@@ -42,10 +45,6 @@ tempfile.workspace = true
 [lints]
 workspace = true
 
-# `/proc` parsing and netlink `sock_diag` are Linux-only: `procfs` refuses every other target in
-# its build script, and the netlink crates need Linux `libc` symbols.
+# `/proc` parsing is Linux-only: `procfs` refuses every other target in its build script.
 [target.'cfg(target_os = "linux")'.dependencies]
-netlink-packet-core.workspace = true
-netlink-packet-sock-diag.workspace = true
-netlink-sys.workspace = true
 procfs.workspace = true

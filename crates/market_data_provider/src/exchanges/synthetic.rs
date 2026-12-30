@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use tokio::time::{Duration, Interval, MissedTickBehavior, interval};
 
 use crate::utils::Clock;
-use layline::time::get_current_timestamp_nanoseconds;
+use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
 use layline::types::{
     Bbo, FixedDecimal, Instrument, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric, MarketData,
     MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, Topic, Trade,
@@ -62,7 +62,12 @@ impl SyntheticFeed {
             }
             self.ticker.tick().await;
             self.sequence += 1;
-            let latency_metric = LatencyMetric::new(clock.now());
+            let monotonic_time_nanoseconds = clock.monotonic_now();
+            let wall_time_nanoseconds = clock.now();
+            let latency_metric = LatencyMetric::new_with_wall_time(
+                wall_time_nanoseconds,
+                monotonic_time_nanoseconds,
+            );
             for topic in &self.subscriptions {
                 self.pending
                     .push_back(synthetic_data(*topic, latency_metric, self.sequence));
@@ -130,7 +135,11 @@ fn synthetic_data(topic: Topic, latency_metric: LatencyMetric, sequence: u64) ->
 
 /// The synthetic stand-in's history: the bars just before the one the live feed calls current.
 pub(super) fn history(instruments: &HashSet<Instrument>) -> HashMap<Instrument, Vec<Kline>> {
-    let latency_metric = LatencyMetric::new(get_current_timestamp_nanoseconds());
+    let wall_time_nanoseconds = get_current_timestamp_nanoseconds();
+    let latency_metric = LatencyMetric::new_with_wall_time(
+        wall_time_nanoseconds,
+        get_monotonic_timestamp_nanoseconds(),
+    );
     instruments
         .iter()
         .map(|instrument| (*instrument, synthetic_history(*instrument, latency_metric)))
@@ -144,19 +153,19 @@ fn synthetic_kline(
     latency_metric: LatencyMetric,
     size: FixedDecimal,
 ) -> Kline {
-    let now_nanoseconds = latency_metric.kernel_receive_time_nanoseconds.get();
+    let now_nanoseconds = latency_metric.kernel_receive_wall_time_nanoseconds.get();
     let open_time_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     synthetic_kline_at(
         instrument,
         latency_metric,
         size,
         NonZeroU64::new(open_time_nanoseconds).expect("a synthetic bar opens after the epoch"),
-        Some(latency_metric.kernel_receive_time_nanoseconds),
+        Some(latency_metric.kernel_receive_wall_time_nanoseconds),
     )
 }
 
 fn synthetic_history(instrument: Instrument, latency_metric: LatencyMetric) -> Vec<Kline> {
-    let now_nanoseconds = latency_metric.kernel_receive_time_nanoseconds.get();
+    let now_nanoseconds = latency_metric.kernel_receive_wall_time_nanoseconds.get();
     let current_open_nanoseconds = now_nanoseconds - now_nanoseconds % KLINE_INTERVAL_NANOSECONDS;
     (0..SYNTHETIC_KLINE_HISTORY_BARS)
         .rev()
@@ -210,11 +219,11 @@ fn synthetic_kline_at(
     }
 }
 
-/// A synthetic event happens now, so its exchange time is the kernel receive time.
+/// A synthetic event happens now, so its exchange time is the kernel receive wall-clock time.
 fn synthetic_price(instrument: Instrument, latency_metric: LatencyMetric) -> Price {
     Price {
         instrument,
-        exchange_time_nanoseconds: latency_metric.kernel_receive_time_nanoseconds,
+        exchange_time_nanoseconds: latency_metric.kernel_receive_wall_time_nanoseconds,
         latency_metric,
         price: SYNTHETIC_BID_PRICE,
     }
@@ -239,8 +248,15 @@ mod tests {
     use super::*;
     use crate::utils::RealClock;
     use layline::testing::{test_instrument, test_topic};
-    use layline::time::get_current_timestamp_nanoseconds;
+    use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
     use layline::types::{Currency, Exchange, Instrument, UnderlyingType};
+
+    fn default_latency_metric() -> LatencyMetric {
+        LatencyMetric::new_with_wall_time(
+            get_current_timestamp_nanoseconds(),
+            get_monotonic_timestamp_nanoseconds(),
+        )
+    }
 
     fn instrument() -> Instrument {
         test_instrument(
@@ -294,7 +310,7 @@ mod tests {
     fn synthetic_order_book_has_ten_levels_per_side() {
         let MarketData::OrderBook(order_book) = synthetic_data(
             topic(MarketDataType::OrderBook),
-            LatencyMetric::new(get_current_timestamp_nanoseconds()),
+            default_latency_metric(),
             1,
         ) else {
             panic!("an order book topic is expected to produce an order book");
@@ -324,11 +340,9 @@ mod tests {
 
     #[test]
     fn synthetic_kline_is_a_completed_bar() {
-        let MarketData::Kline(kline) = synthetic_data(
-            topic(MarketDataType::Kline),
-            LatencyMetric::new(get_current_timestamp_nanoseconds()),
-            1,
-        ) else {
+        let MarketData::Kline(kline) =
+            synthetic_data(topic(MarketDataType::Kline), default_latency_metric(), 1)
+        else {
             panic!("a kline topic is expected to produce a kline");
         };
         assert_eq!(
@@ -368,14 +382,58 @@ mod tests {
 
     #[test]
     fn synthetic_prices_follow_trading_rule() {
-        let MarketData::Bbo(bbo) = synthetic_data(
-            topic(MarketDataType::Bbo),
-            LatencyMetric::new(get_current_timestamp_nanoseconds()),
-            1,
-        ) else {
+        let MarketData::Bbo(bbo) =
+            synthetic_data(topic(MarketDataType::Bbo), default_latency_metric(), 1)
+        else {
             panic!("a bbo topic is expected to produce a bbo");
         };
         assert_eq!(Some(TICK_SIZE), bbo.ask_price.checked_sub(bbo.bid_price));
         assert_eq!(FixedDecimal::ONE, bbo.bid_size);
+    }
+
+    #[test]
+    fn synthetic_kline_and_price_exchange_times_use_the_wall_clock() {
+        let wall_time_nanoseconds = NonZeroU64::new(1_800_000_000_000_000_000).expect("not zero");
+        let monotonic_time_nanoseconds = NonZeroU64::new(5_000_000_000).expect("not zero");
+        let latency_metric =
+            LatencyMetric::new_with_wall_time(wall_time_nanoseconds, monotonic_time_nanoseconds);
+
+        let MarketData::Kline(kline) =
+            synthetic_data(topic(MarketDataType::Kline), latency_metric, 1)
+        else {
+            panic!("a kline topic is expected to produce a kline");
+        };
+        assert_eq!(Some(wall_time_nanoseconds), kline.exchange_time_nanoseconds);
+
+        for market_data_type in [MarketDataType::MarkPrice, MarketDataType::IndexPrice] {
+            let price = match synthetic_data(topic(market_data_type), latency_metric, 1) {
+                MarketData::MarkPrice(price) | MarketData::IndexPrice(price) => price,
+                other => panic!("{other:?} is not a price"),
+            };
+            assert_eq!(wall_time_nanoseconds, price.exchange_time_nanoseconds);
+            assert_eq!(
+                monotonic_time_nanoseconds,
+                price.latency_metric.kernel_receive_time_nanoseconds
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_history_uses_monotonic_phase_times_and_a_wall_clock_receive_time() {
+        let before_wall = get_current_timestamp_nanoseconds();
+        let before_monotonic = get_monotonic_timestamp_nanoseconds();
+        let histories = history(&HashSet::from([instrument()]));
+        let after_monotonic = get_monotonic_timestamp_nanoseconds();
+        let after_wall = get_current_timestamp_nanoseconds();
+        let kline = histories
+            .get(&instrument())
+            .expect("the requested instrument has history")
+            .first()
+            .expect("history is not empty");
+        assert_eq!(None, kline.exchange_time_nanoseconds);
+        assert!(kline.latency_metric.kernel_receive_wall_time_nanoseconds >= before_wall);
+        assert!(kline.latency_metric.kernel_receive_wall_time_nanoseconds <= after_wall);
+        assert!(kline.latency_metric.kernel_receive_time_nanoseconds >= before_monotonic);
+        assert!(kline.latency_metric.kernel_receive_time_nanoseconds <= after_monotonic);
     }
 }

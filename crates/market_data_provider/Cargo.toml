@@ -23,6 +23,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+layline = { workspace = true, features = ["testing"] }
 layline-testing.workspace = true
 chrono.workspace = true
 criterion.workspace = true

@@ -1,27 +1,18 @@
 //! A deliberately small, standalone Binance BTCUSDT perpetual BBO latency probe.
 //!
-//! It duplicates the minimum WebSocket and kernel-timestamp plumbing instead of using the
-//! market-data provider, so its numbers are a lower bound for what the provider adds. It has no
-//! shared-memory ring, serialization, strategy or exchange-time tracking. `provider` ends when
-//! parsing finishes; `queue` therefore only contains head-of-line waiting behind earlier frames,
-//! never a post-parse publish queue.
+//! It reuses `layline::websocket::TimestampedTcpStream` (sharing the exact same `SO_TIMESTAMPING`
+//! kernel-timestamp path as `market_data_provider`) without the provider's shared-memory ring,
+//! serialization or strategy layers, so its numbers are a lower bound for what the provider adds.
+//! `provider` ends when parsing finishes; `queue` therefore only contains head-of-line waiting
+//! behind earlier frames, never a post-parse publish queue.
 
-use std::io::{self, ErrorKind};
-use std::mem::{size_of, zeroed};
 use std::num::NonZeroU64;
-use std::os::fd::AsRawFd;
-use std::pin::Pin;
-use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use hdrhistogram::Histogram;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -29,7 +20,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_c
 use tracing::{debug, info, warn};
 
 use layline::logging::init_tracing;
-use layline::time::get_current_timestamp_nanoseconds;
+use layline::time::get_monotonic_timestamp_nanoseconds;
+use layline::websocket::{ReadTimestamps, TimestampedTcpStream};
 
 /// BTCUSDT perpetual `bookTicker` on the public futures stream that the provider also uses.
 const URL: &str = "wss://fstream.binance.com/public/stream";
@@ -64,19 +56,18 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn connect() -> Result<(
-    WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>,
-    Arc<TransportTimes>,
-)> {
+async fn connect() -> Result<WebSocketStream<MaybeTlsStream<TimestampedTcpStream>>> {
     let request = URL
         .into_client_request()
         .context("building the Binance websocket request")?;
     let tcp_stream = TcpStream::connect((HOST, PORT))
         .await
         .context("connecting to Binance")?;
-    let times = Arc::new(TransportTimes::default());
-    let transport = TimestampedTcpStream::new(tcp_stream, Arc::clone(&times))
-        .context("enabling kernel receive timestamps")?;
+    tcp_stream
+        .set_nodelay(true)
+        .context("enabling TCP_NODELAY")?;
+    let transport =
+        TimestampedTcpStream::new(tcp_stream).context("enabling kernel receive timestamps")?;
     let (mut stream, response) = client_async_tls_with_config(request, transport, None, None)
         .await
         .context("TLS/WebSocket handshake with Binance")?;
@@ -87,17 +78,17 @@ async fn connect() -> Result<(
         .send(Message::text(SUBSCRIBE))
         .await
         .context("sending the bookTicker subscription")?;
-    Ok((stream, times))
+    Ok(stream)
 }
 
 async fn run_connection(stats: &mut Stats, last_report: &mut Instant) -> Result<()> {
-    let (mut stream, times) = connect().await?;
+    let mut stream = connect().await?;
     *last_report = Instant::now();
 
     loop {
-        let receive_call_start_time_nanoseconds = get_current_timestamp_nanoseconds();
+        let receive_call_start_time_nanoseconds = get_monotonic_timestamp_nanoseconds();
         let frame_option = stream.next().await;
-        let tls_decoded_time_nanoseconds = get_current_timestamp_nanoseconds();
+        let tls_decoded_time_nanoseconds = get_monotonic_timestamp_nanoseconds();
         let frame = match frame_option {
             Some(Ok(frame)) => frame,
             Some(Err(error)) => return Err(error).context("reading from Binance"),
@@ -106,8 +97,11 @@ async fn run_connection(stats: &mut Stats, last_report: &mut Instant) -> Result<
 
         match frame {
             Message::Text(text) => {
-                let (kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds) =
-                    times.latest();
+                let ReadTimestamps {
+                    kernel_receive_time_nanoseconds,
+                    user_space_receive_time_nanoseconds,
+                    ..
+                } = stream.get_ref().get_ref().last_read();
                 let Ok(book) = parse_book_ticker(text.as_str()) else {
                     debug!("ignoring a non-BBO text frame");
                     continue;
@@ -118,17 +112,14 @@ async fn run_connection(stats: &mut Stats, last_report: &mut Instant) -> Result<
                     book.ask_price,
                     book.ask_quantity,
                 );
-                let parsed_time_nanoseconds = get_current_timestamp_nanoseconds();
-                let Some(sample) = Sample::from_timestamps(
+                let parsed_time_nanoseconds = get_monotonic_timestamp_nanoseconds();
+                let sample = Sample::from_timestamps(
                     kernel_receive_time_nanoseconds,
                     user_space_receive_time_nanoseconds,
                     receive_call_start_time_nanoseconds,
                     tls_decoded_time_nanoseconds,
                     parsed_time_nanoseconds,
-                ) else {
-                    warn!("skipping a BBO sample because local timestamps went backwards");
-                    continue;
-                };
+                );
                 stats.record(sample);
                 if last_report.elapsed() >= REPORT_INTERVAL {
                     stats.report_and_clear();
@@ -188,31 +179,26 @@ impl Sample {
         receive_call_start_time_nanoseconds: NonZeroU64,
         tls_decoded_time_nanoseconds: NonZeroU64,
         parsed_time_nanoseconds: NonZeroU64,
-    ) -> Option<Self> {
+    ) -> Self {
         let decode_start_time_nanoseconds =
             receive_call_start_time_nanoseconds.max(user_space_receive_time_nanoseconds);
-        let wait_nanoseconds = user_space_receive_time_nanoseconds
-            .get()
-            .checked_sub(kernel_receive_time_nanoseconds.get())?;
-        let decode_nanoseconds = tls_decoded_time_nanoseconds
-            .get()
-            .checked_sub(decode_start_time_nanoseconds.get())?;
-        let parse_nanoseconds = parsed_time_nanoseconds
-            .get()
-            .checked_sub(tls_decoded_time_nanoseconds.get())?;
-        let queue_nanoseconds = decode_start_time_nanoseconds
-            .get()
-            .checked_sub(user_space_receive_time_nanoseconds.get())?;
-        let provider_nanoseconds = parsed_time_nanoseconds
-            .get()
-            .checked_sub(kernel_receive_time_nanoseconds.get())?;
-        Some(Self {
-            provider_nanoseconds,
-            wait_nanoseconds,
-            decode_nanoseconds,
-            parse_nanoseconds,
-            queue_nanoseconds,
-        })
+        Self {
+            provider_nanoseconds: parsed_time_nanoseconds
+                .get()
+                .saturating_sub(kernel_receive_time_nanoseconds.get()),
+            wait_nanoseconds: user_space_receive_time_nanoseconds
+                .get()
+                .saturating_sub(kernel_receive_time_nanoseconds.get()),
+            decode_nanoseconds: tls_decoded_time_nanoseconds
+                .get()
+                .saturating_sub(decode_start_time_nanoseconds.get()),
+            parse_nanoseconds: parsed_time_nanoseconds
+                .get()
+                .saturating_sub(tls_decoded_time_nanoseconds.get()),
+            queue_nanoseconds: decode_start_time_nanoseconds
+                .get()
+                .saturating_sub(user_space_receive_time_nanoseconds.get()),
+        }
     }
 }
 
@@ -295,235 +281,8 @@ fn microseconds(nanoseconds: u64) -> f64 {
     nanoseconds as f64 / NANOSECONDS_PER_MICROSECOND
 }
 
-/// The two timestamps of the most recent socket read: the kernel's software receive time and when
-/// `recvmsg` returned the bytes to userspace.
-#[derive(Default)]
-struct TransportTimes {
-    kernel_receive_time_nanoseconds: AtomicU64,
-    user_space_receive_time_nanoseconds: AtomicU64,
-}
-
-impl TransportTimes {
-    fn record(
-        &self,
-        kernel_receive_time_nanoseconds: NonZeroU64,
-        user_space_receive_time_nanoseconds: NonZeroU64,
-    ) {
-        self.kernel_receive_time_nanoseconds
-            .store(kernel_receive_time_nanoseconds.get(), Ordering::Release);
-        self.user_space_receive_time_nanoseconds
-            .store(user_space_receive_time_nanoseconds.get(), Ordering::Release);
-    }
-
-    fn latest(&self) -> (NonZeroU64, NonZeroU64) {
-        let kernel_receive_time_nanoseconds = NonZeroU64::new(
-            self.kernel_receive_time_nanoseconds.load(Ordering::Acquire),
-        )
-        .expect("a WebSocket message follows a socket read with a kernel receive timestamp");
-        let user_space_receive_time_nanoseconds = NonZeroU64::new(
-            self.user_space_receive_time_nanoseconds
-                .load(Ordering::Acquire),
-        )
-        .expect("a WebSocket message follows a socket read");
-        (
-            kernel_receive_time_nanoseconds,
-            user_space_receive_time_nanoseconds,
-        )
-    }
-}
-
-/// A TCP stream whose every successful read records the kernel receive timestamp and when
-/// `recvmsg` returned the bytes to userspace.
-struct TimestampedTcpStream {
-    inner: TcpStream,
-    times: Arc<TransportTimes>,
-}
-
-impl TimestampedTcpStream {
-    fn new(inner: TcpStream, times: Arc<TransportTimes>) -> io::Result<Self> {
-        enable_software_receive_timestamps(&inner)?;
-        Ok(Self { inner, times })
-    }
-}
-
-impl AsyncRead for TimestampedTcpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        loop {
-            match this.inner.poll_read_ready(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-            match this.inner.try_io(Interest::READABLE, || {
-                recv_with_timestamp(&this.inner, &this.times, buf)
-            }) {
-                Ok(()) => return Poll::Ready(Ok(())),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
-                Err(error) => return Poll::Ready(Err(error)),
-            }
-        }
-    }
-}
-
-impl AsyncWrite for TimestampedTcpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-fn recv_with_timestamp(
-    stream: &TcpStream,
-    times: &TransportTimes,
-    buf: &mut ReadBuf<'_>,
-) -> io::Result<()> {
-    // The bytes `recvmsg` writes are initialized by the kernel; avoid zeroing the whole read buffer
-    // first, which on the hot path would be a 128 KiB memset per socket read.
-    let unfilled = unsafe { buf.unfilled_mut() };
-    let mut iovec = libc::iovec {
-        iov_base: unfilled.as_mut_ptr().cast(),
-        iov_len: unfilled.len(),
-    };
-    let mut control = ControlBuffer::default();
-    let mut message: libc::msghdr = unsafe { zeroed() };
-    message.msg_iov = &mut iovec;
-    message.msg_iovlen = 1;
-    message.msg_control = control.bytes.as_mut_ptr().cast();
-    message.msg_controllen = control.bytes.len();
-
-    let received = loop {
-        let result = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, 0) };
-        if result >= 0 {
-            break result as usize;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() == ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(error);
-    };
-    if received == 0 {
-        return Ok(());
-    }
-    let user_space_receive_time_nanoseconds = get_current_timestamp_nanoseconds();
-    let kernel_receive_time_nanoseconds = match software_receive_timestamp(
-        &control.bytes[..message.msg_controllen],
-    ) {
-        Some(timestamp) => timestamp,
-        None => {
-            warn!(
-                "missing SO_TIMESTAMPING software receive timestamp; using userspace receive time"
-            );
-            user_space_receive_time_nanoseconds
-        }
-    };
-    times.record(
-        kernel_receive_time_nanoseconds,
-        user_space_receive_time_nanoseconds,
-    );
-    unsafe { buf.assume_init(received) };
-    buf.advance(received);
-    Ok(())
-}
-
-#[repr(C, align(8))]
-struct ControlBuffer {
-    bytes: [u8; 256],
-}
-
-impl Default for ControlBuffer {
-    fn default() -> Self {
-        Self { bytes: [0; 256] }
-    }
-}
-
-fn software_receive_timestamp(control: &[u8]) -> Option<NonZeroU64> {
-    let header_length = align_up(size_of::<libc::cmsghdr>());
-    let mut offset = 0;
-    while offset + size_of::<libc::cmsghdr>() <= control.len() {
-        let header =
-            unsafe { ptr::read_unaligned(control.as_ptr().add(offset).cast::<libc::cmsghdr>()) };
-        let cmsg_length = header.cmsg_len;
-        if cmsg_length < size_of::<libc::cmsghdr>() || cmsg_length > control.len() - offset {
-            break;
-        }
-        if header.cmsg_level == libc::SOL_SOCKET
-            && header.cmsg_type == libc::SCM_TIMESTAMPING
-            && cmsg_length >= header_length + size_of::<[libc::timespec; 3]>()
-        {
-            let timestamps = unsafe {
-                ptr::read_unaligned(
-                    control
-                        .as_ptr()
-                        .add(offset + header_length)
-                        .cast::<[libc::timespec; 3]>(),
-                )
-            };
-            let seconds = i128::from(timestamps[0].tv_sec);
-            let nanoseconds = i128::from(timestamps[0].tv_nsec);
-            let total_nanoseconds = seconds
-                .checked_mul(1_000_000_000)
-                .and_then(|value| value.checked_add(nanoseconds));
-            if let Some(total_nanoseconds) = total_nanoseconds
-                && let Ok(total_nanoseconds) = u64::try_from(total_nanoseconds)
-                && let Some(total_nanoseconds) = NonZeroU64::new(total_nanoseconds)
-            {
-                return Some(total_nanoseconds);
-            }
-        }
-        offset += align_up(cmsg_length);
-    }
-    None
-}
-
-fn align_up(length: usize) -> usize {
-    let alignment = size_of::<usize>();
-    (length + alignment - 1) & !(alignment - 1)
-}
-
-fn enable_software_receive_timestamps(stream: &TcpStream) -> io::Result<()> {
-    let flags =
-        (libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE) as libc::c_int;
-    let result = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_TIMESTAMPING,
-            (&flags as *const libc::c_int).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     use super::*;
 
     fn time(nanoseconds: u64) -> NonZeroU64 {
@@ -548,8 +307,7 @@ mod tests {
             time(2_500),
             time(3_000),
             time(4_000),
-        )
-        .expect("ordered timestamps produce a sample");
+        );
         assert_eq!(
             sample,
             Sample {
@@ -570,24 +328,9 @@ mod tests {
             time(1_500),
             time(3_000),
             time(4_000),
-        )
-        .expect("ordered timestamps produce a sample");
+        );
         assert_eq!(sample.queue_nanoseconds, 0);
         assert_eq!(sample.decode_nanoseconds, 1_000);
-    }
-
-    #[test]
-    fn backwards_timestamps_are_not_recorded() {
-        assert!(
-            Sample::from_timestamps(
-                time(2_000),
-                time(1_000),
-                time(2_000),
-                time(3_000),
-                time(4_000),
-            )
-            .is_none()
-        );
     }
 
     #[test]
@@ -597,38 +340,5 @@ mod tests {
             samples.saturating_record(value);
         }
         assert_eq!("2.00/3.00/3.00/3.00/3.00", format_percentiles(&samples));
-    }
-
-    #[tokio::test]
-    async fn the_kernel_timestamp_precedes_a_delayed_read() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("binding a local port is expected to not fail");
-        let address = listener
-            .local_addr()
-            .expect("a bound listener has an address");
-        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-        let client = client.expect("connecting is expected to not fail");
-        let (mut server, _) = accepted.expect("the listener is expected to accept");
-        let times = Arc::new(TransportTimes::default());
-        let mut stream = TimestampedTcpStream::new(client, Arc::clone(&times))
-            .expect("Linux enables software receive timestamps");
-        // Allow Linux's asynchronous CONFIG_JUMP_LABEL static key for RX software timestamping to
-        // flip on before sending the loopback packet.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        server
-            .write_all(b"x")
-            .await
-            .expect("writing is expected to not fail");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut byte = [0_u8; 1];
-        stream
-            .read_exact(&mut byte)
-            .await
-            .expect("reading is expected to not fail");
-
-        let (kernel_receive_time_nanoseconds, user_space_receive_time_nanoseconds) = times.latest();
-        assert!(kernel_receive_time_nanoseconds < user_space_receive_time_nanoseconds);
     }
 }

@@ -36,7 +36,7 @@ execution = 3
 
 ## 应用
 
-1. 服务在创建新的 runtime 之前调用 `apply_affinity`：读 `/sys/devices/system/node/node*/cpulist` 和每个 CPU 的 `thread_siblings_list`，校验布局，然后用 `sched_setaffinity` 把当前进程**已经存在的线程**（调用线程和 `tracing-appender` 日志线程）设到 `housekeeping` 集合。之后创建的 runtime worker 和 blocking 线程继承调用线程的亲和性。provider 二进制在同步入口读完配置后、进入 `#[tokio::main]` 之前调用；策略在配置加载后、创建 `background` runtime 之前调用。
+1. 服务在创建新的 runtime 之前调用 `apply_affinity`：读 `/sys/devices/system/node/node*/cpulist`（无该目录的 `CONFIG_NUMA=n` 内核回退为单一 node 0）和每个 CPU 的 `thread_siblings_list`，校验布局，然后用 `sched_setaffinity` 把当前进程**已经存在的线程**（调用线程和 `tracing-appender` 日志线程）设到 `housekeeping` 集合。之后创建的 runtime worker 和 blocking 线程继承调用线程的亲和性。provider 二进制在同步入口读完配置后、进入 `#[tokio::main]` 之前调用；策略在配置加载后、创建 `background` runtime 之前调用。
 2. provider 的交易所 worker 在第一次订阅时才创建；它从 main runtime 的 housekeeping 线程继承 housekeeping 亲和性，在自己的线程入口立刻收窄到配置的 CPU，然后把 current-thread runtime 的 `event_interval` 设为 1，并 spawn 一个永远 ready 的 `keep_worker_awake` 任务。该 runtime 因此不会 park，socket 读取不再经过 guest 的 idle/C-state 路径；这个线程在 worker 存在期间占用大约一个物理核。`ExchangeWorker::run` 的最后一个策略离开后线程和 runtime 都 drop，忙轮询随 worker 消失，不需要单独的门控。
 3. 策略二进制在配置加载后、创建 `background` runtime 之前执行 housekeeping；`background` 的线程和 `tracing-appender` 都继承 housekeeping。主线程在后台 runtime、reader 和计时器都建好之后、进入 ring 轮询循环之前才绑到 `poller` 的 CPU，避免把即将创建的 background 线程也生到热核上。
 4. 非热任务不放在热线程上。Binance 的现货 depth 快照任务和连续失败告警由 `ConnectorContext.background_runtime`（provider 的 background runtime `Handle`）spawn；WebSocket 连接的主机名解析也在这个 handle 上做，避免 Tokio 的 blocking DNS 线程从热线程派生并继承热亲和性。SBE key 的首次获取仍在 worker 的 subscribe 控制流程里，是订阅时的一次性动作，不在消息热路径上；那一次 HTTP 请求可能让 Tokio 的 blocking DNS 线程从 worker 派生，但只在首次订阅 SBE 时发生。

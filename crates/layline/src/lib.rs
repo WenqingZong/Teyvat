@@ -18,6 +18,7 @@ pub mod rest;
 pub mod secrets;
 pub mod shared_memory;
 pub mod shutdown;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod time;
 pub mod types;

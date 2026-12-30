@@ -12,8 +12,8 @@ use crate::exchanges::binance::venue_stream::venue_symbol;
 use crate::order_book_state::OrderBookSnapshot;
 use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
-use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{FixedDecimal, Instrument, PriceLevel};
+use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
+use layline::types::{FixedDecimal, Instrument, LatencyMetric, PriceLevel};
 
 const SNAPSHOT_LIMIT: u16 = 50;
 
@@ -74,10 +74,15 @@ impl DepthSnapshotSource for HttpDepthSnapshots {
             let bids = body.bids.len();
             let asks = body.asks.len();
             info!("{url}: sequence {sequence}, {bids} bids, {asks} asks");
+            let monotonic_time_nanoseconds = get_monotonic_timestamp_nanoseconds();
+            let latency_metric = LatencyMetric::new_with_wall_time(
+                get_current_timestamp_nanoseconds(),
+                monotonic_time_nanoseconds,
+            );
             Ok(OrderBookSnapshot {
                 sequence,
                 exchange_time_nanoseconds: None,
-                received_time_nanoseconds: get_current_timestamp_nanoseconds(),
+                latency_metric,
                 bids: body.bids.into_iter().map(PriceLevel::from).collect(),
                 asks: body.asks.into_iter().map(PriceLevel::from).collect(),
             })

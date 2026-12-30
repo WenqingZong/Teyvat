@@ -12,7 +12,7 @@ use super::ring_format::{
     MAX_PAYLOAD_WORDS, RawMmap, RingSpec, SLOT_VERSION_BYTES, decode_market_data,
     header_matches_spec, pack_instrument,
 };
-use crate::time::get_current_timestamp_nanoseconds;
+use crate::time::get_monotonic_timestamp_nanoseconds;
 use crate::types::{Instrument, MarketData, MarketDataType, Subscription};
 
 /// Maximum messages drained from one ring in a single `poll` call so a burst on a high-volume
@@ -170,7 +170,7 @@ impl RingReader {
                 break;
             }
 
-            let received_at_nanoseconds = get_current_timestamp_nanoseconds();
+            let received_at_nanoseconds = get_monotonic_timestamp_nanoseconds();
             self.next_sequence.set(sequence + 1);
 
             let Some(instrument) = self.filter.match_packed(words[0]) else {

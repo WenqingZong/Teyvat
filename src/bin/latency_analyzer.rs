@@ -114,7 +114,7 @@ impl SnapshotPrinter {
     }
 }
 
-/// Whether `interval` has passed since the topic was last printed. A wall clock that went backwards
+/// Whether `interval` has passed since the topic was last printed. A receive time that went backwards
 /// makes nothing due until it catches up, rather than printing every message.
 fn snapshot_is_due(
     last_printed_at_option: Option<NonZeroU64>,
@@ -441,7 +441,7 @@ mod latency_bench {
     use crate::steal::StealTime;
     use layline::celestia::Sample;
     use layline::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
-    use layline::time::get_current_timestamp_nanoseconds;
+    use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
     use layline::types::{MarketData, RingKey};
     use strategy::MarketDataConsumer;
 
@@ -535,10 +535,8 @@ mod latency_bench {
         }
     }
 
-    /// Network latency is recorded only when the venue and this machine agree that the venue event came
-    /// first. A negative difference means the clocks disagree, which makes every network number in the
-    /// window untrustworthy: the samples are counted, not recorded, and the window reports no network
-    /// percentiles.
+    /// Network latency records positive samples in its histogram and counts negative samples
+    /// separately so one clock-skew outlier does not discard the whole window's percentiles.
     struct NetworkLatencySamples {
         negative_count: u64,
         positive_nanoseconds: Histogram<u64>,
@@ -551,12 +549,6 @@ mod latency_bench {
                 positive_nanoseconds: histogram(),
             }
         }
-    }
-
-    #[derive(Debug, thiserror::Error, Eq, PartialEq)]
-    enum NetworkLatencyError {
-        #[error("a negative network latency was recorded")]
-        NegativeLatencyRecorded,
     }
 
     impl NetworkLatencySamples {
@@ -573,23 +565,11 @@ mod latency_bench {
             self.negative_count
         }
 
-        fn positive_sample_count(&self) -> u64 {
-            self.positive_nanoseconds.len()
-        }
-
-        /// The caller must have at least one positive sample and no negative one; the report builder
-        /// checks both before calling this.
-        fn percentiles(&self) -> Result<Percentiles, NetworkLatencyError> {
-            if self.negative_count > 0 {
-                return Err(NetworkLatencyError::NegativeLatencyRecorded);
+        fn percentiles(&self) -> Option<Percentiles> {
+            if self.positive_nanoseconds.is_empty() {
+                return None;
             }
-            Ok(Percentiles {
-                p50: self.positive_nanoseconds.value_at_quantile(0.5),
-                p90: self.positive_nanoseconds.value_at_quantile(0.9),
-                p99: self.positive_nanoseconds.value_at_quantile(0.99),
-                p999: self.positive_nanoseconds.value_at_quantile(0.999),
-                max: self.positive_nanoseconds.max(),
-            })
+            Some(latency_percentiles(&self.positive_nanoseconds))
         }
     }
 
@@ -659,10 +639,13 @@ mod latency_bench {
         /// Closes the current window and hands it to the reporter. The polling thread calls this after
         /// `flush_requested` returns true, so the window ends between two polls rather than inside one.
         pub fn close_window(&mut self) {
-            let window_end_nanoseconds = get_current_timestamp_nanoseconds();
-            if window_end_nanoseconds <= self.window_start_nanoseconds {
-                panic!("the wall clock did not advance: the latency window cannot be closed");
-            }
+            let now_wall = get_current_timestamp_nanoseconds();
+            let window_end_nanoseconds = if now_wall <= self.window_start_nanoseconds {
+                warn!("wall clock did not advance across latency window; clamping window_end");
+                self.window_start_nanoseconds
+            } else {
+                now_wall
+            };
             let window_start_nanoseconds = self.window_start_nanoseconds;
             self.window_start_nanoseconds = window_end_nanoseconds;
             let record = Record {
@@ -688,7 +671,7 @@ mod latency_bench {
             if rest_backfill {
                 return;
             }
-            let handled_at_nanoseconds = get_current_timestamp_nanoseconds();
+            let handled_at_nanoseconds = get_monotonic_timestamp_nanoseconds();
             let latency_metric = data.latency_metric();
             let kernel_receive_time_nanoseconds =
                 latency_metric.kernel_receive_time_nanoseconds.get();
@@ -698,35 +681,27 @@ mod latency_bench {
             let tls_decoded_time_nanoseconds = latency_metric.tls_decoded_time_nanoseconds.get();
             let parsed_time_nanoseconds = latency_metric.parsed_time_nanoseconds.get();
             let write_time_nanoseconds = latency_metric.write_time_nanoseconds.get();
-            let provider_latency_nanoseconds = write_time_nanoseconds
-                .checked_sub(kernel_receive_time_nanoseconds)
-                .expect("the provider writes a message after it receives it");
-            let provider_wait_nanoseconds = user_space_receive_time_nanoseconds
-                .checked_sub(kernel_receive_time_nanoseconds)
-                .expect("the provider reads a message after the kernel receives it");
-            let provider_decode_nanoseconds = tls_decoded_time_nanoseconds
-                .checked_sub(decode_start_time_nanoseconds)
-                .expect("the provider decodes a message after it starts decoding it");
-            let provider_parse_nanoseconds = parsed_time_nanoseconds
-                .checked_sub(tls_decoded_time_nanoseconds)
-                .expect("the provider parses a message after it decodes it");
-            let provider_publish_queue_nanoseconds = write_time_nanoseconds
-                .checked_sub(parsed_time_nanoseconds)
-                .expect("the provider writes a message after it parses it");
+            let provider_latency_nanoseconds =
+                write_time_nanoseconds.saturating_sub(kernel_receive_time_nanoseconds);
+            let provider_wait_nanoseconds =
+                user_space_receive_time_nanoseconds.saturating_sub(kernel_receive_time_nanoseconds);
+            let provider_decode_nanoseconds =
+                tls_decoded_time_nanoseconds.saturating_sub(decode_start_time_nanoseconds);
+            let provider_parse_nanoseconds =
+                parsed_time_nanoseconds.saturating_sub(tls_decoded_time_nanoseconds);
+            let provider_publish_queue_nanoseconds =
+                write_time_nanoseconds.saturating_sub(parsed_time_nanoseconds);
             let provider_queue_nanoseconds = decode_start_time_nanoseconds
-                .checked_sub(user_space_receive_time_nanoseconds)
-                .expect("the provider starts decoding after the socket read returns")
+                .saturating_sub(user_space_receive_time_nanoseconds)
                 .saturating_add(provider_publish_queue_nanoseconds);
             let transport_latency_nanoseconds = received_at_nanoseconds
                 .get()
-                .checked_sub(write_time_nanoseconds)
-                .expect("the strategy receives a message after the provider writes it");
+                .saturating_sub(write_time_nanoseconds);
             // The reader stamps `received_at_nanoseconds` before it deserializes the ring payload, so
             // this span covers the strategy's parse and dispatch, not only the time after parsing.
             let strategy_parse_latency_nanoseconds = handled_at_nanoseconds
                 .get()
-                .checked_sub(received_at_nanoseconds.get())
-                .expect("the strategy handles a message after it receives it");
+                .saturating_sub(received_at_nanoseconds.get());
             let samples = self.samples.entry(data.topic().ring_key()).or_default();
             samples.record(
                 ProviderLatencies {
@@ -742,13 +717,10 @@ mod latency_bench {
             if let MarketData::Bbo(bbo) = data
                 && let Some(exchange_time_nanoseconds) = bbo.exchange_time_nanoseconds
             {
-                // Unlike the provider/transport spans above, a `None` here does not mean the local
-                // clock went backwards: the venue's clock can simply be ahead of this machine's. That
-                // still makes the window's network measurement untrustworthy, but it is an expected
-                // environment problem rather than a broken local clock, so `record_network_latency`
-                // counts it instead of panicking with `expect`.
-                let network_latency_nanoseconds =
-                    kernel_receive_time_nanoseconds.checked_sub(exchange_time_nanoseconds.get());
+                let network_latency_nanoseconds = latency_metric
+                    .kernel_receive_wall_time_nanoseconds
+                    .get()
+                    .checked_sub(exchange_time_nanoseconds.get());
                 samples.record_network_latency(network_latency_nanoseconds);
             }
         }
@@ -824,8 +796,6 @@ mod latency_bench {
             .into_iter()
             .map(|(ring_key, samples)| {
                 let sample_count = samples.provider_nanoseconds.len();
-                // A negative count explains a missing network column, so Phanes and the database can
-                // tell clock disagreement from a ring that never had a BBO exchange time.
                 let negative_network_sample_count = samples
                     .network_latency_nanoseconds
                     .as_ref()
@@ -833,7 +803,7 @@ mod latency_bench {
                 let network = samples
                     .network_latency_nanoseconds
                     .as_ref()
-                    .and_then(network_latency_percentiles);
+                    .and_then(NetworkLatencySamples::percentiles);
                 (
                     ring_key,
                     LatencyPercentiles {
@@ -867,24 +837,6 @@ mod latency_bench {
             p99: samples_nanoseconds.value_at_quantile(0.99),
             p999: samples_nanoseconds.value_at_quantile(0.999),
             max: samples_nanoseconds.max(),
-        }
-    }
-
-    fn network_latency_percentiles(
-        samples_nanoseconds: &NetworkLatencySamples,
-    ) -> Option<Percentiles> {
-        if samples_nanoseconds.positive_sample_count() == 0 {
-            return None;
-        }
-        match samples_nanoseconds.percentiles() {
-            Ok(percentiles) => Some(percentiles),
-            Err(error) => {
-                let negative_count = samples_nanoseconds.negative_count();
-                warn!(
-                    "dropping network latency percentiles: {error} ({negative_count} negative samples)"
-                );
-                None
-            }
         }
     }
 
@@ -976,7 +928,7 @@ mod latency_bench {
         }
 
         fn now_nanoseconds() -> NonZeroU64 {
-            get_current_timestamp_nanoseconds()
+            get_monotonic_timestamp_nanoseconds()
         }
 
         fn histogram_from(values: impl IntoIterator<Item = u64>) -> Histogram<u64> {
@@ -1231,50 +1183,54 @@ mod latency_bench {
         }
 
         #[test]
-        fn a_negative_network_latency_drops_the_network_percentiles() {
+        fn negative_network_samples_are_counted_without_discarding_positive_percentiles() {
             let (records, mut receiver) = unbounded_channel();
             let mut bench = LatencyBench::with_manual_window(records);
             let now = now_nanoseconds();
             let metric = latency_metric(now.get(), 1_000, 2_000);
-            let receive_time = metric.kernel_receive_time_nanoseconds.get();
-            // The venue event is later than the local receive time: the clocks disagree.
-            let exchange_time = NonZeroU64::new(receive_time + 5_000).expect("not zero");
-            on_market_data(&mut bench, &bbo(metric, Some(exchange_time)), now);
+            let receive_wall_time = metric.kernel_receive_wall_time_nanoseconds.get();
+            let later_exchange_time = NonZeroU64::new(receive_wall_time + 5_000).expect("not zero");
+            let earlier_exchange_time =
+                NonZeroU64::new(receive_wall_time - 4_000).expect("not zero");
+            on_market_data(&mut bench, &bbo(metric, Some(later_exchange_time)), now);
+            on_market_data(&mut bench, &bbo(metric, Some(earlier_exchange_time)), now);
 
             let report = close_and_receive(&mut bench, &mut receiver);
             let bbo_report = report
                 .latencies
                 .get(&ring_key(MarketDataType::Bbo))
                 .expect("the BBO ring is present");
-            assert!(bbo_report.network.is_none());
+            let network = bbo_report
+                .network
+                .as_ref()
+                .expect("positive samples are still reported");
+            assert_relative(network.p50, 4_000.0);
             assert_eq!(1, bbo_report.negative_network_sample_count);
         }
 
         #[test]
-        fn a_negative_network_latency_is_only_counted() {
+        fn all_negative_network_samples_report_no_percentiles() {
             let mut samples = NetworkLatencySamples::default();
             samples.record(None);
             assert_eq!(1, samples.negative_count());
-            assert_eq!(0, samples.positive_sample_count());
-            assert_eq!(
-                Err(NetworkLatencyError::NegativeLatencyRecorded),
-                samples.percentiles()
-            );
+            assert!(samples.percentiles().is_none());
         }
 
-        /// A provider that writes before it receives means the wall clock went backwards, which is a
-        /// broken machine, not a sample to skip.
         #[test]
-        #[should_panic(expected = "the provider writes a message after it receives it")]
-        fn a_backwards_provider_clock_panics() {
-            let (reports, _receiver) = unbounded_channel();
+        fn a_backwards_provider_timestamp_saturates_without_panicking() {
+            let (reports, mut receiver) = unbounded_channel();
             let mut bench = LatencyBench::with_manual_window(reports);
             let now = now_nanoseconds();
             let mut backwards_metric =
                 LatencyMetric::new(NonZeroU64::new(2_000).expect("not zero"));
-            // Bypass the record methods to exercise the analyzer's defensive check.
-            backwards_metric.write_time_nanoseconds = NonZeroU64::new(1_000).expect("not zero");
+            backwards_metric.record_write(NonZeroU64::new(1_000).expect("not zero"));
             on_market_data(&mut bench, &bbo(backwards_metric, None), now);
+            let report = close_and_receive(&mut bench, &mut receiver);
+            let bbo_report = report
+                .latencies
+                .get(&ring_key(MarketDataType::Bbo))
+                .expect("the BBO ring is present");
+            assert_eq!(0, bbo_report.provider.p50);
         }
 
         #[test]
@@ -1289,6 +1245,18 @@ mod latency_bench {
                 now,
             );
             bench.close_window();
+        }
+
+        #[test]
+        fn a_wall_clock_that_did_not_advance_clamps_the_window_end() {
+            let (reports, mut receiver) = unbounded_channel();
+            let mut bench = LatencyBench::with_manual_window(reports);
+            let window_start = NonZeroU64::new(u64::MAX).expect("u64::MAX is not zero");
+            bench.window_start_nanoseconds = window_start;
+            bench.close_window();
+            let record = receiver.try_recv().expect("a record is expected");
+            assert_eq!(window_start, record.window_start_nanoseconds);
+            assert_eq!(window_start, record.window_end_nanoseconds);
         }
 
         #[tokio::test]

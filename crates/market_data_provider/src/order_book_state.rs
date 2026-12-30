@@ -22,8 +22,8 @@ pub(crate) struct OrderBookSnapshot {
     pub(crate) sequence: u64,
     /// The venue's time for the snapshot, if it has one; REST snapshots usually do not.
     pub(crate) exchange_time_nanoseconds: Option<NonZeroU64>,
-    /// When the connector received the snapshot.
-    pub(crate) received_time_nanoseconds: NonZeroU64,
+    /// The snapshot's latency metric, used when the book publishes with no later diff.
+    pub(crate) latency_metric: LatencyMetric,
     pub(crate) bids: Vec<PriceLevel>,
     pub(crate) asks: Vec<PriceLevel>,
 }
@@ -140,10 +140,7 @@ impl OrderBookState {
             Some(update) => {
                 self.order_book(update.exchange_time_nanoseconds, update.latency_metric)
             }
-            None => self.order_book(
-                snapshot.exchange_time_nanoseconds,
-                LatencyMetric::new(snapshot.received_time_nanoseconds),
-            ),
+            None => self.order_book(snapshot.exchange_time_nanoseconds, snapshot.latency_metric),
         })
     }
 
@@ -260,7 +257,7 @@ mod tests {
         OrderBookSnapshot {
             sequence,
             exchange_time_nanoseconds: None,
-            received_time_nanoseconds: NonZeroU64::new(1).expect("not zero"),
+            latency_metric: LatencyMetric::new(NonZeroU64::new(1).expect("not zero")),
             bids: levels(bids),
             asks: levels(asks),
         }
@@ -303,6 +300,26 @@ mod tests {
             Some(NonZeroU64::new(2).expect("not zero")),
             order_book.exchange_time_nanoseconds
         );
+    }
+
+    #[test]
+    fn a_snapshot_only_book_keeps_the_snapshot_latency_metric() {
+        let latency_metric = LatencyMetric::new_with_wall_time(
+            NonZeroU64::new(1_000).expect("not zero"),
+            NonZeroU64::new(2_000).expect("not zero"),
+        );
+        let mut state = OrderBookState::new(instrument());
+        let mut snapshot = snapshot(
+            1,
+            &[(fixed("100"), fixed("1"))],
+            &[(fixed("101"), fixed("1"))],
+        );
+        snapshot.latency_metric = latency_metric;
+        let order_book = state
+            .apply_snapshot(snapshot)
+            .expect("the snapshot is ready");
+        assert_eq!(None, order_book.exchange_time_nanoseconds);
+        assert_eq!(latency_metric, order_book.latency_metric);
     }
 
     #[test]

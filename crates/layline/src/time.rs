@@ -1,7 +1,18 @@
-//! Wall-clock readings and venue timestamp unit conversions shared by every service. Hot paths take
-//! `get_current_timestamp_nanoseconds`, a plain integer; nothing on them formats dates.
+//! Wall-clock and monotonic readings and venue timestamp unit conversions shared by every service.
+//! Hot paths take plain integer nanoseconds; nothing on them formats dates.
+//!
+//! - [`get_current_timestamp_nanoseconds`] reads `CLOCK_REALTIME` (Unix epoch): use it for
+//!   external protocols (Gnosis, Celestia, ClickHouse, exchange signing, venue-time comparisons).
+//! - [`get_monotonic_timestamp_nanoseconds`] reads `CLOCK_MONOTONIC`: use it for internal latency
+//!   and elapsed-time measurement across processes on the same Linux host.
 
+#[cfg(target_os = "linux")]
+use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
+#[cfg(not(target_os = "linux"))]
+use std::sync::OnceLock;
+#[cfg(not(target_os = "linux"))]
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
@@ -25,9 +36,39 @@ pub fn get_current_timestamp_nanoseconds() -> NonZeroU64 {
     NonZeroU64::new(since_unix_epoch().as_nanos() as u64).expect("Failed to convert timestamp")
 }
 
-/// Wall-clock source, so tests can pin timestamps. Timers use tokio time, which tests pause instead.
+/// Monotonic nanoseconds from `CLOCK_MONOTONIC` (Linux vDSO), shared across every process on the
+/// same machine and immune to NTP/wall-clock steps.
+#[cfg(target_os = "linux")]
+pub fn get_monotonic_timestamp_nanoseconds() -> NonZeroU64 {
+    let mut timespec = MaybeUninit::<libc::timespec>::uninit();
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, timespec.as_mut_ptr()) };
+    assert_eq!(result, 0, "CLOCK_MONOTONIC is always supported on Linux");
+    let timespec = unsafe { timespec.assume_init() };
+    let seconds = u64::try_from(timespec.tv_sec).expect("CLOCK_MONOTONIC seconds are non-negative");
+    let nanoseconds =
+        u64::try_from(timespec.tv_nsec).expect("CLOCK_MONOTONIC nanoseconds are non-negative");
+    let total = seconds
+        .saturating_mul(NANOSECONDS_PER_SECOND)
+        .saturating_add(nanoseconds)
+        .max(1);
+    NonZeroU64::new(total).expect("clamped to at least 1")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn get_monotonic_timestamp_nanoseconds() -> NonZeroU64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+    NonZeroU64::new(elapsed.saturating_add(1)).expect("non-zero")
+}
+
+/// Time source injectable in tests. Wall-clock timestamps use [`Self::now`]; internal latency
+/// measurements use [`Self::monotonic_now`].
 pub trait Clock {
+    /// Wall-clock nanoseconds since the Unix epoch (`CLOCK_REALTIME`).
     fn now(&self) -> NonZeroU64;
+
+    /// Monotonic nanoseconds (`CLOCK_MONOTONIC`) for internal latency and elapsed intervals.
+    fn monotonic_now(&self) -> NonZeroU64;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -36,6 +77,10 @@ pub struct RealClock;
 impl Clock for RealClock {
     fn now(&self) -> NonZeroU64 {
         get_current_timestamp_nanoseconds()
+    }
+
+    fn monotonic_now(&self) -> NonZeroU64 {
+        get_monotonic_timestamp_nanoseconds()
     }
 }
 
@@ -88,6 +133,8 @@ mod tests {
     fn real_clock_moves_forward() {
         let first_nanoseconds = RealClock.now();
         assert!(RealClock.now() >= first_nanoseconds);
+        let first_monotonic = RealClock.monotonic_now();
+        assert!(RealClock.monotonic_now() >= first_monotonic);
     }
 
     #[test]

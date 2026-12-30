@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use reqwest::{Client, StatusCode};
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::SecretBox;
 use serde::Deserialize;
 use url::Url;
 
@@ -16,7 +16,7 @@ use super::{GNOSIS_PATH, Gnosis, Initiator, Request, Response};
 use crate::build::RELEASE_BUILD;
 use crate::config::transport_is_acceptable;
 use crate::http::REQUEST_TIMEOUT;
-use crate::noise::{StaticKey, deserialize_key};
+use crate::noise::{StaticKey, clone_key, deserialize_key};
 use crate::time::get_current_timestamp_nanoseconds;
 
 /// The `[gnosis_client]` table of the config. Like Phanes itself, each service has its own key
@@ -112,12 +112,8 @@ impl GnosisClient<Client> {
         let client = Client::builder().timeout(REQUEST_TIMEOUT).build()?;
         Ok(Self {
             url: config.url.clone(),
-            client_gnosis_private_key: Arc::new(SecretBox::new(Box::new(
-                *config.client_gnosis_private_key.expose_secret(),
-            ))),
-            phanes_gnosis_public_key: Arc::new(SecretBox::new(Box::new(
-                *config.phanes_gnosis_public_key.expose_secret(),
-            ))),
+            client_gnosis_private_key: Arc::new(clone_key(&config.client_gnosis_private_key)),
+            phanes_gnosis_public_key: Arc::new(clone_key(&config.phanes_gnosis_public_key)),
             http: client,
         })
     }
