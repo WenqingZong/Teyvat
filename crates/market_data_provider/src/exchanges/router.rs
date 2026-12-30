@@ -234,12 +234,11 @@ mod tests {
             .set_topics(&strategy_name, &HashSet::new(), &topics)
             .await;
         assert!(failures.is_empty(), "{failures:?}");
-        assert!(topics.iter().all(|topic| {
-            topic
-                .ring_key()
-                .file_path(directory.path(), &strategy_name)
-                .exists()
-        }));
+        assert!(
+            topics
+                .iter()
+                .all(|topic| { topic.ring_key().file_path(directory.path()).exists() })
+        );
         assert!(
             router
                 .set_topics(&strategy_name, &topics, &HashSet::new())

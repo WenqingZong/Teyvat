@@ -1,6 +1,7 @@
-use rkyv::{Archive, Deserialize, Serialize};
+use strum::FromRepr;
 
-#[derive(Archive, Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, FromRepr, PartialEq)]
+#[repr(u8)]
 pub enum Side {
     Buy,
     Sell,

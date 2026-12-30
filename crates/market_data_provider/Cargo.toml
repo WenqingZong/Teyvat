@@ -26,7 +26,6 @@ url.workspace = true
 layline-testing.workspace = true
 chrono.workspace = true
 criterion.workspace = true
-rkyv.workspace = true
 tempfile.workspace = true
 # Paused tokio time, so heartbeat tests take no wall time.
 tokio = { workspace = true, features = ["test-util"] }

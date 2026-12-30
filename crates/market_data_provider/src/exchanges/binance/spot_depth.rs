@@ -3,7 +3,6 @@
 use std::future::Future;
 
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
 use serde::Deserialize;
 use tracing::info;
 use url::Url;
@@ -14,7 +13,7 @@ use crate::order_book_state::OrderBookSnapshot;
 use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
 use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{Instrument, PriceLevel};
+use layline::types::{FixedDecimal, Instrument, PriceLevel};
 
 const SNAPSHOT_LIMIT: u16 = 50;
 
@@ -35,8 +34,8 @@ pub(crate) struct HttpDepthSnapshots {
 struct SnapshotBody {
     #[serde(rename = "lastUpdateId")]
     last_update_id: u64,
-    bids: Vec<(Decimal, Decimal)>,
-    asks: Vec<(Decimal, Decimal)>,
+    bids: Vec<(FixedDecimal, FixedDecimal)>,
+    asks: Vec<(FixedDecimal, FixedDecimal)>,
 }
 
 impl HttpDepthSnapshots {

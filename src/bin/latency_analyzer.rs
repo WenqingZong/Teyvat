@@ -892,14 +892,12 @@ mod latency_bench {
     mod tests {
         use std::num::NonZeroU64;
 
-        use rust_decimal::Decimal;
-
         use super::*;
         use layline::build::GIT_COMMIT_HASH;
         use layline::testing::{test_kline, test_order_book};
         use layline::types::{
-            Bbo, Currency, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType,
-            OrderBook, Side, Topic, Trade, UnderlyingType,
+            Bbo, Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketData,
+            MarketDataType, OrderBook, Side, Topic, Trade, UnderlyingType,
         };
 
         /// The most a reported percentile may differ from the exact one.
@@ -938,10 +936,10 @@ mod latency_bench {
                 instrument: instrument(),
                 exchange_time_nanoseconds,
                 latency_metric,
-                ask_price: Decimal::ONE,
-                ask_size: Decimal::ONE,
-                bid_price: Decimal::ONE,
-                bid_size: Decimal::ONE,
+                ask_price: FixedDecimal::ONE,
+                ask_size: FixedDecimal::ONE,
+                bid_price: FixedDecimal::ONE,
+                bid_size: FixedDecimal::ONE,
                 sequence: 1,
             })
         }
@@ -954,8 +952,8 @@ mod latency_bench {
                 instrument: instrument(),
                 exchange_time_nanoseconds,
                 latency_metric,
-                price: Decimal::ONE,
-                size: Decimal::ONE,
+                price: FixedDecimal::ONE,
+                size: FixedDecimal::ONE,
                 taker_side: Side::Buy,
                 sequence: 2,
             })

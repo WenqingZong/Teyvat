@@ -57,13 +57,12 @@ pub trait Strategy {
 
 #[cfg(test)]
 mod tests {
-    use rust_decimal::{Decimal, dec};
-
     use super::*;
     use layline::testing::{test_kline, test_order_book, test_price, test_trade};
     use layline::time::get_current_timestamp_nanoseconds;
     use layline::types::{
-        Bbo, Currency, Exchange, Instrument, LatencyMetric, Side, Trade, UnderlyingType,
+        Bbo, Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, Side, Trade,
+        UnderlyingType,
     };
 
     #[derive(Default)]
@@ -72,8 +71,8 @@ mod tests {
         trade_sequences: Vec<u64>,
         aggregate_trade_sequences: Vec<u64>,
         order_book_sequences: Vec<u64>,
-        mark_prices: Vec<Decimal>,
-        index_prices: Vec<Decimal>,
+        mark_prices: Vec<FixedDecimal>,
+        index_prices: Vec<FixedDecimal>,
         kline_open_times: Vec<NonZeroU64>,
     }
 
@@ -129,18 +128,18 @@ mod tests {
             instrument: instrument(),
             exchange_time_nanoseconds: None,
             latency_metric: LatencyMetric::new(now_nanoseconds),
-            ask_price: Decimal::ONE,
-            ask_size: Decimal::ONE,
-            bid_price: Decimal::ONE,
-            bid_size: Decimal::ONE,
+            ask_price: FixedDecimal::ONE,
+            ask_size: FixedDecimal::ONE,
+            bid_price: FixedDecimal::ONE,
+            bid_size: FixedDecimal::ONE,
             sequence: 1,
         });
         let trade = MarketData::Trade(Trade {
             instrument: instrument(),
             exchange_time_nanoseconds: None,
             latency_metric: LatencyMetric::new(now_nanoseconds),
-            price: Decimal::ONE,
-            size: Decimal::ONE,
+            price: FixedDecimal::ONE,
+            size: FixedDecimal::ONE,
             taker_side: Side::Sell,
             sequence: 2,
         });
@@ -180,8 +179,9 @@ mod tests {
         assert_eq!(vec![2], recorder.trade_sequences);
         assert_eq!(vec![3], recorder.aggregate_trade_sequences);
         assert_eq!(vec![4], recorder.order_book_sequences);
-        assert_eq!(vec![dec!(101.5)], recorder.mark_prices);
-        assert_eq!(vec![dec!(101.5)], recorder.index_prices);
+        let expected_price: FixedDecimal = "101.5".parse().expect("valid");
+        assert_eq!(vec![expected_price], recorder.mark_prices);
+        assert_eq!(vec![expected_price], recorder.index_prices);
         assert_eq!(
             vec![NonZeroU64::new(1_796_203_200_000_000_000).expect("not zero")],
             recorder.kline_open_times

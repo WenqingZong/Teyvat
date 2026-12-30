@@ -20,7 +20,7 @@ use layline::provider_api::{
     KlineHistoryResponse, ProviderInfo, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH,
     SubscribedResponse, Subscription, SubscriptionRequest, SubscriptionResponse, UNSUBSCRIBE_PATH,
 };
-use layline::shared_memory::{MarketDataReader, MarketDataWriter, SerializedMarketData};
+use layline::shared_memory::{MarketDataReader, MarketDataWriter};
 use layline::testing::{test_kline, write_secret_file};
 use layline::types::{
     Currency, Exchange, Instrument, MarketData, MarketDataType, StrategyName, Topic, UnderlyingType,
@@ -218,7 +218,7 @@ fn receive_all(subscriptions: &[Subscription]) -> HashSet<Topic> {
     let deadline = Instant::now() + RECEIVE_TIMEOUT;
     while received.len() < subscriptions.len() && Instant::now() < deadline {
         market_data_reader
-            .poll(|data: MarketData, _received_at_nanoseconds| {
+            .poll(|data: &MarketData, _received_at_nanoseconds| {
                 received.insert(data.topic());
             })
             .expect("poll is expected to not fail");
@@ -258,12 +258,12 @@ async fn subscribing_to_klines_does_not_replay_an_earlier_bar() {
     let directory = tempdir().expect("temp dir creation is expected to not fail");
     let topic = okx_bitcoin_spot_kline();
     let stale_open_time = NonZeroU64::new(1_000).expect("not zero");
-    let writer = MarketDataWriter::open(directory.path(), &strategy_name, topic.ring_key())
+    let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
         .expect("writer open is expected to not fail");
-    writer.publish(&SerializedMarketData::new(&MarketData::Kline(test_kline(
+    writer.publish(&MarketData::Kline(test_kline(
         topic.instrument,
         stale_open_time,
-    ))));
+    )));
     drop(writer);
 
     let address = start_provider(directory.path(), LONG_LEASE).await;
@@ -283,7 +283,7 @@ async fn subscribing_to_klines_does_not_replay_an_earlier_bar() {
         let deadline = Instant::now() + RECEIVE_TIMEOUT;
         while open_time_option.is_none() && Instant::now() < deadline {
             market_data_reader
-                .poll(|data: MarketData, _received_at_nanoseconds| {
+                .poll(|data: &MarketData, _received_at_nanoseconds| {
                     if let MarketData::Kline(kline) = data {
                         open_time_option = Some(kline.open_time_nanoseconds);
                     }
@@ -349,8 +349,8 @@ async fn topic_stays_subscribed_until_its_last_strategy_leaves() {
             &topics(),
         ));
         assert!(
-            first.iter().all(|(topic, path)| second[topic] != *path),
-            "each strategy is expected to read its own rings"
+            first.iter().all(|(topic, path)| second[topic] == *path),
+            "every strategy shares the same global SPMC ring path per topic"
         );
         assert_eq!(topics(), subscribed_topics(address));
 

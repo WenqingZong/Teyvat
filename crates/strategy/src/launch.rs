@@ -301,7 +301,7 @@ mod tests {
     use layline::provider_api::{
         InstrumentSubscription, SubscriptionRequest, SubscriptionResponse,
     };
-    use layline::shared_memory::{MarketDataWriter, SerializedMarketData};
+    use layline::shared_memory::MarketDataWriter;
     use layline::testing::{test_bbo, test_instrument, test_topic, write_secret_file};
     use layline::types::{Currency, Instrument, MarketData, MarketDataType, UnderlyingType};
 
@@ -401,9 +401,9 @@ mod tests {
         let directory = tempdir().expect("tempdir");
         let strategy_name = "test_consumer".to_owned();
         let topic = test_topic(okx_perp(), MarketDataType::Bbo);
-        let writer = MarketDataWriter::open(directory.path(), &strategy_name, topic.ring_key())
-            .expect("ring");
-        let ring_path = topic.ring_key().file_path(directory.path(), &strategy_name);
+        let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
+            .expect("a fresh temporary ring must accept its test writer");
+        let ring_path = topic.ring_key().file_path(directory.path());
         let provider_address = spawn_fake_provider(ring_path);
         let http_port = free_port();
 
@@ -444,7 +444,7 @@ ETH-USDC-PERP = ["BBO"]
         impl MarketDataConsumer for OneShotConsumer {
             fn on_start(&mut self) {
                 let message = MarketData::Bbo(test_bbo(self.instrument, 42));
-                self.writer.publish(&SerializedMarketData::new(&message));
+                self.writer.publish(&message);
             }
 
             fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
@@ -470,9 +470,9 @@ ETH-USDC-PERP = ["BBO"]
         let directory = tempdir().expect("tempdir");
         let strategy_name = "test_trading".to_owned();
         let topic = test_topic(okx_perp(), MarketDataType::Bbo);
-        let writer = MarketDataWriter::open(directory.path(), &strategy_name, topic.ring_key())
-            .expect("ring");
-        let ring_path = topic.ring_key().file_path(directory.path(), &strategy_name);
+        let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
+            .expect("a fresh temporary ring must accept its test writer");
+        let ring_path = topic.ring_key().file_path(directory.path());
         let provider_address = spawn_fake_provider(ring_path);
         let http_port = free_port();
 
@@ -516,7 +516,7 @@ ETH-USDC-PERP = ["BBO"]
         impl Strategy for OneShotStrategy {
             fn on_start(&mut self, _context: &mut ExecutionContext<'_>) {
                 let message = MarketData::Bbo(test_bbo(self.instrument, 99));
-                self.writer.publish(&SerializedMarketData::new(&message));
+                self.writer.publish(&message);
             }
 
             fn on_market_data(

@@ -102,12 +102,12 @@ use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::path::PathBuf;
 
-use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub use crate::types::{ConnectedApi, ConnectedApis, Subscription};
 use crate::types::{
-    Exchange, Instrument, InstrumentRule, Kline, LatencyMetric, MarketDataType, StrategyName, Topic,
+    Exchange, FixedDecimal, Instrument, InstrumentRule, Kline, LatencyMetric, MarketDataType,
+    StrategyName, Topic,
 };
 
 pub const HEALTH_PATH: &str = "/health";
@@ -163,12 +163,12 @@ pub struct KlineHistoryRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(from = "KlineHistoryBarTuple", into = "KlineHistoryBarTuple")]
 pub struct KlineHistoryBar {
-    pub open_price: Decimal,
-    pub close_price: Decimal,
-    pub high_price: Decimal,
-    pub low_price: Decimal,
-    pub base_volume: Decimal,
-    pub quote_volume: Decimal,
+    pub open_price: FixedDecimal,
+    pub close_price: FixedDecimal,
+    pub high_price: FixedDecimal,
+    pub low_price: FixedDecimal,
+    pub base_volume: FixedDecimal,
+    pub quote_volume: FixedDecimal,
     pub open_time_nanoseconds: NonZeroU64,
     pub close_time_nanoseconds: NonZeroU64,
 }
@@ -210,12 +210,12 @@ impl KlineHistoryBar {
 /// volume, open time, close time.
 #[derive(Deserialize, Serialize)]
 struct KlineHistoryBarTuple(
-    #[serde(with = "rust_decimal::serde::str")] Decimal,
-    #[serde(with = "rust_decimal::serde::str")] Decimal,
-    #[serde(with = "rust_decimal::serde::str")] Decimal,
-    #[serde(with = "rust_decimal::serde::str")] Decimal,
-    #[serde(with = "rust_decimal::serde::str")] Decimal,
-    #[serde(with = "rust_decimal::serde::str")] Decimal,
+    FixedDecimal,
+    FixedDecimal,
+    FixedDecimal,
+    FixedDecimal,
+    FixedDecimal,
+    FixedDecimal,
     NonZeroU64,
     NonZeroU64,
 );

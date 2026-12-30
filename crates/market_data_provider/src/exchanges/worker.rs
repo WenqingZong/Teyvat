@@ -1,10 +1,11 @@
-use std::collections::hash_map::Entry;
+use std::array::from_fn;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use strum::EnumCount;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::select;
 use tokio::spawn;
@@ -16,8 +17,33 @@ use tracing::{info, warn};
 
 use super::ExchangeConnector;
 use layline::affinity::{CoreId, pin_current_thread};
-use layline::shared_memory::{MarketDataWriter, SerializedMarketData};
-use layline::types::{Exchange, MarketData, RingKey, StrategyName, Topic};
+use layline::shared_memory::MarketDataWriter;
+use layline::types::{
+    Exchange, MarketData, MarketDataType, RingKey, StrategyName, Topic, UnderlyingType,
+};
+
+/// Spot has every type except mark price, so the global writer table needs one fewer slot than
+/// the full `UnderlyingType * MarketDataType` product.
+const SPOT_RING_SLOT_COUNT: usize = MarketDataType::COUNT - 1;
+const RING_SLOT_COUNT: usize = SPOT_RING_SLOT_COUNT + MarketDataType::COUNT;
+
+/// The slot of this ring in the worker's writer table; `None` for the spot mark price combination,
+/// which has no venue stream and no ring.
+const fn writer_slot_index(ring_key: RingKey) -> Option<usize> {
+    let type_index = ring_key.market_data_type.index();
+    match ring_key.underlying_type {
+        UnderlyingType::Spot => {
+            if matches!(ring_key.market_data_type, MarketDataType::MarkPrice) {
+                None
+            } else if type_index > MarketDataType::MarkPrice.index() {
+                Some(type_index - 1)
+            } else {
+                Some(type_index)
+            }
+        }
+        UnderlyingType::Perpetual => Some(SPOT_RING_SLOT_COUNT + type_index),
+    }
+}
 
 /// A command to one exchange worker.
 enum WorkerCommand {
@@ -102,8 +128,8 @@ impl WorkerHandle {
     }
 }
 
-/// bcast writers are `!Send`, so each exchange gets its own thread that owns its connector and every strategy's rings.
-/// The connector need not be `Send` either, so `new_connector` builds it on that thread.
+/// `MarketDataWriter` is `!Send` (exclusive raw mmap writer), so each exchange gets its own thread
+/// that owns its connector and global SPMC rings. The connector need not be `Send` either.
 pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     root_directory: &Path,
     demo: bool,
@@ -150,6 +176,7 @@ async fn run_worker<Connector: ExchangeConnector>(
         connector: new_connector(),
         root_directory,
         strategies: HashMap::new(),
+        writers: from_fn(|_| None),
     };
     worker.run(commands).await;
 }
@@ -157,37 +184,16 @@ async fn run_worker<Connector: ExchangeConnector>(
 struct ExchangeWorker<Connector> {
     connector: Connector,
     root_directory: PathBuf,
-    /// Every strategy this worker publishes to; a strategy leaves with its last topic.
-    strategies: HashMap<StrategyName, StrategyRings>,
-}
-
-/// One strategy's topics on this exchange and the rings they are written into.
-#[derive(Default)]
-struct StrategyRings {
-    topics: HashSet<Topic>,
-    writers: HashMap<RingKey, MarketDataWriter>,
-}
-
-impl StrategyRings {
-    /// The strategy's writer for `ring_key`, opening the ring on first use.
-    fn writer(
-        &mut self,
-        root_directory: &Path,
-        strategy_name: &StrategyName,
-        ring_key: RingKey,
-    ) -> Result<&mut MarketDataWriter> {
-        if let Entry::Vacant(entry) = self.writers.entry(ring_key) {
-            entry.insert(MarketDataWriter::open(
-                root_directory,
-                strategy_name,
-                ring_key,
-            )?);
-        }
-        Ok(self
-            .writers
-            .get_mut(&ring_key)
-            .expect("the writer was opened above"))
-    }
+    /// Per-strategy topic holdings on this exchange, used only for venue subscription ref-counting.
+    strategies: HashMap<StrategyName, HashSet<Topic>>,
+    /// Global SPMC writers indexed directly by the valid `(UnderlyingType, MarketDataType)`
+    /// combinations (13 slots; spot has no `MarkPrice`) for O(1) publish.
+    ///
+    /// NOTE: One global ring is shared by every instrument of its `(Exchange, UnderlyingType,
+    /// MarketDataType)`: a burst in one instrument consumes the shared 8 MiB capacity, and an
+    /// overrun skips unrelated instruments for every reader. Per-instrument rings or larger rings
+    /// are an option if benchmarks show this matters; not changed here.
+    writers: [Option<MarketDataWriter>; RING_SLOT_COUNT],
 }
 
 impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
@@ -205,31 +211,42 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                     if reply_sender.send(failures).is_err() {
                         warn!("{} requester went away before the reply", Connector::EXCHANGE);
                     }
+                    self.strategies.retain(|_, held| !held.is_empty());
+                    if self.strategies.is_empty() {
+                        break;
+                    }
                 }
                 data = self.connector.next_event() => self.publish(&data),
-            }
-            // A strategy with neither topics nor rings is gone; writers opened for a topic whose
-            // venue subscription failed are kept so the next `set_topics` can reuse them.
-            self.strategies
-                .retain(|_, rings| !rings.topics.is_empty() || !rings.writers.is_empty());
-            if self.strategies.is_empty() {
-                break;
             }
         }
         self.connector.disconnect().await;
     }
 
-    /// Opens the rings of the added topics, then has the exchange send the topics no strategy wanted
-    /// before and stop the ones no strategy wants any more.
+    fn ensure_writer(&mut self, ring_key: RingKey) -> Result<()> {
+        let Some(slot) = writer_slot_index(ring_key) else {
+            bail!("{ring_key} has no ring: spot has no mark price");
+        };
+        if self.writers[slot].is_none() {
+            self.writers[slot] = Some(MarketDataWriter::open(&self.root_directory, ring_key)?);
+        }
+        Ok(())
+    }
+
+    /// Opens the global rings of any newly needed `RingKey`, then subscribes to topics no strategy
+    /// wanted before and unsubscribes topics no strategy wants any more.
     async fn set_topics(
         &mut self,
         strategy_name: &StrategyName,
         topics: &HashSet<Topic>,
     ) -> WorkerReply {
         let mut failures = WorkerReply::new();
-        let rings = self.strategies.entry(strategy_name.clone()).or_default();
-        let dropped: Vec<Topic> = rings.topics.difference(topics).copied().collect();
-        let added: Vec<Topic> = topics.difference(&rings.topics).copied().collect();
+        let existing_topics = self
+            .strategies
+            .get(strategy_name)
+            .cloned()
+            .unwrap_or_default();
+        let dropped: Vec<Topic> = existing_topics.difference(topics).copied().collect();
+        let added: Vec<Topic> = topics.difference(&existing_topics).copied().collect();
         let mut opened = HashSet::new();
         for topic in added {
             // The router groups topics by exchange, so a topic of another exchange is a bug; the
@@ -239,8 +256,8 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                 exchange, topic.instrument.exchange,
                 "{exchange} worker was sent {topic}"
             );
-            match rings.writer(&self.root_directory, strategy_name, topic.ring_key()) {
-                Ok(_) => {
+            match self.ensure_writer(topic.ring_key()) {
+                Ok(()) => {
                     opened.insert(topic);
                 }
                 Err(error) => {
@@ -259,23 +276,18 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
         {
             failures.extend(failed_reply(&newly_wanted, &format!("{error:#}")));
         }
-        let rings = self
-            .strategies
-            .get_mut(strategy_name)
-            .expect("the strategy was registered above");
+
+        let strategy_topics = self.strategies.entry(strategy_name.clone()).or_default();
         for topic in opened.iter().filter(|topic| !failures.contains_key(topic)) {
-            let path = topic
-                .ring_key()
-                .file_path(&self.root_directory, strategy_name);
+            let path = topic.ring_key().file_path(&self.root_directory);
             let path = path.display();
             info!("publishing {topic} to {path}");
-            rings.topics.insert(*topic);
+            strategy_topics.insert(*topic);
         }
         for topic in &dropped {
-            rings.topics.remove(topic);
+            strategy_topics.remove(topic);
         }
-        let used: HashSet<RingKey> = rings.topics.iter().map(Topic::ring_key).collect();
-        rings.writers.retain(|ring_key, _| used.contains(ring_key));
+        self.drop_unused_writers();
 
         let unwanted: HashSet<Topic> = dropped
             .into_iter()
@@ -295,33 +307,49 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
         failures
     }
 
+    fn drop_unused_writers(&mut self) {
+        let mut active = [false; RING_SLOT_COUNT];
+        for topics in self.strategies.values() {
+            for topic in topics {
+                if let Some(slot) = writer_slot_index(topic.ring_key()) {
+                    active[slot] = true;
+                }
+            }
+        }
+        for (slot, is_active) in active.into_iter().enumerate() {
+            if !is_active {
+                self.writers[slot] = None;
+            }
+        }
+    }
+
     /// Whether any strategy reads `topic`, so the exchange must keep sending it.
     fn is_wanted(&self, topic: &Topic) -> bool {
         self.strategies
             .values()
-            .any(|rings| rings.topics.contains(topic))
+            .any(|topics| topics.contains(topic))
     }
 
-    /// Serializes once, then writes the same bytes into the ring of every strategy that reads the topic.
+    /// Writes `data` once into its global SPMC ring with O(1) array indexing and zero allocations.
     fn publish(&self, data: &MarketData) {
-        let serialized = SerializedMarketData::new(data);
-        let topic = serialized.topic();
-        for rings in self
-            .strategies
-            .values()
-            .filter(|rings| rings.topics.contains(&topic))
-        {
-            rings.writers[&topic.ring_key()].publish(&serialized);
+        let ring_key = data.topic().ring_key();
+        let Some(slot) = writer_slot_index(ring_key) else {
+            return;
+        };
+        if let Some(writer) = &self.writers[slot] {
+            writer.publish(data);
         }
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::HashSet;
     use std::fs::create_dir_all;
     use std::future::pending;
 
     use anyhow::bail;
+    use strum::IntoEnumIterator;
     use tempfile::tempdir;
     use tokio::time::sleep;
 
@@ -339,6 +367,33 @@ pub(super) mod tests {
     const POLL_INTERVAL: Duration = Duration::from_millis(1);
     /// Two synthetic ticks, so every topic a ring carries shows up at least once.
     const SAMPLED_MESSAGE_COUNT: usize = 4;
+
+    #[test]
+    fn ring_slots_cover_every_valid_market_data_type_once() {
+        let mut slots = HashSet::new();
+        for underlying_type in [UnderlyingType::Spot, UnderlyingType::Perpetual] {
+            for market_data_type in MarketDataType::iter() {
+                let ring_key = RingKey {
+                    exchange: Exchange::Binance,
+                    underlying_type,
+                    market_data_type,
+                };
+                if underlying_type == UnderlyingType::Spot
+                    && market_data_type == MarketDataType::MarkPrice
+                {
+                    assert!(writer_slot_index(ring_key).is_none());
+                    continue;
+                }
+                let slot = writer_slot_index(ring_key).expect("a valid ring key has a slot");
+                assert!(slot < RING_SLOT_COUNT);
+                assert!(
+                    slots.insert(slot),
+                    "duplicate slot {slot} for {underlying_type}/{market_data_type}"
+                );
+            }
+        }
+        assert_eq!(slots.len(), RING_SLOT_COUNT);
+    }
 
     /// Resolves once the worker thread has dropped its command receiver.
     pub(in crate::exchanges) async fn wait_until_stopped(worker: &WorkerHandle) {
@@ -402,15 +457,14 @@ pub(super) mod tests {
             .expect("spawning a worker is expected to not fail")
     }
 
-    /// The distinct topics among the next messages of the strategy's ring that carries `topic`.
-    async fn next_topics(
-        root_directory: &Path,
-        strategy_name: &StrategyName,
-        topic: Topic,
-    ) -> HashSet<Topic> {
+    /// The distinct topics observed by a reader subscribed to `subscriptions`.
+    async fn next_topics(root_directory: &Path, topics_to_read: &[Topic]) -> HashSet<Topic> {
+        let subscriptions: Vec<_> = topics_to_read
+            .iter()
+            .map(|topic| test_subscription(root_directory, *topic))
+            .collect();
         let reader =
-            MarketDataReader::open(&[test_subscription(root_directory, strategy_name, topic)])
-                .expect("reader open is expected to not fail");
+            MarketDataReader::open(&subscriptions).expect("reader open is expected to not fail");
         let mut topics = Vec::new();
         timeout(DATA_TIMEOUT, async {
             while topics.len() < SAMPLED_MESSAGE_COUNT {
@@ -438,12 +492,11 @@ pub(super) mod tests {
 
         let reply = worker.set_topics(&first_strategy_name, &topics).await;
         assert!(reply.is_empty(), "{reply:?}");
-        assert!(topics.iter().all(|topic| {
-            topic
-                .ring_key()
-                .file_path(directory.path(), &first_strategy_name)
-                .exists()
-        }));
+        assert!(
+            topics
+                .iter()
+                .all(|topic| topic.ring_key().file_path(directory.path()).exists())
+        );
         assert!(
             worker
                 .set_topics(&first_strategy_name, &topics)
@@ -487,11 +540,11 @@ pub(super) mod tests {
 
         assert_eq!(
             HashSet::from([bitcoin, ether]),
-            next_topics(directory.path(), &first_strategy_name, bitcoin).await
+            next_topics(directory.path(), &[bitcoin, ether]).await
         );
         assert_eq!(
             HashSet::from([bitcoin]),
-            next_topics(directory.path(), &second_strategy_name, bitcoin).await
+            next_topics(directory.path(), &[bitcoin]).await
         );
 
         assert!(
@@ -502,7 +555,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             HashSet::from([bitcoin]),
-            next_topics(directory.path(), &second_strategy_name, bitcoin).await
+            next_topics(directory.path(), &[bitcoin]).await
         );
     }
 
@@ -578,6 +631,7 @@ pub(super) mod tests {
             connector: OkxConnector::new(),
             root_directory: directory.path().to_owned(),
             strategies: HashMap::new(),
+            writers: from_fn(|_| None),
         };
         let binance_topic = Topic {
             instrument: Instrument {
@@ -596,11 +650,8 @@ pub(super) mod tests {
         let first_strategy_name = StrategyName::from(FIRST_STRATEGY_NAME);
         let directory = tempdir().expect("temp dir creation is expected to not fail");
         let bbo = bitcoin_topic(MarketDataType::Bbo);
-        create_dir_all(
-            bbo.ring_key()
-                .file_path(directory.path(), &first_strategy_name),
-        )
-        .expect("creating the ring path as a directory is expected to not fail");
+        create_dir_all(bbo.ring_key().file_path(directory.path()))
+            .expect("creating the ring path as a directory is expected to not fail");
         let worker = spawn(directory.path(), OkxConnector::new);
         let reply = worker
             .set_topics(&first_strategy_name, &HashSet::from([bbo]))

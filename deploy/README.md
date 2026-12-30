@@ -162,7 +162,7 @@ deploy/latency_analyzer/latency_analyzer.sh install
 
 `strategy.toml` 是所有策略与消费者共用的格式，字段见[模板](latency_analyzer/strategy.example.toml)和 [`architecture/latency_analyzer.md`](../architecture/latency_analyzer.md)。模板默认是实盘（`demo = false`）的全量订阅；demo 环境用 `deploy/latency_analyzer/strategy.demo.example.toml`，它只列出 demo 交易所返回为 `TRADING` 的品种：
 
-- `strategy_name`：策略名，也是它在 `/dev/shm/market_data_provider/` 下的 ring 目录名；
+- `strategy_name`：策略名，用于订阅归属、租约和上报；全局 ring 文件不再按策略名分目录；
 - `provider_address`：行情服务的 HTTP 地址，即 `127.0.0.1:<market_data_provider.toml 的 port>`；
 - `http_port`：本地控制 API 在 `127.0.0.1:<http_port>`，只有 `GET /info` 和 `GET /connected_apis`；同机多个进程要用不同端口；
 - `demo`：必须与行情服务配置的 `demo` 一致，否则每个订阅请求都被拒绝（400）；

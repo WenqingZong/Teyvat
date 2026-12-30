@@ -28,11 +28,11 @@ const SHUTDOWN_CHECK_SPIN_MASK: u64 = 0xFF;
 
 /// Source of shared-memory market data for Hot Core 1.
 pub trait MarketDataSource {
-    fn poll<OnData: FnMut(MarketData, NonZeroU64)>(&mut self, on_data: OnData) -> Result<usize>;
+    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(&mut self, on_data: OnData) -> Result<usize>;
 }
 
 impl MarketDataSource for MarketDataReader {
-    fn poll<OnData: FnMut(MarketData, NonZeroU64)>(&mut self, on_data: OnData) -> Result<usize> {
+    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(&mut self, on_data: OnData) -> Result<usize> {
         MarketDataReader::poll(self, on_data)
     }
 }
@@ -62,7 +62,7 @@ impl<Source: MarketDataSource, TimeSource: Clock> ConsumerCore<Source, TimeSourc
         let handled = self
             .market_data_source
             .poll(|data, received_at_nanoseconds| {
-                consumer.on_market_data(&data, received_at_nanoseconds);
+                consumer.on_market_data(data, received_at_nanoseconds);
             })?;
         self.spin_count = self.spin_count.wrapping_add(1);
         if handled > 0 || (self.spin_count & IDLE_CHECK_SPIN_MASK) == 0 {
@@ -206,7 +206,7 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
             };
             self.market_data_source
                 .poll(|data, received_at_nanoseconds| {
-                    strategy.on_market_data(&data, received_at_nanoseconds, &mut context);
+                    strategy.on_market_data(data, received_at_nanoseconds, &mut context);
                 })?
         };
 
@@ -276,7 +276,7 @@ mod tests {
     }
 
     impl MarketDataSource for QueueMarketDataSource {
-        fn poll<OnData: FnMut(MarketData, NonZeroU64)>(
+        fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
             &mut self,
             mut on_data: OnData,
         ) -> Result<usize> {
@@ -285,7 +285,7 @@ mod tests {
             };
             let count = batch.len();
             for (data, timestamp) in batch {
-                on_data(data, timestamp);
+                on_data(&data, timestamp);
             }
             Ok(count)
         }

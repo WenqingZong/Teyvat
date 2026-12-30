@@ -32,7 +32,7 @@ execution = 3
 - 一个热 CPU 不能出现在 `housekeeping` 里，它的 SMT 兄弟也不能；两个热角色不能共享一个物理核；配置的 CPU 必须是该 node 上的在线 CPU，并且在该进程当前允许的 CPU 集合（`sched_getaffinity`）里（例如服务被 systemd 的 `CPUAffinity` 或 `taskset` 收窄后，把热核排除在外就会在这里拒绝启动）。校验在每次服务启动时做，失败时服务拒绝启动。
 - 同一台机器上 provider 和所有策略必须使用同一个 `numa_node`，各自的热 CPU 不能重叠，任何服务的 `housekeeping` 不能包含其它服务热 CPU 的兄弟核。这些跨进程规则单份配置校验不了，由 `affinity_validator` 检查。
 
-开发机（双路 E5-2680 v4，node 0 的物理核对应逻辑 CPU `0-13`、兄弟 `28-41`）上验证过的布局是：CPU 1 给 `Binance-worker`，CPU 2 给 `latency_analyzer` 的 poller，CPU 3 给 `market_data_recorder` 的 poller（如果跑），三个进程的 `housekeeping` 都是 `"0,4-13,28,32-41"`，`numa_node = 0`；CPU 0 留给 housekeeping，node 1 留给开发机的其它工作负载。对应热核的 SMT 兄弟 29、30、31 由内核隔离参数一起隔离，不能出现在 housekeeping 里。每个服务进程的所有线程都限制在 node 0，所以 ring 页（由 provider worker 第一次写入时分配）、策略的直方图和进程堆都在 node 0。不需要 `numactl --membind`。换 node 或换机器时，`/dev/shm` 里已有的 ring 页仍在旧 node；必须先停两端、清掉对应 ring 目录再启动，页才会在新 node 上分配。
+开发机（双路 E5-2680 v4，node 0 的物理核对应逻辑 CPU `0-13`、兄弟 `28-41`）上验证过的布局是：CPU 1 给 `Binance-worker`，CPU 2 给 `latency_analyzer` 的 poller，CPU 3 给 `market_data_recorder` 的 poller（如果跑），三个进程的 `housekeeping` 都是 `"0,4-13,28,32-41"`，`numa_node = 0`；CPU 0 留给 housekeeping，node 1 留给开发机的其它工作负载。对应热核的 SMT 兄弟 29、30、31 由内核隔离参数一起隔离，不能出现在 housekeeping 里。每个服务进程的所有线程都限制在 node 0，所以 ring 页（由 provider worker 在打开 ring 时通过 `posix_fallocate` 预分配）、策略的直方图和进程堆都在 node 0。不需要 `numactl --membind`。换 node 或换机器时，`/dev/shm` 里已有的 ring 页仍在旧 node；必须先停两端、清掉对应 ring 文件再启动，页才会在新 node 上分配。
 
 ## 应用
 

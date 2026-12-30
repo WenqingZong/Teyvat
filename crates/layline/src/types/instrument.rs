@@ -1,23 +1,11 @@
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{Currency, Exchange, UnderlyingType};
 
-#[derive(
-    Archive,
-    Clone,
-    Copy,
-    Debug,
-    Deserialize,
-    Eq,
-    Hash,
-    PartialEq,
-    RkyvDeserialize,
-    RkyvSerialize,
-    Serialize,
-)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Instrument {
     pub exchange: Exchange,
     pub base: Currency,

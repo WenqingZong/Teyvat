@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use strum::{Display, EnumIter};
+use strum::{Display, EnumCount, EnumIter, FromRepr};
 
 /// Serde spelling matches `Display`, so JSON keys read like ring paths.
 #[derive(
@@ -8,8 +8,10 @@ use strum::{Display, EnumIter};
     Debug,
     Deserialize,
     Display,
+    EnumCount,
     EnumIter,
     Eq,
+    FromRepr,
     Hash,
     Ord,
     PartialEq,
@@ -36,6 +38,27 @@ pub enum MarketDataType {
     #[serde(rename = "K_LINE")]
     #[strum(serialize = "K_LINE")]
     Kline = 7,
+}
+
+impl MarketDataType {
+    /// Deterministic reader poll order: latency-critical top-of-book updates first, low-frequency
+    /// bars last.
+    pub const fn poll_priority(self) -> usize {
+        match self {
+            Self::Bbo => 0,
+            Self::OrderBook => 1,
+            Self::Trade => 2,
+            Self::AggregateTrade => 3,
+            Self::MarkPrice => 4,
+            Self::IndexPrice => 5,
+            Self::Kline => 6,
+        }
+    }
+
+    /// Zero-based dense index (`0..Self::COUNT`), used to index flat per-type tables.
+    pub const fn index(self) -> usize {
+        (self as usize) - 1
+    }
 }
 
 #[cfg(test)]

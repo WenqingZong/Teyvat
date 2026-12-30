@@ -1,9 +1,8 @@
 use std::num::NonZeroU64;
 
-use rkyv::{Archive, Deserialize, Serialize};
-
 /// Provider-side timestamps; `exchange_time_nanoseconds` stays outside because the venue supplies it.
-#[derive(Archive, Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LatencyMetric {
     /// When the Linux kernel received the last packet of the socket read that delivered this message.
     /// This is the software receive timestamp of `SO_TIMESTAMPING`, so it is taken before the worker

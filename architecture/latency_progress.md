@@ -171,4 +171,4 @@
 
 当前阶段 3 是阶段 2 加上 Binance connector 的优先 endpoint 轮询。全量订阅所有 ring 的 provider p99 中位数从阶段 2 的 5144.57 µs 降到 822.27 µs，但距离 600 µs 仍有差距；剩余尾部主要是同一 worker 上多个 endpoint/stream 仍串行处理，以及每条消息仍要经过 async `select!`、payload 解析、序列化和 ring 写入。
 
-尚未测试的方向仍在 [`plan/latency.md`](../plan/latency.md)，主要是 ring 预映射、现货 trades 帧整帧发布和更远的自研定长槽 ring。阶段 3 之后的优先候选是把不同 endpoint/stream group 拆成独立 worker（一连接一 worker，ring 仍单写者），或在单连接内做有界 drain 和批量 ring 写入；这些需要先补设计再实现。每完成一层，用相同的 180 秒方法补一个阶段，并更新上面的表格。
+尚未测试的方向仍在 [`plan/latency.md`](../plan/latency.md)，主要是 ring 大页和现货 trades 帧整帧发布；ring 预分配（`posix_fallocate` + `MAP_POPULATE`）和自研定长槽 ring 已经实现，见 [`market_data_provider.md`](market_data_provider.md)。阶段 3 之后的优先候选是把不同 endpoint/stream group 拆成独立 worker（一连接一 worker，ring 仍单写者），或在单连接内做有界 drain 和批量 ring 写入；这些需要先补设计再实现。每完成一层，用相同的 180 秒方法补一个阶段，并更新上面的表格。

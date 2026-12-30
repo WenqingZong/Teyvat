@@ -1,32 +1,27 @@
 use std::num::NonZeroU64;
 
-use rkyv::{Archive, Deserialize, Serialize};
-use rust_decimal::Decimal;
-
-use crate::types::rkyv_decimal::RkyvDecimal;
-use crate::types::{Instrument, LatencyMetric};
+use crate::types::{FixedDecimal, Instrument, LatencyMetric};
 
 /// The number of levels kept on each side; strategies need only the top of the book.
 pub const ORDER_BOOK_DEPTH: u8 = 10;
 
-#[derive(Archive, Clone, Copy, Debug, Deserialize, Serialize)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PriceLevel {
-    #[rkyv(with = RkyvDecimal)]
-    pub price: Decimal,
-    #[rkyv(with = RkyvDecimal)]
-    pub size: Decimal,
+    pub price: FixedDecimal,
+    pub size: FixedDecimal,
 }
 
 impl PriceLevel {
     pub const EMPTY: Self = Self {
-        price: Decimal::ZERO,
-        size: Decimal::ZERO,
+        price: FixedDecimal::ZERO,
+        size: FixedDecimal::ZERO,
     };
 }
 
 /// Venues send each level as a positional `(price, size)` pair.
-impl From<(Decimal, Decimal)> for PriceLevel {
-    fn from((price, size): (Decimal, Decimal)) -> Self {
+impl From<(FixedDecimal, FixedDecimal)> for PriceLevel {
+    fn from((price, size): (FixedDecimal, FixedDecimal)) -> Self {
         Self { price, size }
     }
 }
@@ -35,7 +30,8 @@ impl From<(Decimal, Decimal)> for PriceLevel {
 /// `ask_count` entries are valid; level 0 is the best price, bids descend and asks ascend.
 ///
 /// This is the wire message; a connector's local book is reduced to it just before publishing.
-#[derive(Archive, Clone, Copy, Debug, Deserialize, Serialize)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OrderBook {
     pub instrument: Instrument,
     pub exchange_time_nanoseconds: Option<NonZeroU64>,

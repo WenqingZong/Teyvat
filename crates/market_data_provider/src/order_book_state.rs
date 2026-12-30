@@ -6,10 +6,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 
-use rust_decimal::Decimal;
 use thiserror::Error;
 
-use layline::types::{Instrument, LatencyMetric, ORDER_BOOK_DEPTH, OrderBook, PriceLevel};
+use layline::types::{
+    FixedDecimal, Instrument, LatencyMetric, ORDER_BOOK_DEPTH, OrderBook, PriceLevel,
+};
 
 /// A snapshot normally takes a few hundred milliseconds; this many updates means something is wrong.
 const MAX_BUFFERED_UPDATES: usize = 1024;
@@ -67,8 +68,8 @@ pub(crate) enum OrderBookUpdateOutcome {
 #[derive(Debug)]
 pub(crate) struct OrderBookState {
     instrument: Instrument,
-    bids: BTreeMap<Decimal, Decimal>,
-    asks: BTreeMap<Decimal, Decimal>,
+    bids: BTreeMap<FixedDecimal, FixedDecimal>,
+    asks: BTreeMap<FixedDecimal, FixedDecimal>,
     last_sequence: u64,
     synced: bool,
     buffered: VecDeque<OrderBookUpdate>,
@@ -199,7 +200,7 @@ impl OrderBookState {
 
 fn fill_levels<'a>(
     destination: &mut [PriceLevel; ORDER_BOOK_DEPTH as usize],
-    levels: impl Iterator<Item = (&'a Decimal, &'a Decimal)>,
+    levels: impl Iterator<Item = (&'a FixedDecimal, &'a FixedDecimal)>,
 ) -> u8 {
     let mut count = 0;
     for (slot, (price, size)) in destination.iter_mut().zip(levels) {
@@ -212,7 +213,7 @@ fn fill_levels<'a>(
     count
 }
 
-fn apply_levels(book: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
+fn apply_levels(book: &mut BTreeMap<FixedDecimal, FixedDecimal>, levels: &[PriceLevel]) {
     for level in levels {
         if level.size.is_zero() {
             book.remove(&level.price);
@@ -224,11 +225,13 @@ fn apply_levels(book: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
 
 #[cfg(test)]
 mod tests {
-    use rust_decimal::dec;
-
     use super::*;
     use layline::testing::test_instrument;
     use layline::types::{Currency, Exchange, UnderlyingType};
+
+    fn fixed(text: &str) -> FixedDecimal {
+        text.parse().expect("valid test fixed decimal")
+    }
 
     fn instrument() -> Instrument {
         test_instrument(
@@ -239,7 +242,7 @@ mod tests {
         )
     }
 
-    fn levels(levels: &[(Decimal, Decimal)]) -> Vec<PriceLevel> {
+    fn levels(levels: &[(FixedDecimal, FixedDecimal)]) -> Vec<PriceLevel> {
         levels
             .iter()
             .map(|(price, size)| PriceLevel {
@@ -251,8 +254,8 @@ mod tests {
 
     fn snapshot(
         sequence: u64,
-        bids: &[(Decimal, Decimal)],
-        asks: &[(Decimal, Decimal)],
+        bids: &[(FixedDecimal, FixedDecimal)],
+        asks: &[(FixedDecimal, FixedDecimal)],
     ) -> OrderBookSnapshot {
         OrderBookSnapshot {
             sequence,
@@ -266,8 +269,8 @@ mod tests {
     fn update(
         first_sequence: u64,
         last_sequence: u64,
-        bids: &[(Decimal, Decimal)],
-        asks: &[(Decimal, Decimal)],
+        bids: &[(FixedDecimal, FixedDecimal)],
+        asks: &[(FixedDecimal, FixedDecimal)],
     ) -> OrderBookUpdate {
         OrderBookUpdate {
             first_sequence,
@@ -284,13 +287,13 @@ mod tests {
         let mut state = OrderBookState::new(instrument());
         assert_eq!(
             OrderBookUpdateOutcome::Buffered,
-            state.apply_update(update(2, 3, &[], &[(dec!(101), dec!(1))]))
+            state.apply_update(update(2, 3, &[], &[(fixed("101"), fixed("1"))]))
         );
         let order_book = state
             .apply_snapshot(snapshot(
                 2,
-                &[(dec!(100), dec!(1))],
-                &[(dec!(101), dec!(1))],
+                &[(fixed("100"), fixed("1"))],
+                &[(fixed("101"), fixed("1"))],
             ))
             .expect("the snapshot overlaps");
         assert_eq!(1, order_book.bids().len());
@@ -308,8 +311,8 @@ mod tests {
         state
             .apply_snapshot(snapshot(
                 5,
-                &[(dec!(100), dec!(1))],
-                &[(dec!(101), dec!(1))],
+                &[(fixed("100"), fixed("1"))],
+                &[(fixed("101"), fixed("1"))],
             ))
             .expect("the snapshot is ready");
         assert_eq!(
@@ -324,8 +327,8 @@ mod tests {
         state
             .apply_snapshot(snapshot(
                 5,
-                &[(dec!(100), dec!(1))],
-                &[(dec!(101), dec!(1))],
+                &[(fixed("100"), fixed("1"))],
+                &[(fixed("101"), fixed("1"))],
             ))
             .expect("the snapshot is ready");
         assert_eq!(
@@ -340,11 +343,11 @@ mod tests {
         state
             .apply_snapshot(snapshot(
                 1,
-                &[(dec!(100), dec!(1))],
-                &[(dec!(101), dec!(1))],
+                &[(fixed("100"), fixed("1"))],
+                &[(fixed("101"), fixed("1"))],
             ))
             .expect("the snapshot is ready");
-        let outcome = state.apply_update(update(2, 2, &[(dec!(100), dec!(0))], &[]));
+        let outcome = state.apply_update(update(2, 2, &[(fixed("100"), FixedDecimal::ZERO)], &[]));
         let OrderBookUpdateOutcome::Published {
             exchange_time_nanoseconds,
             latency_metric,
@@ -359,21 +362,31 @@ mod tests {
     #[test]
     fn the_ten_best_levels_are_published() {
         let mut state = OrderBookState::new(instrument());
-        let bids: Vec<_> = (0..20)
-            .map(|index| (dec!(100) - Decimal::from(index), dec!(1)))
+        let bids: Vec<_> = (0..20_i64)
+            .map(|index| {
+                (
+                    FixedDecimal::from_i64(100 - index).expect("valid"),
+                    FixedDecimal::ONE,
+                )
+            })
             .collect();
-        let asks: Vec<_> = (0..20)
-            .map(|index| (dec!(101) + Decimal::from(index), dec!(1)))
+        let asks: Vec<_> = (0..20_i64)
+            .map(|index| {
+                (
+                    FixedDecimal::from_i64(101 + index).expect("valid"),
+                    FixedDecimal::ONE,
+                )
+            })
             .collect();
         let order_book = state
             .apply_snapshot(snapshot(1, &bids, &asks))
             .expect("the snapshot is ready");
         assert_eq!(10, order_book.bids().len());
         assert_eq!(10, order_book.asks().len());
-        assert_eq!(dec!(100), order_book.bids()[0].price);
-        assert_eq!(dec!(91), order_book.bids()[9].price);
-        assert_eq!(dec!(101), order_book.asks()[0].price);
-        assert_eq!(dec!(110), order_book.asks()[9].price);
+        assert_eq!(fixed("100"), order_book.bids()[0].price);
+        assert_eq!(fixed("91"), order_book.bids()[9].price);
+        assert_eq!(fixed("101"), order_book.asks()[0].price);
+        assert_eq!(fixed("110"), order_book.asks()[9].price);
     }
 
     #[test]

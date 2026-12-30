@@ -1,22 +1,21 @@
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
-use strum::{Display, EnumString};
+use strum::{Display, EnumCount, EnumString, FromRepr};
 
 #[derive(
-    Archive,
     Clone,
     Copy,
     Debug,
     Deserialize,
     Display,
+    EnumCount,
     EnumString,
     Eq,
+    FromRepr,
     Hash,
     PartialEq,
-    RkyvDeserialize,
-    RkyvSerialize,
     Serialize,
 )]
+#[repr(u8)]
 pub enum UnderlyingType {
     #[serde(rename = "SPOT")]
     #[strum(to_string = "SPOT")]

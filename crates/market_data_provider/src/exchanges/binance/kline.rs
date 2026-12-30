@@ -5,7 +5,6 @@ use std::num::NonZeroU64;
 
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
-use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use tracing::info;
@@ -17,7 +16,8 @@ use layline::rate_limit::RateLimiter;
 use layline::rest::RestClient;
 use layline::time::{get_current_timestamp_nanoseconds, milliseconds_to_nanoseconds};
 use layline::types::{
-    Instrument, KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline, LatencyMetric,
+    FixedDecimal, Instrument, KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline,
+    LatencyMetric,
 };
 
 /// How many history requests may be in flight at once. The host rate limit still controls the total
@@ -31,17 +31,17 @@ pub(super) struct KlinePayload {
     #[serde(rename = "t")]
     open_time_milliseconds: u64,
     #[serde(rename = "o")]
-    open_price: Decimal,
+    open_price: FixedDecimal,
     #[serde(rename = "h")]
-    high_price: Decimal,
+    high_price: FixedDecimal,
     #[serde(rename = "l")]
-    low_price: Decimal,
+    low_price: FixedDecimal,
     #[serde(rename = "c")]
-    close_price: Decimal,
+    close_price: FixedDecimal,
     #[serde(rename = "v")]
-    base_volume: Decimal,
+    base_volume: FixedDecimal,
     #[serde(rename = "q")]
-    quote_volume: Decimal,
+    quote_volume: FixedDecimal,
     /// The venue's close time, one millisecond before the next open; `into_kline` checks that it
     /// aligns to exactly one interval after the open.
     #[serde(rename = "T")]
@@ -64,13 +64,13 @@ pub(super) struct WsKlineMessage {
 #[derive(Deserialize)]
 struct RawKlineArray(
     u64,
-    Decimal,
-    Decimal,
-    Decimal,
-    Decimal,
-    Decimal,
+    FixedDecimal,
+    FixedDecimal,
+    FixedDecimal,
+    FixedDecimal,
+    FixedDecimal,
     u64,
-    Decimal,
+    FixedDecimal,
     IgnoredAny,
     IgnoredAny,
     IgnoredAny,
@@ -252,10 +252,12 @@ pub(super) fn align_to_interval(open_time_milliseconds: u64) -> NonZeroU64 {
 
 #[cfg(test)]
 mod tests {
-    use rust_decimal::dec;
-
     use super::*;
     use layline::types::{Currency, Exchange, UnderlyingType};
+
+    fn fixed(text: &str) -> FixedDecimal {
+        text.parse().expect("valid test fixed decimal")
+    }
 
     fn instrument() -> Instrument {
         Instrument {
@@ -295,12 +297,12 @@ mod tests {
         assert_eq!(2, raw_klines.len());
         let raw_kline = &raw_klines[0];
         assert_eq!(1_796_203_200_000, raw_kline.open_time_milliseconds);
-        assert_eq!(dec!(59992.94), raw_kline.open_price);
-        assert_eq!(dec!(60002.04), raw_kline.high_price);
-        assert_eq!(dec!(59921.66), raw_kline.low_price);
-        assert_eq!(dec!(59972.30), raw_kline.close_price);
-        assert_eq!(dec!(19.1033), raw_kline.base_volume);
-        assert_eq!(dec!(1145492.5622174), raw_kline.quote_volume);
+        assert_eq!(fixed("59992.94"), raw_kline.open_price);
+        assert_eq!(fixed("60002.04"), raw_kline.high_price);
+        assert_eq!(fixed("59921.66"), raw_kline.low_price);
+        assert_eq!(fixed("59972.30"), raw_kline.close_price);
+        assert_eq!(fixed("19.1033"), raw_kline.base_volume);
+        assert_eq!(fixed("1145492.5622174"), raw_kline.quote_volume);
     }
 
     #[test]
@@ -331,10 +333,10 @@ mod tests {
             kline.close_time_nanoseconds
         );
         assert_eq!(None, kline.exchange_time_nanoseconds);
-        assert_eq!(dec!(59992.94), kline.open_price);
-        assert_eq!(dec!(59972.30), kline.close_price);
-        assert_eq!(dec!(19.1033), kline.base_volume);
-        assert_eq!(dec!(1145492.5622174), kline.quote_volume);
+        assert_eq!(fixed("59992.94"), kline.open_price);
+        assert_eq!(fixed("59972.30"), kline.close_price);
+        assert_eq!(fixed("19.1033"), kline.base_volume);
+        assert_eq!(fixed("1145492.5622174"), kline.quote_volume);
     }
 
     #[test]
@@ -386,7 +388,7 @@ mod tests {
         )
         .expect("a websocket k line object parses");
         assert!(object.is_closed);
-        assert_eq!(dec!(1.5), object.payload.close_price);
+        assert_eq!(fixed("1.5"), object.payload.close_price);
     }
 
     #[test]

@@ -4,11 +4,9 @@
 
 ## 1. 提速方向（按预期收益和代价排序，每项先在 Tokyo 实测再决定是否保留）
 
-### 1.1 ring 预先映射【待定】
+### 1.1 ring 放到大页【待定】
 
-- **做法：** 写端和读端打开 ring 时，用 memmap2 的 `MmapOptions::populate()`（`MAP_POPULATE`）一次性映射全部页面，写端那一侧会同时分配 tmpfs 页。**预期：** 消除 ring 写满一圈之前的预热期（新映射的页在第一次写入时才分配，写端和读端都要处理缺页，这段时间 transport p99 偏高），重启后立即进入稳态，transport p99 回落到稳态水平。**验证：** 在 Tokyo 重启两个服务后，前 4 个窗口的 transport p99 应与稳态相同。
-- **代价：** 每个 ring 打开时多花一次 8 MiB 的映射（毫秒级，不在热路径上）；每个策略最多 64 MiB 的 `/dev/shm` 从按需分配变成立即占用。Tokyo 的 12 GB 内存没有问题，Osaka 只有 1 GB，要算一下余量。
-- **后续可选：** ring 放到大页上（Tokyo 的 `/dev/shm` 现在不用大页，`shmem_enabled` 是 never），8 MiB 只占 4 个 2 MiB 页，进一步减少 TLB miss；需要改系统配置，收益要等 1.1 做完后再测。
+ring 预分配（`posix_fallocate` + `MAP_POPULATE`）已经实现，见 [`architecture/market_data_provider.md`](../architecture/market_data_provider.md)「传输」。剩下的是把 ring 放到大页上：Tokyo 的 `/dev/shm` 现在不用大页（`shmem_enabled` 是 never），8 MiB 只占 4 个 2 MiB 页，进一步减少 TLB miss；需要改系统配置，收益要在 Tokyo 上实测。
 
 ### 1.2 生产裸机上的内核隔离【待定】
 
@@ -21,10 +19,6 @@
 - **第一步只测量：** 先统计 SBE trades 帧每帧有多少笔成交，以及每笔从出 `pending` 到写完 ring 的耗时。**做法：** 如果一笔一笔处理确实是尾部变长的原因，就降低每笔的成本，例如同一帧的成交在一次循环里连续发布，不再每笔都回到 `select!`；具体形状和 `ExchangeConnector::next_event` 的接口一起讨论（见 [`market_data_provider.md`](market_data_provider.md)「代码里的 TODO」）。**预期：** 现货 Trade 的 provider p99 降到其他 topic 的水平。
 
 > **背景（代码事实）：** SBE 的一个 trades 帧带多笔成交，它们共享同一帧的 kernel_receive、user_space_receive、decode_start 和 tls_decoded 时间，之后逐笔进入 `pending`，各自的 parsed 和 write 时间不同，所以帧里越靠后的成交等得越久，这是真实延迟而不是测量误差。每帧有多少笔成交、每笔的处理成本是多少，都还没测。
-
-### 1.4 自研定长槽 ring（长远）
-
-见 [`market_data_provider.md`](market_data_provider.md)「用自研的定长槽 ring 替换 bcast」。是否动手，以 `poll_fan_out` 和 `codec` 两个 bench 的结果为准，最好在 Tokyo 上重跑这两个 bench（旧机上 transport 已不是大头）。
 
 ## 2. 以后做对比时的口径
 

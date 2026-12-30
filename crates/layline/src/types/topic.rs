@@ -33,7 +33,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{test_instrument, test_topic};
-    use crate::types::{Currency, Exchange, StrategyName, UnderlyingType};
+    use crate::types::{Currency, Exchange, UnderlyingType};
 
     fn topic() -> Topic {
         Topic {
@@ -48,7 +48,7 @@ mod tests {
     }
 
     #[test]
-    fn a_strategys_instruments_of_one_exchange_and_underlying_type_share_a_ring() {
+    fn instruments_of_one_exchange_and_underlying_type_share_a_global_ring() {
         let other_pair = test_topic(
             test_instrument(
                 Exchange::Okx,
@@ -59,23 +59,9 @@ mod tests {
             MarketDataType::Trade,
         );
         let root_directory = Path::new("/dev/shm/root");
-        let first_strategy_name = StrategyName::from("first");
-        let second_strategy_name = StrategyName::from("second");
         assert_eq!(
-            topic()
-                .ring_key()
-                .file_path(root_directory, &first_strategy_name),
-            other_pair
-                .ring_key()
-                .file_path(root_directory, &first_strategy_name)
-        );
-        assert_ne!(
-            topic()
-                .ring_key()
-                .file_path(root_directory, &first_strategy_name),
-            topic()
-                .ring_key()
-                .file_path(root_directory, &second_strategy_name)
+            topic().ring_key().file_path(root_directory),
+            other_pair.ring_key().file_path(root_directory)
         );
     }
 

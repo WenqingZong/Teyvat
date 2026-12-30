@@ -8,7 +8,6 @@ use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::num::NonZeroU64;
 
 use anyhow::{Context, Result, anyhow};
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
@@ -17,8 +16,8 @@ use super::kline::WsKlineMessage;
 use super::venue_stream::FUTURES_DEPTH_CHANNEL;
 use layline::time::milliseconds_to_nanoseconds;
 use layline::types::{
-    Bbo, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel,
-    Side, Topic, Trade,
+    Bbo, FixedDecimal, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook,
+    Price, PriceLevel, Side, Topic, Trade,
 };
 
 /// Futures `@trade` also reports insurance fund and ADL fills, which are not market prints.
@@ -65,9 +64,9 @@ pub(super) struct DepthEventData {
     last_update_id: u64,
     /// Each level as `[price, quantity]`, as Binance sends it.
     #[serde(rename = "b")]
-    bids: Vec<(Decimal, Decimal)>,
+    bids: Vec<(FixedDecimal, FixedDecimal)>,
     #[serde(rename = "a")]
-    asks: Vec<(Decimal, Decimal)>,
+    asks: Vec<(FixedDecimal, FixedDecimal)>,
 }
 
 /// A k line event's payload. Only completed bars are published; the bar still forming is ignored.
@@ -133,14 +132,14 @@ pub(super) struct EventData<'a> {
     #[serde(rename = "u")]
     update_id: Option<u64>,
     #[serde(rename = "b")]
-    bid_price: Option<Decimal>,
+    bid_price: Option<FixedDecimal>,
     #[serde(rename = "B")]
-    bid_size: Option<Decimal>,
+    bid_size: Option<FixedDecimal>,
     /// Also `aggTrade`'s aggregate id, which parses as a number here and is never read.
     #[serde(rename = "a")]
-    ask_price: Option<Decimal>,
+    ask_price: Option<FixedDecimal>,
     #[serde(rename = "A")]
-    ask_size: Option<Decimal>,
+    ask_size: Option<FixedDecimal>,
     /// Event time in milliseconds, the market time of a mark-price event.
     #[serde(rename = "E")]
     event_time_milliseconds: Option<u64>,
@@ -154,12 +153,12 @@ pub(super) struct EventData<'a> {
     #[serde(rename = "l")]
     last_trade_id: Option<u64>,
     #[serde(rename = "p")]
-    price: Option<Decimal>,
+    price: Option<FixedDecimal>,
     /// Index price of a `markPrice` event; `p` is its mark price.
     #[serde(rename = "i")]
-    index_price: Option<Decimal>,
+    index_price: Option<FixedDecimal>,
     #[serde(rename = "q")]
-    size: Option<Decimal>,
+    size: Option<FixedDecimal>,
     #[serde(rename = "m")]
     buyer_is_maker: Option<bool>,
     #[serde(rename = "X", borrow)]
@@ -501,7 +500,7 @@ pub(super) fn depth_event_to_order_book(
 
 /// The first `ORDER_BOOK_DEPTH` of a partial-depth event, which may be shorter on a thin book.
 fn top_price_levels(
-    levels: &[(Decimal, Decimal)],
+    levels: &[(FixedDecimal, FixedDecimal)],
 ) -> ([PriceLevel; ORDER_BOOK_DEPTH as usize], u8) {
     let mut output = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
     let mut count = 0;
@@ -527,11 +526,14 @@ pub(super) fn taker_side(buyer_is_maker: bool) -> Side {
 
 #[cfg(test)]
 mod tests {
-    use rust_decimal::dec;
     use serde_json::json;
 
     use super::*;
     use layline::types::{Currency, Exchange, Instrument, UnderlyingType};
+
+    fn fixed(text: &str) -> FixedDecimal {
+        text.parse().expect("valid test fixed decimal")
+    }
 
     const RECEIVED_TIME_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_792_881_786_600_000_000).expect("not zero");
@@ -598,10 +600,10 @@ mod tests {
             RECEIVED_TIME_NANOSECONDS,
             bbo.latency_metric.kernel_receive_time_nanoseconds
         );
-        assert_eq!(dec!(80586.30000000), bbo.bid_price);
-        assert_eq!(dec!(3.17369), bbo.bid_size);
-        assert_eq!(dec!(80586.31), bbo.ask_price);
-        assert_eq!(dec!(10.52077), bbo.ask_size);
+        assert_eq!(fixed("80586.30000000"), bbo.bid_price);
+        assert_eq!(fixed("3.17369"), bbo.bid_size);
+        assert_eq!(fixed("80586.31"), bbo.ask_price);
+        assert_eq!(fixed("10.52077"), bbo.ask_size);
         assert_eq!(6_230_799_530, bbo.sequence);
     }
 
@@ -617,8 +619,8 @@ mod tests {
             NonZeroU64::new(1_792_881_786_559_000_000),
             bbo.exchange_time_nanoseconds
         );
-        assert_eq!(dec!(80570.70), bbo.bid_price);
-        assert_eq!(dec!(187.5753), bbo.ask_size);
+        assert_eq!(fixed("80570.70"), bbo.bid_price);
+        assert_eq!(fixed("187.5753"), bbo.ask_size);
         assert_eq!(462_733_955_406, bbo.sequence);
     }
 
@@ -634,8 +636,8 @@ mod tests {
             NonZeroU64::new(1_792_881_786_559_000_000),
             trade.exchange_time_nanoseconds
         );
-        assert_eq!(dec!(80570.70), trade.price);
-        assert_eq!(dec!(0.0015), trade.size);
+        assert_eq!(fixed("80570.70"), trade.price);
+        assert_eq!(fixed("0.0015"), trade.size);
         assert_eq!(Side::Sell, trade.taker_side);
         assert_eq!(550_507_694, trade.sequence);
 
@@ -660,8 +662,8 @@ mod tests {
             NonZeroU64::new(1_794_415_042_160_000_000),
             trade.exchange_time_nanoseconds
         );
-        assert_eq!(dec!(74306.60), trade.price);
-        assert_eq!(dec!(0.033), trade.size);
+        assert_eq!(fixed("74306.60"), trade.price);
+        assert_eq!(fixed("0.033"), trade.size);
         assert_eq!(Side::Sell, trade.taker_side);
         assert_eq!(8_256_744_489, trade.sequence);
     }
@@ -687,12 +689,12 @@ mod tests {
                 .exchange_time_nanoseconds
                 .expect("the event has a time")
         );
-        assert_eq!(dec!(59992.94), kline.open_price);
-        assert_eq!(dec!(60002.04), kline.high_price);
-        assert_eq!(dec!(59921.66), kline.low_price);
-        assert_eq!(dec!(59972.30), kline.close_price);
-        assert_eq!(dec!(19.1033), kline.base_volume);
-        assert_eq!(dec!(1145492.5622174), kline.quote_volume);
+        assert_eq!(fixed("59992.94"), kline.open_price);
+        assert_eq!(fixed("60002.04"), kline.high_price);
+        assert_eq!(fixed("59921.66"), kline.low_price);
+        assert_eq!(fixed("59972.30"), kline.close_price);
+        assert_eq!(fixed("19.1033"), kline.base_volume);
+        assert_eq!(fixed("1145492.5622174"), kline.quote_volume);
     }
 
     #[test]
@@ -730,7 +732,7 @@ mod tests {
             NonZeroU64::new(1_795_723_910_613_000_000).expect("not zero"),
             price.exchange_time_nanoseconds
         );
-        assert_eq!(dec!(9131.72), price.price);
+        assert_eq!(fixed("9131.72"), price.price);
         assert_eq!(
             RECEIVED_TIME_NANOSECONDS,
             price.latency_metric.kernel_receive_time_nanoseconds
@@ -760,7 +762,7 @@ mod tests {
         else {
             panic!("an index price is expected");
         };
-        assert_eq!(dec!(9131.60), price.price);
+        assert_eq!(fixed("9131.60"), price.price);
         assert_eq!(
             NonZeroU64::new(1_795_723_910_613_000_000).expect("not zero"),
             price.exchange_time_nanoseconds
@@ -828,11 +830,11 @@ mod tests {
         );
         assert_eq!(10, order_book.bids().len());
         assert_eq!(10, order_book.asks().len());
-        assert_eq!(dec!(100), order_book.bids()[0].price);
-        assert_eq!(dec!(91), order_book.bids()[9].price);
-        assert_eq!(dec!(101), order_book.asks()[0].price);
-        assert_eq!(dec!(110), order_book.asks()[9].price);
-        assert_eq!(dec!(1), order_book.bids()[0].size);
+        assert_eq!(fixed("100"), order_book.bids()[0].price);
+        assert_eq!(fixed("91"), order_book.bids()[9].price);
+        assert_eq!(fixed("101"), order_book.asks()[0].price);
+        assert_eq!(fixed("110"), order_book.asks()[9].price);
+        assert_eq!(fixed("1"), order_book.bids()[0].size);
         assert_eq!(
             Some(NonZeroU64::new(1_792_881_786_559_000_000).expect("the timestamp is not zero")),
             order_book.exchange_time_nanoseconds
@@ -856,10 +858,10 @@ mod tests {
         let order_book = parse_depth(LIVE_FUTURES_DEPTH);
         assert_eq!(10, order_book.bids().len());
         assert_eq!(10, order_book.asks().len());
-        assert_eq!(dec!(60726.20), order_book.bids()[0].price);
-        assert_eq!(dec!(60724.80), order_book.bids()[9].price);
-        assert_eq!(dec!(60726.30), order_book.asks()[0].price);
-        assert_eq!(dec!(60727.70), order_book.asks()[9].price);
+        assert_eq!(fixed("60726.20"), order_book.bids()[0].price);
+        assert_eq!(fixed("60724.80"), order_book.bids()[9].price);
+        assert_eq!(fixed("60726.30"), order_book.asks()[0].price);
+        assert_eq!(fixed("60727.70"), order_book.asks()[9].price);
         assert_eq!(12_250_879_517_064, order_book.sequence);
         assert_eq!(
             Some(NonZeroU64::new(1_795_723_910_611_000_000).expect("the timestamp is not zero")),
@@ -871,7 +873,7 @@ mod tests {
     fn levels_beyond_the_first_ten_are_dropped() {
         let order_book = parse_depth(&depth_event(12, 3));
         assert_eq!(10, order_book.bids().len());
-        assert_eq!(dec!(91), order_book.bids()[9].price);
+        assert_eq!(fixed("91"), order_book.bids()[9].price);
         assert_eq!(3, order_book.asks().len());
     }
 
@@ -970,7 +972,7 @@ mod tests {
             panic!("a trade is expected");
         };
         assert_eq!(
-            (dec!(3), dec!(2), Side::Buy, 4),
+            (fixed("3"), fixed("2"), Side::Buy, 4),
             (
                 parsed.price,
                 parsed.size,
