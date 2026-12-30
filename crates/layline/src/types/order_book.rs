@@ -31,7 +31,7 @@ impl From<(FixedDecimal, FixedDecimal)> for PriceLevel {
 ///
 /// This is the wire message; a connector's local book is reduced to it just before publishing.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OrderBook {
     pub instrument: Instrument,
     pub exchange_time_nanoseconds: Option<NonZeroU64>,

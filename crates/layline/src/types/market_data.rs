@@ -5,7 +5,7 @@ use crate::types::{Bbo, Kline, LatencyMetric, MarketDataType, OrderBook, Price, 
 // Deliberately inline: boxing the order book would add an allocation on the market data path. The
 // enum is about 730 bytes; revisit if the latency benches show the copies matter.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MarketData {
     Bbo(Bbo),
     Trade(Trade),

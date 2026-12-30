@@ -16,6 +16,29 @@ use thiserror::Error;
 pub const FIXED_DECIMAL_SCALE_EXPONENT: u32 = 8;
 pub const FIXED_DECIMAL_SCALE: i64 = 100_000_000;
 const MAX_POWER_OF_TEN_EXPONENT: u32 = 18;
+const I64_MAX_MAGNITUDE: u64 = i64::MAX as u64;
+const I64_MIN_MAGNITUDE: u64 = i64::MIN.unsigned_abs();
+const POWERS_OF_TEN: [u64; (MAX_POWER_OF_TEN_EXPONENT as usize) + 1] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+];
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum FixedDecimalError {
@@ -90,6 +113,7 @@ impl FixedDecimal {
 
     /// Exact conversion from `mantissa * 10^exponent`. Fails rather than silently truncating if
     /// non-zero digits fall beyond the 8th fractional place or if the result overflows `i64`.
+    #[inline]
     pub fn from_mantissa_exponent(mantissa: i64, exponent: i8) -> Result<Self, FixedDecimalError> {
         if mantissa == 0 {
             return Ok(Self::ZERO);
@@ -98,35 +122,34 @@ impl FixedDecimal {
         if shift == 0 {
             return Ok(Self(mantissa));
         }
+        let negative = mantissa < 0;
+        let magnitude = mantissa.unsigned_abs();
         if shift > 0 {
-            let shift_unsigned = shift as u32;
-            if shift_unsigned > MAX_POWER_OF_TEN_EXPONENT {
+            let shift_unsigned = shift as usize;
+            if shift_unsigned > MAX_POWER_OF_TEN_EXPONENT as usize {
                 return Err(FixedDecimalError::Overflow);
             }
-            let factor = 10_i128.pow(shift_unsigned);
-            let scaled = i128::from(mantissa)
-                .checked_mul(factor)
+            let scaled = magnitude
+                .checked_mul(POWERS_OF_TEN[shift_unsigned])
                 .ok_or(FixedDecimalError::Overflow)?;
-            let raw = i64::try_from(scaled).map_err(|_| FixedDecimalError::Overflow)?;
-            return Ok(Self(raw));
+            return Self::from_signed_magnitude(negative, scaled);
         }
-        let drop_digits = (-shift) as u32;
-        if drop_digits > MAX_POWER_OF_TEN_EXPONENT {
+        let drop_digits = (-shift) as usize;
+        if drop_digits > MAX_POWER_OF_TEN_EXPONENT as usize {
             return Err(FixedDecimalError::PrecisionLoss);
         }
-        let divisor = 10_i128.pow(drop_digits);
-        let value = i128::from(mantissa);
-        if value % divisor != 0 {
+        let divisor = POWERS_OF_TEN[drop_digits];
+        if !magnitude.is_multiple_of(divisor) {
             return Err(FixedDecimalError::PrecisionLoss);
         }
-        let raw = i64::try_from(value / divisor).map_err(|_| FixedDecimalError::Overflow)?;
-        Ok(Self(raw))
+        Self::from_signed_magnitude(negative, magnitude / divisor)
     }
 
-    /// Zero-allocation exact ASCII decimal parser.
+    /// Zero-allocation exact ASCII decimal parser using pure 64-bit integer arithmetic.
     ///
     /// Trailing fractional zeros beyond 8 digits are accepted; any non-zero digit past the 8th
     /// fractional place fails with [`FixedDecimalError::PrecisionLoss`].
+    #[inline]
     pub fn from_str_exact(text: &str) -> Result<Self, FixedDecimalError> {
         let bytes = text.as_bytes();
         if bytes.is_empty() {
@@ -141,11 +164,11 @@ impl FixedDecimal {
             return Err(FixedDecimalError::InvalidFormat);
         }
 
-        let mut integer_part: i128 = 0;
+        let mut integer_part: u64 = 0;
         let mut saw_digit = false;
         while index < bytes.len() && bytes[index].is_ascii_digit() {
             saw_digit = true;
-            let digit = i128::from(bytes[index] - b'0');
+            let digit = u64::from(bytes[index] - b'0');
             integer_part = integer_part
                 .checked_mul(10)
                 .and_then(|value| value.checked_add(digit))
@@ -153,15 +176,15 @@ impl FixedDecimal {
             index += 1;
         }
 
-        let mut fractional_part: i128 = 0;
-        let mut fractional_digits: u32 = 0;
+        let mut fractional_part: u64 = 0;
+        let mut fractional_digits: usize = 0;
         if index < bytes.len() && bytes[index] == b'.' {
             index += 1;
             while index < bytes.len() && bytes[index].is_ascii_digit() {
                 saw_digit = true;
                 let digit = bytes[index] - b'0';
-                if fractional_digits < FIXED_DECIMAL_SCALE_EXPONENT {
-                    fractional_part = fractional_part * 10 + i128::from(digit);
+                if fractional_digits < FIXED_DECIMAL_SCALE_EXPONENT as usize {
+                    fractional_part = fractional_part * 10 + u64::from(digit);
                     fractional_digits += 1;
                 } else if digit != 0 {
                     return Err(FixedDecimalError::PrecisionLoss);
@@ -174,21 +197,31 @@ impl FixedDecimal {
             return Err(FixedDecimalError::InvalidFormat);
         }
 
-        let remaining_scale = FIXED_DECIMAL_SCALE_EXPONENT - fractional_digits;
-        let fractional_scaled = fractional_part * 10_i128.pow(remaining_scale);
+        let remaining_scale = (FIXED_DECIMAL_SCALE_EXPONENT as usize) - fractional_digits;
+        let fractional_scaled = fractional_part * POWERS_OF_TEN[remaining_scale];
         let scaled_unsigned = integer_part
-            .checked_mul(i128::from(FIXED_DECIMAL_SCALE))
+            .checked_mul(FIXED_DECIMAL_SCALE as u64)
             .and_then(|value| value.checked_add(fractional_scaled))
             .ok_or(FixedDecimalError::Overflow)?;
-        let signed = if negative {
-            scaled_unsigned
-                .checked_neg()
-                .ok_or(FixedDecimalError::Overflow)?
+        Self::from_signed_magnitude(negative, scaled_unsigned)
+    }
+
+    #[inline]
+    const fn from_signed_magnitude(
+        negative: bool,
+        magnitude: u64,
+    ) -> Result<Self, FixedDecimalError> {
+        if negative {
+            if magnitude > I64_MIN_MAGNITUDE {
+                return Err(FixedDecimalError::Overflow);
+            }
+            Ok(Self(0_i64.wrapping_sub_unsigned(magnitude)))
         } else {
-            scaled_unsigned
-        };
-        let raw = i64::try_from(signed).map_err(|_| FixedDecimalError::Overflow)?;
-        Ok(Self(raw))
+            if magnitude > I64_MAX_MAGNITUDE {
+                return Err(FixedDecimalError::Overflow);
+            }
+            Ok(Self(magnitude as i64))
+        }
     }
 
     pub fn to_decimal(self) -> Decimal {

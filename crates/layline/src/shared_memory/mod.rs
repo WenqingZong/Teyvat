@@ -2,6 +2,9 @@
 //! strategy maps the same ring read-only (`PROT_READ`) and filters locally to its subscribed
 //! instruments.
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("the shared-memory rings support Linux only");
+
 mod reader;
 mod ring_format;
 mod writer;

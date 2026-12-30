@@ -401,7 +401,8 @@ mod tests {
         let directory = tempdir().expect("tempdir");
         let strategy_name = "test_consumer".to_owned();
         let topic = test_topic(okx_perp(), MarketDataType::Bbo);
-        let writer = MarketDataWriter::open(directory.path(), topic.ring_key()).expect("ring");
+        let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
+            .expect("a fresh temporary ring must accept its test writer");
         let ring_path = topic.ring_key().file_path(directory.path());
         let provider_address = spawn_fake_provider(ring_path);
         let http_port = free_port();
@@ -469,7 +470,8 @@ ETH-USDC-PERP = ["BBO"]
         let directory = tempdir().expect("tempdir");
         let strategy_name = "test_trading".to_owned();
         let topic = test_topic(okx_perp(), MarketDataType::Bbo);
-        let writer = MarketDataWriter::open(directory.path(), topic.ring_key()).expect("ring");
+        let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
+            .expect("a fresh temporary ring must accept its test writer");
         let ring_path = topic.ring_key().file_path(directory.path());
         let provider_address = spawn_fake_provider(ring_path);
         let http_port = free_port();

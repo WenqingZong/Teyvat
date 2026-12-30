@@ -20,8 +20,8 @@ use strum::{Display, EnumCount, EnumIter, FromRepr};
 )]
 #[repr(u8)]
 pub enum Exchange {
-    Binance = 0,
+    Binance,
     #[serde(rename = "OKX")]
     #[strum(to_string = "OKX")]
-    Okx = 1,
+    Okx,
 }

@@ -19,9 +19,9 @@ use strum::{Display, EnumCount, EnumString, FromRepr};
 pub enum UnderlyingType {
     #[serde(rename = "SPOT")]
     #[strum(to_string = "SPOT")]
-    Spot = 0,
+    Spot,
     /// Straight (linear) perpetual only; inverse perpetuals are not supported yet.
     #[serde(rename = "PERP")]
     #[strum(to_string = "PERP")]
-    Perpetual = 1,
+    Perpetual,
 }

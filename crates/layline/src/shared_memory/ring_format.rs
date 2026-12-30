@@ -4,9 +4,10 @@
 //! offset 0                64                       128                      128 + slot_count * slot_stride
 //!        +----------------+------------------------+-------------------------------------------------------+
 //!        | RingHeader CL0 | RingHeader CL1         | Slot 0 | Slot 1 | ... | Slot (slot_count - 1)         |
-//!        | magic (8B)     | epoch (AtomicU64)      |   each slot: [version: AtomicU64 | payload words...]  |
-//!        | fingerprint(8B)| published_seq(AtomicU64)|  cache-line aligned (128B / 256B / 512B)             |
-//!        | stride/count   | padding (48B)          |                                                       |
+//!        | magic (8B)     | published_seq(AtomicU64)|  each slot: [version: AtomicU64 | payload words...]  |
+//!        | fingerprint(8B)| padding (56B)          |  cache-line aligned (128B / 256B / 512B)             |
+//!        | epoch(Atomic64)|                        |                                                       |
+//!        | stride/count   |                        |                                                       |
 //!        | type + pad     |                        |                                                       |
 //!        +----------------+------------------------+-------------------------------------------------------+
 //! ```
@@ -36,7 +37,7 @@ pub(super) const CACHE_LINE_SIZE: usize = 64;
 pub(super) const HEADER_SIZE: usize = 128;
 /// 8 MiB of slot storage per ring; pre-allocated via `posix_fallocate` and `MAP_POPULATE`.
 pub(super) const RING_DATA_CAPACITY: usize = 1 << 23;
-pub(super) const RING_MAGIC: [u8; 8] = *b"MDPRING2";
+pub(super) const RING_MAGIC: [u8; 8] = *b"MDPRING1";
 pub(super) const SLOT_VERSION_BYTES: usize = size_of::<AtomicU64>();
 
 const SMALL_SLOT_STRIDE: usize = 128;
@@ -51,23 +52,28 @@ const ORDER_BOOK_PAYLOAD_WORDS: usize = 10 + (ORDER_BOOK_DEPTH as usize) * 4;
 pub(super) const MAX_PAYLOAD_WORDS: usize = ORDER_BOOK_PAYLOAD_WORDS;
 
 /// Fixed 128-byte (two cache lines) ring header at offset 0 of every ring file.
+///
+/// Cache Line 0 (`0..64`) holds the immutable metadata plus `epoch`; readers poll `epoch` every
+/// poll. Cache Line 1 (`64..128`) isolates `published_sequence`, which the writer stores for every
+/// message, so that store cannot false-share with the readers' `epoch` loads.
 #[repr(C, align(64))]
 pub(super) struct RingHeader {
     pub(super) magic: [u8; 8],
     pub(super) layout_fingerprint: u64,
+    pub(super) epoch: AtomicU64,
     pub(super) slot_stride: u32,
     pub(super) slot_count: u32,
     pub(super) market_data_type: u8,
-    pub(super) _pad0: [u8; 39],
-    pub(super) epoch: AtomicU64,
+    pub(super) _pad0: [u8; 31],
     pub(super) published_sequence: AtomicU64,
-    pub(super) _pad1: [u8; 48],
+    pub(super) _pad1: [u8; 56],
 }
 
 const _: () = {
     assert!(size_of::<RingHeader>() == HEADER_SIZE);
     assert!(align_of::<RingHeader>() == CACHE_LINE_SIZE);
-    assert!(offset_of!(RingHeader, epoch) == CACHE_LINE_SIZE);
+    assert!(offset_of!(RingHeader, epoch) < CACHE_LINE_SIZE);
+    assert!(offset_of!(RingHeader, published_sequence) == CACHE_LINE_SIZE);
     assert!(SLOT_VERSION_BYTES + BBO_PAYLOAD_WORDS * 8 <= SMALL_SLOT_STRIDE);
     assert!(SLOT_VERSION_BYTES + TRADE_PAYLOAD_WORDS * 8 <= SMALL_SLOT_STRIDE);
     assert!(SLOT_VERSION_BYTES + PRICE_PAYLOAD_WORDS * 8 <= SMALL_SLOT_STRIDE);
@@ -148,7 +154,11 @@ impl RingSpec {
     }
 }
 
-/// Compile-time FNV-1a mix of every ABI-relevant constant, replacing manual `FORMAT_VERSION` bumps.
+// FIXME: This fingerprint covers type sizes, enum counts, and ring geometry, not the field order
+// or field types of the hand-written word codec. A codec change that keeps the same word count is
+// not detected. Low priority: layout changes are deployed with a full restart; hash the codec
+// schema or keep an explicit wire version if that assumption stops holding.
+/// Compile-time FNV-1a mix of the current geometry and type facts; see the FIXME above.
 const fn compute_layout_fingerprint(
     market_data_type: u8,
     slot_stride: usize,
@@ -266,18 +276,11 @@ impl Drop for RawMmap {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn mmap_shared_flags() -> libc::c_int {
     libc::MAP_SHARED | libc::MAP_POPULATE
 }
 
-#[cfg(not(target_os = "linux"))]
-fn mmap_shared_flags() -> libc::c_int {
-    libc::MAP_SHARED
-}
-
 /// Commits physical backing pages up front so hot-path touches never fault or trigger `SIGBUS`.
-#[cfg(target_os = "linux")]
 fn allocate_backing_pages(file: &File, length: usize) -> IoResult<()> {
     let length =
         libc::off_t::try_from(length).map_err(|_| IoError::other("ring length overflows off_t"))?;
@@ -286,11 +289,6 @@ fn allocate_backing_pages(file: &File, length: usize) -> IoResult<()> {
         return Err(IoError::from_raw_os_error(error_code));
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn allocate_backing_pages(file: &File, length: usize) -> IoResult<()> {
-    file.set_len(length as u64)
 }
 
 /// Acquires a non-blocking exclusive advisory lock on `file`, preventing dual writers.
@@ -314,7 +312,7 @@ pub(super) fn header_matches_spec(header: *const RingHeader, spec: &RingSpec) ->
             (*header).market_data_type,
         )
     };
-    ensure!(magic == RING_MAGIC, "ring header lacks the MDPRING2 magic");
+    ensure!(magic == RING_MAGIC, "ring header lacks the MDPRING1 magic");
     let expected_type = spec.market_data_type as u8;
     ensure!(
         market_data_type == expected_type,
@@ -545,9 +543,73 @@ pub(super) fn decode_market_data(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use strum::IntoEnumIterator;
 
     use super::*;
+    use crate::testing::{
+        test_bbo, test_instrument, test_kline, test_order_book, test_price, test_trade,
+    };
+
+    fn instrument() -> Instrument {
+        test_instrument(
+            Exchange::Binance,
+            Currency::Btc,
+            Currency::Usdt,
+            UnderlyingType::Perpetual,
+        )
+    }
+
+    fn exchange_time_nanoseconds() -> NonZeroU64 {
+        NonZeroU64::new(1_234_567_890).expect("the test exchange time is not zero")
+    }
+
+    fn with_exchange_time(mut data: MarketData, exchange_time: NonZeroU64) -> MarketData {
+        match &mut data {
+            MarketData::Bbo(bbo) => bbo.exchange_time_nanoseconds = Some(exchange_time),
+            MarketData::Trade(trade) | MarketData::AggregateTrade(trade) => {
+                trade.exchange_time_nanoseconds = Some(exchange_time);
+            }
+            MarketData::OrderBook(order_book) => {
+                order_book.exchange_time_nanoseconds = Some(exchange_time);
+            }
+            MarketData::Kline(kline) => kline.exchange_time_nanoseconds = Some(exchange_time),
+            MarketData::MarkPrice(_) | MarketData::IndexPrice(_) => {}
+        }
+        data
+    }
+
+    fn record_write_time(data: &mut MarketData, write_time: NonZeroU64) {
+        match data {
+            MarketData::Bbo(bbo) => bbo.latency_metric.record_write(write_time),
+            MarketData::Trade(trade) | MarketData::AggregateTrade(trade) => {
+                trade.latency_metric.record_write(write_time);
+            }
+            MarketData::OrderBook(order_book) => {
+                order_book.latency_metric.record_write(write_time);
+            }
+            MarketData::MarkPrice(price) | MarketData::IndexPrice(price) => {
+                price.latency_metric.record_write(write_time);
+            }
+            MarketData::Kline(kline) => kline.latency_metric.record_write(write_time),
+        }
+    }
+
+    fn assert_round_trip(market_data_type: MarketDataType, data: MarketData) {
+        let write_time = NonZeroU64::new(u64::MAX).expect("u64::MAX is not zero");
+        let mut words = [0_u64; MAX_PAYLOAD_WORDS];
+        let word_count = encode_market_data(&data, write_time, &mut words);
+        let spec = RingSpec::for_type(market_data_type);
+        assert_eq!(spec.payload_words, word_count);
+
+        let instrument = data.topic().instrument;
+        let decoded = decode_market_data(market_data_type, instrument, &words)
+            .expect("data encoded by the word codec must decode");
+        let mut expected = data;
+        record_write_time(&mut expected, write_time);
+        assert_eq!(expected, decoded);
+    }
 
     #[test]
     fn each_market_data_type_has_distinct_fingerprint_and_valid_geometry() {
@@ -563,5 +625,65 @@ mod tests {
             );
             fingerprints.push(spec.layout_fingerprint);
         }
+    }
+
+    #[test]
+    fn bbo_round_trips_through_the_word_codec() {
+        let data = with_exchange_time(
+            MarketData::Bbo(test_bbo(instrument(), 7)),
+            exchange_time_nanoseconds(),
+        );
+        assert_round_trip(MarketDataType::Bbo, data);
+    }
+
+    #[test]
+    fn trade_round_trips_through_the_word_codec() {
+        let data = with_exchange_time(
+            MarketData::Trade(test_trade(instrument(), 8)),
+            exchange_time_nanoseconds(),
+        );
+        assert_round_trip(MarketDataType::Trade, data);
+    }
+
+    #[test]
+    fn aggregate_trade_round_trips_through_the_word_codec() {
+        let data = with_exchange_time(
+            MarketData::AggregateTrade(test_trade(instrument(), 9)),
+            exchange_time_nanoseconds(),
+        );
+        assert_round_trip(MarketDataType::AggregateTrade, data);
+    }
+
+    #[test]
+    fn order_book_round_trips_through_the_word_codec() {
+        let data = with_exchange_time(
+            MarketData::OrderBook(test_order_book(instrument(), 10)),
+            exchange_time_nanoseconds(),
+        );
+        assert_round_trip(MarketDataType::OrderBook, data);
+    }
+
+    #[test]
+    fn mark_price_round_trips_through_the_word_codec() {
+        let data = MarketData::MarkPrice(test_price(instrument()));
+        assert_round_trip(MarketDataType::MarkPrice, data);
+    }
+
+    #[test]
+    fn index_price_round_trips_through_the_word_codec() {
+        let data = MarketData::IndexPrice(test_price(instrument()));
+        assert_round_trip(MarketDataType::IndexPrice, data);
+    }
+
+    #[test]
+    fn kline_round_trips_through_the_word_codec() {
+        let data = with_exchange_time(
+            MarketData::Kline(test_kline(
+                instrument(),
+                NonZeroU64::new(1_000).expect("a bar opens after the epoch"),
+            )),
+            exchange_time_nanoseconds(),
+        );
+        assert_round_trip(MarketDataType::Kline, data);
     }
 }

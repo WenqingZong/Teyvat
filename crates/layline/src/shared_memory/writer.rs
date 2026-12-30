@@ -152,8 +152,11 @@ impl MarketDataWriter {
 #[cfg(test)]
 mod tests {
     use std::fs::rename;
+    use std::hint::spin_loop;
     use std::num::NonZeroU64;
     use std::slice;
+    use std::sync::{Arc, Barrier};
+    use std::thread::{self, JoinHandle};
 
     use tempfile::{TempDir, tempdir};
 
@@ -167,6 +170,10 @@ mod tests {
         Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketDataType, Subscription,
         Topic, UnderlyingType,
     };
+
+    const MESSAGE_COUNT: u64 = 10_000;
+    const SENTINEL_SEQUENCE: u64 = u64::MAX;
+    const MAX_READER_POLLS: usize = 1_000_000;
 
     #[derive(Default)]
     struct Collector {
@@ -272,6 +279,80 @@ mod tests {
         market_data_reader
             .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
             .expect("poll is expected to not fail")
+    }
+
+    fn read_bbo_until_sentinel(
+        subscription: Subscription,
+        ready: Arc<Barrier>,
+    ) -> JoinHandle<Vec<u64>> {
+        thread::spawn(move || {
+            let market_data_reader = MarketDataReader::open(slice::from_ref(&subscription))
+                .expect("the test reader must open the ring its writer created");
+            ready.wait();
+
+            let mut sequences = Vec::new();
+            let mut saw_sentinel = false;
+            for _ in 0..MAX_READER_POLLS {
+                market_data_reader
+                    .poll(|data, _received_at_nanoseconds| {
+                        if let MarketData::Bbo(bbo) = data {
+                            sequences.push(bbo.sequence);
+                            saw_sentinel |= bbo.sequence == SENTINEL_SEQUENCE;
+                        }
+                    })
+                    .expect("the concurrent test reader must not see a decode error");
+                if saw_sentinel {
+                    break;
+                }
+                spin_loop();
+            }
+            assert!(
+                saw_sentinel,
+                "the concurrent reader must observe its sentinel message"
+            );
+            sequences
+        })
+    }
+
+    #[test]
+    fn concurrent_readers_observe_their_instruments_monotonically() {
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let bitcoin_subscription = subscription(&directory, MarketDataType::Bbo);
+        let ether_subscription = test_subscription(
+            directory.path(),
+            test_topic(ether_instrument(), MarketDataType::Bbo),
+        );
+        let writer = writer(&directory, MarketDataType::Bbo);
+        let ready = Arc::new(Barrier::new(3));
+        let bitcoin_reader = read_bbo_until_sentinel(bitcoin_subscription, Arc::clone(&ready));
+        let ether_reader = read_bbo_until_sentinel(ether_subscription, Arc::clone(&ready));
+
+        ready.wait();
+        for sequence in 0..MESSAGE_COUNT {
+            let data = if sequence % 2 == 0 {
+                bbo(sequence)
+            } else {
+                ether_bbo(sequence)
+            };
+            writer.publish(&data);
+        }
+        writer.publish(&bbo(SENTINEL_SEQUENCE));
+        writer.publish(&ether_bbo(SENTINEL_SEQUENCE));
+
+        let bitcoin_sequences = bitcoin_reader
+            .join()
+            .expect("the bitcoin reader thread must finish without panicking");
+        let ether_sequences = ether_reader
+            .join()
+            .expect("the ether reader thread must finish without panicking");
+        let expected_count =
+            usize::try_from(MESSAGE_COUNT / 2).expect("the test message count fits in usize") + 1;
+        assert_eq!(expected_count, bitcoin_sequences.len());
+        assert_eq!(expected_count, ether_sequences.len());
+        for sequences in [bitcoin_sequences, ether_sequences] {
+            assert!(sequences.windows(2).all(|window| window[0] < window[1]));
+            assert_eq!(sequences.last().copied(), Some(SENTINEL_SEQUENCE));
+        }
     }
 
     #[test]

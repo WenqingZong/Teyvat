@@ -110,8 +110,15 @@ impl RingReader {
         self.next_sequence.set(published_sequence + 1);
     }
 
+    /// Drains at most `MAX_MESSAGES_PER_RING_POLL` subscribed messages from this ring and returns
+    /// how many were handed to `on_data`; messages for other instruments are skipped and not
+    /// counted.
     fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(&self, on_data: &mut OnData) -> Result<usize> {
         let header = self.mapping.header_ptr();
+        // TODO: The epoch is only checked once at the start of each poll and is not part of the
+        // slot version. A writer reset while an old reader is live can reuse the sequence numbers,
+        // so that reader may decode data written under a new layout. Low priority: layout changes
+        // are deployed with a full restart; resetting a ring while readers run is rare.
         let current_epoch = unsafe { (*header).epoch.load(Ordering::Acquire) };
         if current_epoch != self.epoch.get() {
             let path = self.path.display();
@@ -146,6 +153,10 @@ impl RingReader {
 
             // Copy payload words via relaxed atomics into a stack buffer before validating the
             // seqlock version, so a concurrent overrun never materializes invalid Rust values.
+            // FIXME: The whole payload is copied before the instrument filter, so an unsubscribed
+            // instrument still pays the full word copy. If fan-out benchmarks show this matters,
+            // read the version and instrument word first, filter, then copy the rest and validate
+            // the version again.
             let payload_ptr = unsafe { slot_ptr.add(SLOT_VERSION_BYTES).cast::<AtomicU64>() };
             for (index, word) in words.iter_mut().take(payload_words).enumerate() {
                 *word = unsafe { (*payload_ptr.add(index)).load(Ordering::Relaxed) };
@@ -217,6 +228,8 @@ impl MarketDataReader {
     }
 
     /// Dispatches up to a bounded batch of pending messages across all rings in priority order.
+    /// Returns the number of messages passed to `on_data`; messages for instruments this reader
+    /// does not subscribe to are filtered out and not counted.
     pub fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
         &self,
         mut on_data: OnData,

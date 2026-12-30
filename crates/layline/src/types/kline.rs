@@ -14,7 +14,7 @@ pub const KLINE_INTERVAL_NANOSECONDS: u64 =
 /// covers `[open_time_nanoseconds, close_time_nanoseconds)`, which is what a strategy joins
 /// consecutive bars on; its deduplication key is `open_time_nanoseconds`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Kline {
     pub instrument: Instrument,
     /// The venue's event time: when the venue finished the bar. A bar fetched over REST has none,

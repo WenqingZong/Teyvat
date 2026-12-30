@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use strum::EnumCount;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::select;
@@ -22,10 +22,27 @@ use layline::types::{
     Exchange, MarketData, MarketDataType, RingKey, StrategyName, Topic, UnderlyingType,
 };
 
-const RING_SLOT_COUNT: usize = UnderlyingType::COUNT * MarketDataType::COUNT;
+/// Spot has every type except mark price, so the global writer table needs one fewer slot than
+/// the full `UnderlyingType * MarketDataType` product.
+const SPOT_RING_SLOT_COUNT: usize = MarketDataType::COUNT - 1;
+const RING_SLOT_COUNT: usize = SPOT_RING_SLOT_COUNT + MarketDataType::COUNT;
 
-const fn writer_slot_index(ring_key: RingKey) -> usize {
-    (ring_key.underlying_type as usize) * MarketDataType::COUNT + ring_key.market_data_type.index()
+/// The slot of this ring in the worker's writer table; `None` for the spot mark price combination,
+/// which has no venue stream and no ring.
+const fn writer_slot_index(ring_key: RingKey) -> Option<usize> {
+    let type_index = ring_key.market_data_type.index();
+    match ring_key.underlying_type {
+        UnderlyingType::Spot => {
+            if matches!(ring_key.market_data_type, MarketDataType::MarkPrice) {
+                None
+            } else if type_index > MarketDataType::MarkPrice.index() {
+                Some(type_index - 1)
+            } else {
+                Some(type_index)
+            }
+        }
+        UnderlyingType::Perpetual => Some(SPOT_RING_SLOT_COUNT + type_index),
+    }
 }
 
 /// A command to one exchange worker.
@@ -169,7 +186,13 @@ struct ExchangeWorker<Connector> {
     root_directory: PathBuf,
     /// Per-strategy topic holdings on this exchange, used only for venue subscription ref-counting.
     strategies: HashMap<StrategyName, HashSet<Topic>>,
-    /// Global SPMC writers indexed directly by `(UnderlyingType, MarketDataType)` for O(1) publish.
+    /// Global SPMC writers indexed directly by the valid `(UnderlyingType, MarketDataType)`
+    /// combinations (13 slots; spot has no `MarkPrice`) for O(1) publish.
+    ///
+    /// NOTE: One global ring is shared by every instrument of its `(Exchange, UnderlyingType,
+    /// MarketDataType)`: a burst in one instrument consumes the shared 8 MiB capacity, and an
+    /// overrun skips unrelated instruments for every reader. Per-instrument rings or larger rings
+    /// are an option if benchmarks show this matters; not changed here.
     writers: [Option<MarketDataWriter>; RING_SLOT_COUNT],
 }
 
@@ -200,7 +223,9 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
     }
 
     fn ensure_writer(&mut self, ring_key: RingKey) -> Result<()> {
-        let slot = writer_slot_index(ring_key);
+        let Some(slot) = writer_slot_index(ring_key) else {
+            bail!("{ring_key} has no ring: spot has no mark price");
+        };
         if self.writers[slot].is_none() {
             self.writers[slot] = Some(MarketDataWriter::open(&self.root_directory, ring_key)?);
         }
@@ -286,7 +311,9 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
         let mut active = [false; RING_SLOT_COUNT];
         for topics in self.strategies.values() {
             for topic in topics {
-                active[writer_slot_index(topic.ring_key())] = true;
+                if let Some(slot) = writer_slot_index(topic.ring_key()) {
+                    active[slot] = true;
+                }
             }
         }
         for (slot, is_active) in active.into_iter().enumerate() {
@@ -306,7 +333,10 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
     /// Writes `data` once into its global SPMC ring with O(1) array indexing and zero allocations.
     fn publish(&self, data: &MarketData) {
         let ring_key = data.topic().ring_key();
-        if let Some(writer) = &self.writers[writer_slot_index(ring_key)] {
+        let Some(slot) = writer_slot_index(ring_key) else {
+            return;
+        };
+        if let Some(writer) = &self.writers[slot] {
             writer.publish(data);
         }
     }
@@ -314,10 +344,12 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::HashSet;
     use std::fs::create_dir_all;
     use std::future::pending;
 
     use anyhow::bail;
+    use strum::IntoEnumIterator;
     use tempfile::tempdir;
     use tokio::time::sleep;
 
@@ -335,6 +367,33 @@ pub(super) mod tests {
     const POLL_INTERVAL: Duration = Duration::from_millis(1);
     /// Two synthetic ticks, so every topic a ring carries shows up at least once.
     const SAMPLED_MESSAGE_COUNT: usize = 4;
+
+    #[test]
+    fn ring_slots_cover_every_valid_market_data_type_once() {
+        let mut slots = HashSet::new();
+        for underlying_type in [UnderlyingType::Spot, UnderlyingType::Perpetual] {
+            for market_data_type in MarketDataType::iter() {
+                let ring_key = RingKey {
+                    exchange: Exchange::Binance,
+                    underlying_type,
+                    market_data_type,
+                };
+                if underlying_type == UnderlyingType::Spot
+                    && market_data_type == MarketDataType::MarkPrice
+                {
+                    assert!(writer_slot_index(ring_key).is_none());
+                    continue;
+                }
+                let slot = writer_slot_index(ring_key).expect("a valid ring key has a slot");
+                assert!(slot < RING_SLOT_COUNT);
+                assert!(
+                    slots.insert(slot),
+                    "duplicate slot {slot} for {underlying_type}/{market_data_type}"
+                );
+            }
+        }
+        assert_eq!(slots.len(), RING_SLOT_COUNT);
+    }
 
     /// Resolves once the worker thread has dropped its command receiver.
     pub(in crate::exchanges) async fn wait_until_stopped(worker: &WorkerHandle) {

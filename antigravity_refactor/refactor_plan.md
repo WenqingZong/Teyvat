@@ -26,10 +26,11 @@
    - **路径**：`RingKey::file_path(&self, root_directory: &Path) -> PathBuf` 改为全局路径 `{root}/{exchange}/{SPOT|PERP}/{market_data_type}.dat`（去掉 `strategy_name` 目录层级）。
    - **文件布局（`ring_format.rs`）**：
      - Header（占 2 条 64B Cache Line = 128B）：
-       - `magic: [u8; 8]`（`b"MDPRING2"`）
+       - `magic: [u8; 8]`（`b"MDPRING1"`）
        - `layout_fingerprint: u64`（编译期 `const fn` 混合 `market_data_type as u8`、`size_of::<T>()`、`align_of::<T>()`、`slot_stride`、`slot_count`、`Currency::COUNT`）
        - `slot_stride: u32`、`slot_count: u32`（2 的幂，按总容量 ~8 MiB 计算，如 128B 槽 = 65536 槽，256B 槽 = 32768 槽，512B 槽 = 16384 槽）
-       - 第 2 条 Cache Line（offset 64）：`epoch: AtomicU64`（Writer 每次重置递增）、`published_sequence: AtomicU64`（最新已发布序号，0 表示空，第 1 条消息序号为 1）。
+       - `epoch: AtomicU64`（Writer 每次重置递增，与只读元数据同在第 1 条 Cache Line）
+       - 第 2 条 Cache Line（offset 64）：`published_sequence: AtomicU64`（最新已发布序号，0 表示空，第 1 条消息序号为 1）。
      - Slots 区（offset 128 起，每槽按 Cache Line 对齐）：
        - 槽首 8 字节：`version: AtomicU64`（初始 0；写入中置为 `seq * 2 - 1` 奇数；写完置为 `seq * 2` 偶数）。
        - 槽内载荷区：`(slot_stride - 8)` 字节，按 8 字节对齐，读写全程通过 `*const AtomicU64` / `*mut AtomicU64` 执行 `Ordering::Relaxed` 字块拷贝，绝不构造 `&[u8]` 或 `&mut [u8]` 指向共享内存。
@@ -44,7 +45,7 @@
      - 在槽位 seqlock 校验通过后、调用回调前立刻打接收时间戳；回调签名改为 `FnMut(&MarketData, NonZeroU64)` 消除按值拷贝 400+ 字节枚举。
      - 检测到 `Overrun`（`version != expected * 2` 且 `version > expected * 2`）或 `epoch` 变化时记录 `warn!` 并重置到最新 `published_sequence + 1`。
 4. **写端 `ExchangeWorker` 与下游适配**：
-   - `ExchangeWorker` 不再按 `StrategyName` 维护多份 Writer，改为维护全局 `HashMap<RingKey, MarketDataWriter>`（或按 `(UnderlyingType, MarketDataType)` 14 槽数组 `Option<MarketDataWriter>`）+ `HashMap<StrategyName, HashSet<Topic>>`（仅用于引用计数与退订判断）。
+   - `ExchangeWorker` 不再按 `StrategyName` 维护多份 Writer，改为维护全局 `HashMap<RingKey, MarketDataWriter>`（或按有效的 `(UnderlyingType, MarketDataType)` 组合索引的 13 槽数组 `Option<MarketDataWriter>`，现货没有 `MarkPrice`）+ `HashMap<StrategyName, HashSet<Topic>>`（仅用于引用计数与退订判断）。
    - `publish` 零堆分配、零 `HashMap` 遍历，按 `RingKey` 直接 $O(1)$ 写入唯一对应 Ring。
    - 适配 `crates/strategy`（`poller_hot_core.rs`、`strategy_trait.rs` 单测、`launch.rs` 单测）、`src/bin/*`（`latency_analyzer.rs`、`market_data_recorder.rs`、`random_strategy.rs`）、`benches/latency.rs`、`tests/subscription.rs` 及 `architecture/` 文档。
 

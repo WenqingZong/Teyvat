@@ -31,10 +31,10 @@
 1. **彻底消灭 `&[u8]`**：自研极简 `RawMmap`，直接调用 `libc::mmap`，内部只保留 `NonNull<u8>` 裸指针与所有权 `File`（确保文件句柄与排他锁在对象整个生命周期内存活，`Drop` 时 `munmap`）。
 2. **`posix_fallocate` + `MAP_POPULATE`**：打开写端时用 `libc::posix_fallocate` 在初始化阶段就把整块 8 MiB 物理页提交到位（空间不足直接在冷启动阶段报错返回 `Err`，永不在热路径 `SIGBUS`），并配合 `MAP_SHARED | MAP_POPULATE` 预建立页表，消除冷启动预热期缺页抖动。
 3. **写端 `flock(LOCK_EX | LOCK_NB)`**：由 Linux VFS 强制保证单写者排他，第二个写者打开直接失败（OS over convention）。
-4. **严格无 UB 的 Seqlock 协议（Cache-Line 对齐定长槽）**：
+4. **Seqlock 协议（Cache-Line 对齐定长槽）**：
    - **Header 布局（128 B = 2 条 Cache Line）**：
-     - Cache Line 0（偏移 `0..64`，初始化后只读）：`magic ("MDPRING2")`、编译期自动计算 ABI 指纹 `layout_fingerprint: u64`（FNV-1a 混合 `market_data_type`、`slot_stride`、`slot_count`、`payload_words`、`size_of::<T>()`、`align_of::<T>()`、`Currency::COUNT`、`Exchange::COUNT`、`UnderlyingType::COUNT`、`ORDER_BOOK_DEPTH`、`FIXED_DECIMAL_SCALE`）、`slot_stride`、`slot_count`、`market_data_type`。不再需要人工维护 `FORMAT_VERSION`！
-     - Cache Line 1（偏移 `64..128`，原子协调区，与只读区物理隔离避免伪共享）：`epoch: AtomicU64`（重置时递增）、`published_sequence: AtomicU64`。
+     - Cache Line 0（偏移 `0..64`，除重置时递增的 `epoch` 外只读）：`magic ("MDPRING1")`、编译期自动计算 ABI 指纹 `layout_fingerprint: u64`（FNV-1a 混合 `market_data_type`、`slot_stride`、`slot_count`、`payload_words`、`size_of::<T>()`、`align_of::<T>()`、`Currency::COUNT`、`Exchange::COUNT`、`UnderlyingType::COUNT`、`ORDER_BOOK_DEPTH`、`FIXED_DECIMAL_SCALE`）、`epoch: AtomicU64`（重置时递增）、`slot_stride`、`slot_count`、`market_data_type`。
+     - Cache Line 1（偏移 `64..128`）：`published_sequence: AtomicU64`，与 reader 每轮读取的 `epoch` 分处两条 cache line，避免 writer 每条消息更新它时和 reader 的 poll 互相失效。
    - **定长槽布局**：按类型特化 Cache-Line 对齐步长（`Bbo`/`Trade`/`Price` 为 128 B = 2 条 Cache Line，`Kline` 为 256 B，`OrderBook` 为 512 B）。每槽前 8 字节为 `version: AtomicU64`，后面为按 8 字节对齐的载荷字块。
    - **写端三步协议（零堆分配）**：
      1. 将目标槽 `version` 置为奇数 `seq * 2 - 1`（`Ordering::Release`）+ `fence(Ordering::Release)`；
@@ -62,7 +62,7 @@
 ### 2.2 正确的 HFT 修复方案（批次 1 实现）
 1. **全局 SPMC 广播（写 1 次，读 $N$ 次）**：
    - 路径收敛为 `{root}/{exchange}/{SPOT|PERP}/{market_data_type}.dat`。
-   - `ExchangeWorker` 删除 `StrategyRings`，改为定长 14 槽数组 `[Option<MarketDataWriter>; UnderlyingType::COUNT * MarketDataType::COUNT]`；`publish` 直接按 `(underlying_type, market_data_type)` 数组下标 $O(1)$ 写一次，零 `HashMap` 查找、零堆分配、零策略间优先级反转！
+   - `ExchangeWorker` 删除 `StrategyRings`，改为定长 13 槽数组（现货没有 `MarkPrice`，所以是 `UnderlyingType::COUNT * MarketDataType::COUNT - 1`）；`publish` 直接按有效的 `(underlying_type, market_data_type)` 数组下标 $O(1)$ 写一次，零 `HashMap` 查找、零堆分配、零策略间优先级反转！
    - 删掉 `bcast`、`rkyv`、`memmap2` 三个依赖。
 2. **读端零拷贝过滤 + 确定性优先级 + 有界公平轮询**：
    - `MarketDataReader` 只读映射（`PROT_READ`），内部按确定性优先级 `BBO > OrderBook > Trade > AggregateTrade > MarkPrice > IndexPrice > Kline` 排序。
