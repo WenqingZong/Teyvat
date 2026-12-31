@@ -26,8 +26,23 @@ struct VenueState {
 }
 
 /// The test's side: every connection its client opens shows up here.
+#[derive(Clone, Default)]
 pub struct MockVenue {
     state: Arc<Mutex<VenueState>>,
+}
+
+impl MockVenue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn client(&self, clock: MockClock) -> MockWebSocketClient {
+        MockWebSocketClient {
+            state: Arc::clone(&self.state),
+            clock,
+            connection: None,
+        }
+    }
 }
 
 /// The code under test's side.
@@ -47,13 +62,9 @@ struct MockConnection {
 }
 
 pub fn mock_websocket(clock: MockClock) -> (MockWebSocketClient, MockVenue) {
-    let state = Arc::new(Mutex::new(VenueState::default()));
-    let client = MockWebSocketClient {
-        state: state.clone(),
-        clock,
-        connection: None,
-    };
-    (client, MockVenue { state })
+    let venue = MockVenue::new();
+    let client = venue.client(clock);
+    (client, venue)
 }
 
 fn lock(state: &Mutex<VenueState>) -> MutexGuard<'_, VenueState> {

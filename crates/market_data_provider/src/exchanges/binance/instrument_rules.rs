@@ -17,7 +17,10 @@ use layline::rest::RestClient;
 use layline::types::{Instrument, InstrumentRule, InstrumentRules, UnderlyingType};
 
 const TRADING_STATUS: &str = "TRADING";
-/// A halt is temporary: subscribing now means the first event arrives when trading resumes.
+/// Temporary halts/breaks: subscribing now means the first event arrives when trading resumes.
+const HALT_STATUS: &str = "HALT";
+const BREAK_STATUS: &str = "BREAK";
+/// USDⓈ-M futures use TRADING_HALT for a temporary halt.
 const TRADING_HALT_STATUS: &str = "TRADING_HALT";
 /// Fetches the rules of `instruments`, which must all be Binance instruments. A requested
 /// instrument the response does not list, or lists as not trading, is a configuration error and
@@ -156,7 +159,10 @@ fn build_rules(
         let status = symbol["status"]
             .as_str()
             .expect("an exchange info symbol has a status");
-        if status != TRADING_STATUS && status != TRADING_HALT_STATUS {
+        if !matches!(
+            status,
+            TRADING_STATUS | HALT_STATUS | BREAK_STATUS | TRADING_HALT_STATUS
+        ) {
             panic!("{exchange_symbol} is not tradable: status {status}");
         }
         let filters = symbol["filters"]
@@ -371,6 +377,22 @@ mod tests {
             &exchange_info,
             endpoint(),
         );
+    }
+
+    #[test]
+    fn halt_statuses_are_accepted() {
+        for status in ["HALT", "BREAK", "TRADING_HALT"] {
+            let exchange_info = json!({
+                "symbols": [{
+                    "symbol": "AAPLBUSDT",
+                    "status": status,
+                    "filters": filters(json!({"filterType": "NOTIONAL", "minNotional": "5"})),
+                }],
+            });
+            let stock = instrument(Currency::Aapl, UnderlyingType::Spot);
+            let rules = build_rules(&HashSet::from([stock]), &exchange_info, endpoint());
+            assert_eq!("AAPLBUSDT", rules[&stock].exchange_symbol);
+        }
     }
 
     #[test]

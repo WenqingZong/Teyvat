@@ -67,6 +67,8 @@ pub struct WebSocketConnection<Client> {
     heartbeat_timer: Pin<Box<Sleep>>,
     /// Set while a frame may sit unflushed after `next_message` was cancelled mid-send.
     flush_pending: bool,
+    /// Pending Pong/text-pong reply retained across `select!` cancellation before `poll_ready`.
+    pending_control_frame: Option<Message>,
 }
 
 impl<Client: WebSocketClient> WebSocketConnection<Client> {
@@ -82,6 +84,7 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
             last_ping_sent: now,
             heartbeat_timer: Box::pin(sleep_until(now)),
             flush_pending: false,
+            pending_control_frame: None,
         }
     }
 
@@ -103,6 +106,7 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         self.last_received = now;
         self.last_ping_sent = now;
         self.flush_pending = false;
+        self.pending_control_frame = None;
         self.arm_heartbeat_timer();
         Ok(())
     }
@@ -134,7 +138,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         if !self.connected {
             bail!("not connected");
         }
-        if self.flush_pending {
+        if let Some(control_frame) = self.pending_control_frame.clone() {
+            self.send(control_frame).await.context("pong failed")?;
+            self.pending_control_frame = None;
+        } else if self.flush_pending {
             self.client.flush().await.context("flush failed")?;
             self.flush_pending = false;
         }
@@ -166,7 +173,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
                                     continue;
                                 }
                                 if text.as_str() == ping {
-                                    self.send(Message::text(pong)).await.context("pong failed")?;
+                                    let reply = Message::text(pong);
+                                    self.pending_control_frame = Some(reply.clone());
+                                    self.send(reply).await.context("pong failed")?;
+                                    self.pending_control_frame = None;
                                     continue;
                                 }
                             }
@@ -192,7 +202,10 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
                             });
                         }
                         Message::Ping(payload) => {
-                            self.send(Message::Pong(payload)).await.context("pong failed")?;
+                            let reply = Message::Pong(payload);
+                            self.pending_control_frame = Some(reply.clone());
+                            self.send(reply).await.context("pong failed")?;
+                            self.pending_control_frame = None;
                             continue;
                         }
                         Message::Pong(_) | Message::Frame(_) => continue,
@@ -318,6 +331,8 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
     fn disconnect(&mut self) {
         self.client.disconnect();
         self.connected = false;
+        self.flush_pending = false;
+        self.pending_control_frame = None;
     }
 }
 

@@ -25,7 +25,7 @@ use layline::provider_api::{
 use layline::rate_limit::RateLimiter;
 use layline::rest::RestClient;
 use layline::time::server_time;
-use layline::types::{Instrument, InstrumentRules, Topic};
+use layline::types::{Instrument, InstrumentRules, MarketDataType, Topic, UnderlyingType};
 
 /// How long a fetched rule is trusted. Every strategy resubscribes every ten seconds, so the first
 /// request after this period refreshes every rule the provider holds; the requests in between fetch
@@ -346,6 +346,16 @@ fn validate(request: &SubscriptionRequest, demo: bool) -> Result<(), Rejection> 
                 .to_owned(),
         ));
     }
+    for topic in &request.topics {
+        if topic.instrument.underlying_type == UnderlyingType::Spot
+            && topic.market_data_type == MarketDataType::MarkPrice
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("{topic}: spot instruments do not have a mark price"),
+            ));
+        }
+    }
     validate_demo(request.demo, demo)
 }
 
@@ -401,6 +411,21 @@ mod tests {
             instrument,
             market_data_type,
         }
+    }
+
+    #[test]
+    fn validate_rejects_spot_mark_price_with_bad_request() {
+        let request = SubscriptionRequest {
+            strategy_name: "probe".to_owned(),
+            demo: false,
+            topics: HashSet::from([topic(
+                instrument(Exchange::Binance, UnderlyingType::Spot),
+                MarketDataType::MarkPrice,
+            )]),
+        };
+        let (status, reason) = validate(&request, false).expect_err("spot mark price is invalid");
+        assert_eq!(StatusCode::BAD_REQUEST, status);
+        assert!(reason.contains("mark price"), "{reason}");
     }
 
     #[test]

@@ -466,13 +466,16 @@ pub(super) fn kline_event_to_market_data(
     if !data.kline.is_closed {
         return None;
     }
-    Some(MarketData::Kline(data.kline.payload.into_kline(
-        topic.instrument,
-        Some(milliseconds_to_nanoseconds(
-            data.event_time_milliseconds.get(),
-        )),
-        latency_metric,
-    )))
+    data.kline
+        .payload
+        .into_kline(
+            topic.instrument,
+            Some(milliseconds_to_nanoseconds(
+                data.event_time_milliseconds.get(),
+            )),
+            latency_metric,
+        )
+        .map(MarketData::Kline)
 }
 
 /// A futures partial-depth event as one order book; only the top `ORDER_BOOK_DEPTH` levels are kept.
@@ -706,16 +709,10 @@ mod tests {
     }
 
     #[test]
-    fn the_venue_close_time_is_aligned_to_the_interval_grid() {
+    fn an_irregular_venue_close_time_is_skipped() {
         let altered = SPOT_KLINE.replace("\"T\":1796203499999", "\"T\":1796203499000");
-        let Some(MarketData::Kline(kline)) =
-            parse_kline(&altered, topic(UnderlyingType::Spot, MarketDataType::Kline))
-        else {
-            panic!("a kline is expected");
-        };
-        assert_eq!(
-            NonZeroU64::new(1_796_203_500_000_000_000).expect("not zero"),
-            kline.close_time_nanoseconds
+        assert!(
+            parse_kline(&altered, topic(UnderlyingType::Spot, MarketDataType::Kline)).is_none()
         );
     }
 

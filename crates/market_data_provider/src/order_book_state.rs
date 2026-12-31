@@ -2,8 +2,13 @@
 //!
 //! Exchange-agnostic: a connector feeds it its venue's snapshots and diffs and gets back the top
 //! `ORDER_BOOK_DEPTH` levels to publish. Nothing here knows a venue's wire format.
+//!
+//! Both sides are stored in contiguous sorted `Vec<PriceLevel>` arrays with the **best price at
+//! the end** (`bids` ascending, `asks` descending), so top-of-book updates touch the tail with
+//! minimal shifting and top-N extraction is a simple reverse slice.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 
 use thiserror::Error;
@@ -14,6 +19,8 @@ use layline::types::{
 
 /// A snapshot normally takes a few hundred milliseconds; this many updates means something is wrong.
 const MAX_BUFFERED_UPDATES: usize = 1024;
+/// Pre-allocated per-side capacity matching Binance's 5000-level initial snapshot.
+const INITIAL_SIDE_CAPACITY: usize = 5000;
 
 /// A full book from the venue. Applying it resets the local book to these levels.
 #[derive(Clone, Debug)]
@@ -39,15 +46,31 @@ pub(crate) struct OrderBookUpdate {
     pub(crate) asks: Vec<PriceLevel>,
 }
 
-/// Why a snapshot cannot be applied; the caller should fetch a newer one.
+/// Why a snapshot cannot be applied; the caller should fetch a newer one or wait for diffs.
 #[derive(Debug, Eq, Error, PartialEq)]
 pub(crate) enum OrderBookError {
+    #[error("no buffered updates yet to overlap snapshot sequence {snapshot_sequence}")]
+    NoBufferedUpdates { snapshot_sequence: u64 },
+    #[error(
+        "the snapshot ends at sequence {snapshot_sequence}, ahead of the latest buffered update {last_buffered_sequence}"
+    )]
+    SnapshotAhead {
+        snapshot_sequence: u64,
+        last_buffered_sequence: u64,
+    },
     #[error(
         "the snapshot ends at sequence {snapshot_sequence}, before the buffered update starting at {first_sequence}"
     )]
     StaleSnapshot {
         snapshot_sequence: u64,
         first_sequence: u64,
+    },
+    #[error(
+        "applying the snapshot produced a crossed book (best bid {best_bid} >= best ask {best_ask})"
+    )]
+    CrossedBook {
+        best_bid: FixedDecimal,
+        best_ask: FixedDecimal,
     },
 }
 
@@ -60,6 +83,11 @@ pub(crate) enum OrderBookUpdateOutcome {
     Buffered,
     /// The book has a gap or its buffer overflowed; fetch a fresh snapshot.
     NeedsSnapshot,
+    /// Applying the update crossed the book (`best_bid >= best_ask`); reset and resync.
+    CrossedBook {
+        best_bid: FixedDecimal,
+        best_ask: FixedDecimal,
+    },
     /// Older than what the book already applied.
     Ignored,
 }
@@ -68,8 +96,10 @@ pub(crate) enum OrderBookUpdateOutcome {
 #[derive(Debug)]
 pub(crate) struct OrderBookState {
     instrument: Instrument,
-    bids: BTreeMap<FixedDecimal, FixedDecimal>,
-    asks: BTreeMap<FixedDecimal, FixedDecimal>,
+    /// Sorted ascending by price so the best bid is at `bids.last()`.
+    bids: Vec<PriceLevel>,
+    /// Sorted descending by price so the best ask is at `asks.last()`.
+    asks: Vec<PriceLevel>,
     last_sequence: u64,
     synced: bool,
     buffered: VecDeque<OrderBookUpdate>,
@@ -79,12 +109,24 @@ impl OrderBookState {
     pub(crate) fn new(instrument: Instrument) -> Self {
         Self {
             instrument,
-            bids: BTreeMap::new(),
-            asks: BTreeMap::new(),
+            bids: Vec::with_capacity(INITIAL_SIDE_CAPACITY),
+            asks: Vec::with_capacity(INITIAL_SIDE_CAPACITY),
             last_sequence: 0,
             synced: false,
             buffered: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn is_synced(&self) -> bool {
+        self.synced
+    }
+
+    pub(crate) fn has_buffered_updates(&self) -> bool {
+        !self.buffered.is_empty()
+    }
+
+    pub(crate) fn last_sequence(&self) -> u64 {
+        self.last_sequence
     }
 
     /// Empties the book so the next snapshot starts a new sync.
@@ -96,13 +138,26 @@ impl OrderBookState {
         self.buffered.clear();
     }
 
-    /// Replaces the book with `snapshot`, then applies every buffered update that follows it. A
-    /// snapshot is usable only if the updates overlap its sequence and continue without a gap; one
-    /// that does not connect leaves the state untouched so the caller can try a newer snapshot.
+    /// Replaces the book with `snapshot`, then applies every buffered update that follows it.
+    ///
+    /// Requires at least one buffered WebSocket update overlapping `snapshot.sequence`
+    /// (`last_buffered.last_sequence >= snapshot.sequence` and no gap above `snapshot.sequence`).
+    /// If validation fails, the state is left untouched (except on crossed book, which resets).
     pub(crate) fn apply_snapshot(
         &mut self,
         snapshot: OrderBookSnapshot,
     ) -> Result<OrderBook, OrderBookError> {
+        let Some(last_buffered) = self.buffered.back() else {
+            return Err(OrderBookError::NoBufferedUpdates {
+                snapshot_sequence: snapshot.sequence,
+            });
+        };
+        if last_buffered.last_sequence < snapshot.sequence {
+            return Err(OrderBookError::SnapshotAhead {
+                snapshot_sequence: snapshot.sequence,
+                last_buffered_sequence: last_buffered.last_sequence,
+            });
+        }
         let mut expected_sequence = snapshot.sequence;
         for update in &self.buffered {
             if update.last_sequence <= expected_sequence {
@@ -117,10 +172,8 @@ impl OrderBookState {
             expected_sequence = update.last_sequence;
         }
 
-        self.bids.clear();
-        self.asks.clear();
-        apply_levels(&mut self.bids, &snapshot.bids);
-        apply_levels(&mut self.asks, &snapshot.asks);
+        load_snapshot_side(&mut self.bids, &snapshot.bids, true);
+        load_snapshot_side(&mut self.asks, &snapshot.asks, false);
         self.last_sequence = snapshot.sequence;
         self.synced = false;
 
@@ -129,10 +182,15 @@ impl OrderBookState {
             if update.last_sequence <= self.last_sequence {
                 continue;
             }
-            apply_levels(&mut self.bids, &update.bids);
-            apply_levels(&mut self.asks, &update.asks);
+            apply_side_levels(&mut self.bids, update.bids.iter().copied(), true);
+            apply_side_levels(&mut self.asks, update.asks.iter().copied(), false);
             self.last_sequence = update.last_sequence;
             last_update_option = Some(update);
+        }
+
+        if let Some((best_bid, best_ask)) = self.crossed_prices() {
+            self.reset();
+            return Err(OrderBookError::CrossedBook { best_bid, best_ask });
         }
 
         self.synced = true;
@@ -144,8 +202,7 @@ impl OrderBookState {
         })
     }
 
-    /// Applies a live diff. While syncing it only buffers; a ready book reports `Published` so
-    /// the caller can build a new top ten.
+    /// Applies a buffered/owned diff (used while syncing or in tests/reconciliation).
     pub(crate) fn apply_update(&mut self, update: OrderBookUpdate) -> OrderBookUpdateOutcome {
         if !self.synced {
             if self.buffered.len() >= MAX_BUFFERED_UPDATES {
@@ -163,13 +220,76 @@ impl OrderBookState {
             self.buffered.push_back(update);
             return OrderBookUpdateOutcome::NeedsSnapshot;
         }
-        apply_levels(&mut self.bids, &update.bids);
-        apply_levels(&mut self.asks, &update.asks);
+        apply_side_levels(&mut self.bids, update.bids.iter().copied(), true);
+        apply_side_levels(&mut self.asks, update.asks.iter().copied(), false);
         self.last_sequence = update.last_sequence;
+        if let Some((best_bid, best_ask)) = self.crossed_prices() {
+            self.reset();
+            return OrderBookUpdateOutcome::CrossedBook { best_bid, best_ask };
+        }
         OrderBookUpdateOutcome::Published {
             exchange_time_nanoseconds: update.exchange_time_nanoseconds,
             latency_metric: update.latency_metric,
         }
+    }
+
+    /// Zero-allocation fast path for live diffs on an already-synced book: streams decoded levels
+    /// directly from the wire iterator into the sorted arrays without allocating temporary `Vec`s.
+    ///
+    /// Precondition: `self.is_synced()` is true. Returns `NeedsSnapshot` (after resetting and
+    /// buffering the gap update) if `first_sequence > self.last_sequence + 1`.
+    pub(crate) fn apply_synced_update(
+        &mut self,
+        first_sequence: u64,
+        last_sequence: u64,
+        exchange_time_nanoseconds: Option<NonZeroU64>,
+        latency_metric: LatencyMetric,
+        bids: impl IntoIterator<Item = PriceLevel>,
+        asks: impl IntoIterator<Item = PriceLevel>,
+    ) -> OrderBookUpdateOutcome {
+        debug_assert!(self.synced, "apply_synced_update requires a synced book");
+        if last_sequence <= self.last_sequence {
+            return OrderBookUpdateOutcome::Ignored;
+        }
+        if first_sequence > self.last_sequence + 1 {
+            self.reset();
+            self.buffered.push_back(OrderBookUpdate {
+                first_sequence,
+                last_sequence,
+                exchange_time_nanoseconds,
+                latency_metric,
+                bids: bids.into_iter().collect(),
+                asks: asks.into_iter().collect(),
+            });
+            return OrderBookUpdateOutcome::NeedsSnapshot;
+        }
+        apply_side_levels(&mut self.bids, bids, true);
+        apply_side_levels(&mut self.asks, asks, false);
+        self.last_sequence = last_sequence;
+        if let Some((best_bid, best_ask)) = self.crossed_prices() {
+            self.reset();
+            return OrderBookUpdateOutcome::CrossedBook { best_bid, best_ask };
+        }
+        OrderBookUpdateOutcome::Published {
+            exchange_time_nanoseconds,
+            latency_metric,
+        }
+    }
+
+    /// Whether the published top `ORDER_BOOK_DEPTH` bids and asks match `other` exactly.
+    pub(crate) fn top_levels_match(&self, other: &Self) -> bool {
+        let depth = ORDER_BOOK_DEPTH as usize;
+        self.bids
+            .iter()
+            .rev()
+            .take(depth)
+            .eq(other.bids.iter().rev().take(depth))
+            && self
+                .asks
+                .iter()
+                .rev()
+                .take(depth)
+                .eq(other.asks.iter().rev().take(depth))
     }
 
     /// The top `ORDER_BOOK_DEPTH` levels, stamped by the caller with the exchange time and latency.
@@ -180,8 +300,8 @@ impl OrderBookState {
     ) -> OrderBook {
         let mut bid_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
         let mut ask_levels = [PriceLevel::EMPTY; ORDER_BOOK_DEPTH as usize];
-        let bid_count = fill_levels(&mut bid_levels, self.bids.iter().rev());
-        let ask_count = fill_levels(&mut ask_levels, self.asks.iter());
+        let bid_count = fill_levels(&mut bid_levels, self.bids.iter().rev().copied());
+        let ask_count = fill_levels(&mut ask_levels, self.asks.iter().rev().copied());
         OrderBook {
             instrument: self.instrument,
             exchange_time_nanoseconds,
@@ -193,29 +313,58 @@ impl OrderBookState {
             sequence: self.last_sequence,
         }
     }
+
+    fn crossed_prices(&self) -> Option<(FixedDecimal, FixedDecimal)> {
+        let best_bid = self.bids.last()?;
+        let best_ask = self.asks.last()?;
+        (best_bid.price >= best_ask.price).then_some((best_bid.price, best_ask.price))
+    }
 }
 
-fn fill_levels<'a>(
+fn fill_levels(
     destination: &mut [PriceLevel; ORDER_BOOK_DEPTH as usize],
-    levels: impl Iterator<Item = (&'a FixedDecimal, &'a FixedDecimal)>,
+    levels: impl Iterator<Item = PriceLevel>,
 ) -> u8 {
     let mut count = 0;
-    for (slot, (price, size)) in destination.iter_mut().zip(levels) {
-        *slot = PriceLevel {
-            price: *price,
-            size: *size,
-        };
+    for (slot, level) in destination.iter_mut().zip(levels) {
+        *slot = level;
         count += 1;
     }
     count
 }
 
-fn apply_levels(book: &mut BTreeMap<FixedDecimal, FixedDecimal>, levels: &[PriceLevel]) {
+fn load_snapshot_side(destination: &mut Vec<PriceLevel>, source: &[PriceLevel], ascending: bool) {
+    destination.clear();
+    destination.extend(source.iter().copied().filter(|level| !level.size.is_zero()));
+    if ascending {
+        destination.sort_unstable_by_key(|level| level.price);
+    } else {
+        destination.sort_unstable_by_key(|level| Reverse(level.price));
+    }
+}
+
+fn apply_side_levels(
+    side: &mut Vec<PriceLevel>,
+    levels: impl IntoIterator<Item = PriceLevel>,
+    ascending: bool,
+) {
     for level in levels {
-        if level.size.is_zero() {
-            book.remove(&level.price);
+        let position = if ascending {
+            side.binary_search_by(|existing| existing.price.cmp(&level.price))
         } else {
-            book.insert(level.price, level.size);
+            side.binary_search_by(|existing| level.price.cmp(&existing.price))
+        };
+        match (position, level.size.is_zero()) {
+            (Ok(index), true) => {
+                side.remove(index);
+            }
+            (Ok(index), false) => {
+                side[index].size = level.size;
+            }
+            (Err(_), true) => {}
+            (Err(index), false) => {
+                side.insert(index, level);
+            }
         }
     }
 }
@@ -279,12 +428,67 @@ mod tests {
         }
     }
 
+    fn synced_state(
+        sequence: u64,
+        bids: &[(FixedDecimal, FixedDecimal)],
+        asks: &[(FixedDecimal, FixedDecimal)],
+    ) -> (OrderBookState, OrderBook) {
+        let mut state = OrderBookState::new(instrument());
+        assert_eq!(
+            OrderBookUpdateOutcome::Buffered,
+            state.apply_update(update(sequence, sequence, &[], &[]))
+        );
+        let order_book = state
+            .apply_snapshot(snapshot(sequence, bids, asks))
+            .expect("snapshot with matching buffered sequence syncs");
+        (state, order_book)
+    }
+
+    #[test]
+    fn empty_buffer_snapshot_is_refused() {
+        let mut state = OrderBookState::new(instrument());
+        let error = state
+            .apply_snapshot(snapshot(
+                5,
+                &[(fixed("100"), fixed("1"))],
+                &[(fixed("101"), fixed("1"))],
+            ))
+            .expect_err("snapshot without buffered diffs must be refused");
+        assert_eq!(
+            OrderBookError::NoBufferedUpdates {
+                snapshot_sequence: 5
+            },
+            error
+        );
+        assert!(!state.is_synced());
+    }
+
+    #[test]
+    fn snapshot_ahead_of_buffered_updates_is_refused() {
+        let mut state = OrderBookState::new(instrument());
+        state.apply_update(update(1, 3, &[], &[]));
+        let error = state
+            .apply_snapshot(snapshot(
+                5,
+                &[(fixed("100"), fixed("1"))],
+                &[(fixed("101"), fixed("1"))],
+            ))
+            .expect_err("snapshot ahead of buffered updates must be refused");
+        assert_eq!(
+            OrderBookError::SnapshotAhead {
+                snapshot_sequence: 5,
+                last_buffered_sequence: 3,
+            },
+            error
+        );
+    }
+
     #[test]
     fn snapshot_and_overlapping_updates_become_a_book() {
         let mut state = OrderBookState::new(instrument());
         assert_eq!(
             OrderBookUpdateOutcome::Buffered,
-            state.apply_update(update(2, 3, &[], &[(fixed("101"), fixed("1"))]))
+            state.apply_update(update(2, 3, &[], &[(fixed("101"), fixed("2"))]))
         );
         let order_book = state
             .apply_snapshot(snapshot(
@@ -295,6 +499,7 @@ mod tests {
             .expect("the snapshot overlaps");
         assert_eq!(1, order_book.bids().len());
         assert_eq!(1, order_book.asks().len());
+        assert_eq!(fixed("2"), order_book.asks()[0].size);
         assert_eq!(3, order_book.sequence);
         assert_eq!(
             Some(NonZeroU64::new(2).expect("not zero")),
@@ -309,6 +514,12 @@ mod tests {
             NonZeroU64::new(2_000).expect("not zero"),
         );
         let mut state = OrderBookState::new(instrument());
+        // A snapshot needs a buffered update covering its sequence; this one is already covered,
+        // so the published book is the snapshot alone and keeps its latency metric.
+        assert_eq!(
+            OrderBookUpdateOutcome::Buffered,
+            state.apply_update(update(1, 1, &[], &[]))
+        );
         let mut snapshot = snapshot(
             1,
             &[(fixed("100"), fixed("1"))],
@@ -324,14 +535,11 @@ mod tests {
 
     #[test]
     fn a_gap_makes_the_book_ask_for_a_new_snapshot() {
-        let mut state = OrderBookState::new(instrument());
-        state
-            .apply_snapshot(snapshot(
-                5,
-                &[(fixed("100"), fixed("1"))],
-                &[(fixed("101"), fixed("1"))],
-            ))
-            .expect("the snapshot is ready");
+        let (mut state, _) = synced_state(
+            5,
+            &[(fixed("100"), fixed("1"))],
+            &[(fixed("101"), fixed("1"))],
+        );
         assert_eq!(
             OrderBookUpdateOutcome::NeedsSnapshot,
             state.apply_update(update(7, 8, &[], &[]))
@@ -340,14 +548,11 @@ mod tests {
 
     #[test]
     fn an_update_already_in_the_snapshot_is_ignored() {
-        let mut state = OrderBookState::new(instrument());
-        state
-            .apply_snapshot(snapshot(
-                5,
-                &[(fixed("100"), fixed("1"))],
-                &[(fixed("101"), fixed("1"))],
-            ))
-            .expect("the snapshot is ready");
+        let (mut state, _) = synced_state(
+            5,
+            &[(fixed("100"), fixed("1"))],
+            &[(fixed("101"), fixed("1"))],
+        );
         assert_eq!(
             OrderBookUpdateOutcome::Ignored,
             state.apply_update(update(4, 5, &[], &[]))
@@ -355,16 +560,23 @@ mod tests {
     }
 
     #[test]
-    fn zero_quantity_removes_a_level() {
-        let mut state = OrderBookState::new(instrument());
-        state
-            .apply_snapshot(snapshot(
-                1,
-                &[(fixed("100"), fixed("1"))],
-                &[(fixed("101"), fixed("1"))],
-            ))
-            .expect("the snapshot is ready");
-        let outcome = state.apply_update(update(2, 2, &[(fixed("100"), FixedDecimal::ZERO)], &[]));
+    fn zero_quantity_removes_a_level_on_zero_alloc_synced_path() {
+        let (mut state, _) = synced_state(
+            1,
+            &[(fixed("100"), fixed("1"))],
+            &[(fixed("101"), fixed("1"))],
+        );
+        let outcome = state.apply_synced_update(
+            2,
+            2,
+            Some(NonZeroU64::new(2).expect("not zero")),
+            LatencyMetric::new(NonZeroU64::new(3).expect("not zero")),
+            [PriceLevel {
+                price: fixed("100"),
+                size: FixedDecimal::ZERO,
+            }],
+            [],
+        );
         let OrderBookUpdateOutcome::Published {
             exchange_time_nanoseconds,
             latency_metric,
@@ -377,8 +589,24 @@ mod tests {
     }
 
     #[test]
+    fn crossed_book_resets_and_reports_error() {
+        let (mut state, _) = synced_state(
+            1,
+            &[(fixed("100"), fixed("1"))],
+            &[(fixed("101"), fixed("1"))],
+        );
+        assert_eq!(
+            OrderBookUpdateOutcome::CrossedBook {
+                best_bid: fixed("102"),
+                best_ask: fixed("101"),
+            },
+            state.apply_update(update(2, 2, &[(fixed("102"), fixed("1"))], &[]))
+        );
+        assert!(!state.is_synced());
+    }
+
+    #[test]
     fn the_ten_best_levels_are_published() {
-        let mut state = OrderBookState::new(instrument());
         let bids: Vec<_> = (0..20_i64)
             .map(|index| {
                 (
@@ -395,9 +623,7 @@ mod tests {
                 )
             })
             .collect();
-        let order_book = state
-            .apply_snapshot(snapshot(1, &bids, &asks))
-            .expect("the snapshot is ready");
+        let (_, order_book) = synced_state(1, &bids, &asks);
         assert_eq!(10, order_book.bids().len());
         assert_eq!(10, order_book.asks().len());
         assert_eq!(fixed("100"), order_book.bids()[0].price);
