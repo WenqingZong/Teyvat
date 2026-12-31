@@ -202,13 +202,6 @@ impl BinanceEndpoint {
         }
     }
 
-    /// Maximum streams Binance allows on a single WebSocket connection (1024 on both Spot and USDⓈ-M Futures).
-    pub(super) fn max_streams_per_connection(self) -> usize {
-        match self {
-            Self::SpotSbe | Self::SpotJson | Self::FuturesPublic | Self::FuturesMarket => 1024,
-        }
-    }
-
     /// Minimum spacing between outbound control frames on one connection: Binance allows 5/s on
     /// Spot (spaced at 250 ms = 4/s) and 10/s on Futures (spaced at 150 ms = ~6.6/s).
     pub(super) fn min_request_interval(self) -> Duration {
