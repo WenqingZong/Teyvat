@@ -245,7 +245,7 @@ ETH-USDC-PERP = ["TRADE"]
             "https://phanes.example/"
                 .parse::<Url>()
                 .expect("the URL is valid"),
-            gnosis.url
+            gnosis.url.0
         );
         assert!(trading.validate_for_read_only_consumer().is_err());
 

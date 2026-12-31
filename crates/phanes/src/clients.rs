@@ -96,7 +96,7 @@ pub struct Reporter {
     pub process_name: String,
 }
 
-/// `Osaka/market_data_provider`, as every log line about the reporter names it.
+/// `Alpha/market_data_provider`, as every log line about the reporter names it.
 impl Display for Reporter {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
         let Self {
@@ -112,10 +112,10 @@ pub(crate) mod tests {
     use super::*;
     use layline::testing::test_keypair;
 
-    const OSAKA: &str = "Osaka";
-    const TOKYO: &str = "Tokyo";
+    const ALPHA: &str = "Alpha";
+    const BETA: &str = "Beta";
     /// Arbitrary documentation address (RFC 5737) with no business meaning.
-    const OSAKA_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const ALPHA_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
     /// A client at `ipv4` with fresh public keys, allowed no gnosis; tests replace what they need.
     pub(crate) fn test_client(ipv4: Ipv4Addr) -> ClientConfig {
@@ -130,26 +130,26 @@ pub(crate) mod tests {
 
     #[test]
     fn client_is_known_by_its_key_for_the_service_and_must_match_its_address() {
-        let osaka = ClientName::from(OSAKA);
-        let tokyo = ClientName::from(TOKYO);
-        let clients = Clients::from([(osaka.clone(), test_client(OSAKA_IPV4))]);
-        let gnosis_public_key = clients[OSAKA].public_key(Service::Gnosis);
+        let alpha = ClientName::from(ALPHA);
+        let beta = ClientName::from(BETA);
+        let clients = Clients::from([(alpha.clone(), test_client(ALPHA_IPV4))]);
+        let gnosis_public_key = clients[ALPHA].public_key(Service::Gnosis);
         let identified_name = |service, ip_client_name_option| {
             identify(&clients, service, gnosis_public_key, ip_client_name_option)
                 .map(|(client_name, _)| client_name.clone())
         };
 
-        assert_eq!(Ok(osaka.clone()), identified_name(Service::Gnosis, None));
+        assert_eq!(Ok(alpha.clone()), identified_name(Service::Gnosis, None));
         assert_eq!(
-            Ok(osaka.clone()),
-            identified_name(Service::Gnosis, Some(&osaka))
+            Ok(alpha.clone()),
+            identified_name(Service::Gnosis, Some(&alpha))
         );
         assert_eq!(
             Err(IdentificationError::AddressOfAnotherClient {
-                key_client_name: osaka.clone(),
-                ip_client_name: tokyo.clone(),
+                key_client_name: alpha.clone(),
+                ip_client_name: beta.clone(),
             }),
-            identified_name(Service::Gnosis, Some(&tokyo))
+            identified_name(Service::Gnosis, Some(&beta))
         );
         assert_eq!(
             Err(IdentificationError::UnknownPublicKey),

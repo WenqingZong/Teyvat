@@ -3,7 +3,8 @@ use std::num::NonZeroU64;
 use crate::types::{Bbo, Kline, LatencyMetric, MarketDataType, OrderBook, Price, Topic, Trade};
 
 // Deliberately inline: boxing the order book would add an allocation on the market data path. The
-// enum is about 730 bytes; revisit if the latency benches show the copies matter.
+// enum is about 730 bytes; revisit if latency measurements show the copies matter.
+/// One normalized market data message read from a shared-memory ring.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MarketData {
@@ -45,6 +46,7 @@ impl MarketData {
         latency_metric.record_parsed(parsed_time_nanoseconds);
     }
 
+    /// The topic this message belongs to.
     pub fn topic(&self) -> Topic {
         match self {
             MarketData::Bbo(bbo) => Topic {

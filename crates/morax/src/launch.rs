@@ -209,12 +209,10 @@ pub fn run_trading(
     let gnosis_client =
         GnosisClient::new(gnosis_client_config).context("failed to create the Gnosis client")?;
     let execution_cpu_option = config.execution_cpu();
-    let (command_sender, command_receiver, wakeup_option) = if execution_cpu_option.is_some() {
-        let (sender, receiver) = spsc_channel(ORDER_COMMAND_RING_CAPACITY);
-        (sender, receiver, None)
+    let (command_sender, command_receiver) = if execution_cpu_option.is_some() {
+        spsc_channel(ORDER_COMMAND_RING_CAPACITY)
     } else {
-        let (sender, receiver, notify) = spsc_channel_with_wakeup(ORDER_COMMAND_RING_CAPACITY);
-        (sender, receiver, Some(notify))
+        spsc_channel_with_wakeup(ORDER_COMMAND_RING_CAPACITY)
     };
     let (event_sender, event_receiver) = spsc_channel(EXECUTION_EVENT_RING_CAPACITY);
 
@@ -226,7 +224,6 @@ pub fn run_trading(
         housekeeping_runtime: runtime.handle().clone(),
         key_provider: gnosis_client,
         command_receiver,
-        command_wakeup_option: wakeup_option,
         event_sender,
     })?;
 

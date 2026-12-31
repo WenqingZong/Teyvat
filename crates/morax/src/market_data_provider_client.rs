@@ -2,11 +2,14 @@
 //! resubscribing periodically. Both run on the strategy's background runtime.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use reqwest::{Client, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -29,9 +32,7 @@ const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// One strategy's subscription to the provider: the same request, first to subscribe, then to
 /// resubscribe.
 pub struct ProviderSession {
-    client: Client,
-    /// `http://<provider_address>/`; each request joins its path to it.
-    base_url: Url,
+    http: ProviderHttpClient,
     request: SubscriptionRequest,
     resubscribe_interval: Duration,
     /// The latest rules the provider sent; subscribers read them from the strategy's main loop.
@@ -63,8 +64,7 @@ impl ProviderSession {
     ) -> Result<Self> {
         let (instrument_rules_sender, _) = watch::channel(HashMap::new());
         Ok(Self {
-            client: Client::builder().timeout(REQUEST_TIMEOUT).build()?,
-            base_url: Url::parse(&format!("http://{provider_address}"))?,
+            http: ProviderHttpClient::new(provider_address)?,
             request: SubscriptionRequest {
                 strategy_name,
                 demo,
@@ -85,7 +85,14 @@ impl ProviderSession {
     /// refuses the request itself.
     pub async fn subscribe(&self) -> Result<Vec<Subscription>> {
         let response = self
-            .post_with_retry(SUBSCRIBE_PATH, Some(SUBSCRIBE_TIMEOUT))
+            .http
+            .post_with_retry(
+                SUBSCRIBE_PATH,
+                &self.request,
+                Some(SUBSCRIBE_TIMEOUT),
+                "the request",
+                self.http.url_of(SUBSCRIBE_PATH),
+            )
             .await?;
         self.update_instrument_rules(instrument_rules_from_response(&response));
         extract_successful_subscriptions(response.results)
@@ -96,70 +103,19 @@ impl ProviderSession {
     pub async fn resubscribe_forever(self, subscriptions: Vec<Subscription>) {
         loop {
             sleep(self.resubscribe_interval).await;
-            match self.post(RESUBSCRIBE_PATH).await {
+            match self
+                .http
+                .post(RESUBSCRIBE_PATH, &self.request, None, "the request")
+                .await
+            {
                 Ok(response) => {
                     self.update_instrument_rules(instrument_rules_from_response(&response));
                     report_changes(&subscriptions, &response.results);
                 }
-                Err(error) if error.is::<Refusal>() => {
+                Err(error) if error.is::<ProviderRefusal>() => {
                     panic!("provider refused to resubscribe: {error:#}")
                 }
                 Err(error) => warn!("resubscribing failed: {error:#}"),
-            }
-        }
-    }
-
-    /// The URL of the API endpoint at `path`, one of the `*_PATH` constants.
-    fn url_of(&self, path: &str) -> Url {
-        self.base_url
-            .join(path)
-            .expect("an absolute API path joins to any http URL")
-    }
-
-    async fn post(&self, path: &str) -> Result<SubscriptionResponse> {
-        self.post_with_timeout(path, None).await
-    }
-
-    async fn post_with_timeout(
-        &self,
-        path: &str,
-        timeout_option: Option<Duration>,
-    ) -> Result<SubscriptionResponse> {
-        let mut request = self.client.post(self.url_of(path)).json(&self.request);
-        if let Some(timeout) = timeout_option {
-            request = request.timeout(timeout);
-        }
-        let response = request.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            // The body of an error answer carries the provider's reason.
-            let reason = response.text().await?;
-            if status.is_client_error() {
-                return Err(Refusal { status, reason }.into());
-            }
-            bail!("provider answered {status}: {reason}");
-        }
-        Ok(response.json().await?)
-    }
-
-    /// Retries until the provider answers, unless it refuses the request itself.
-    async fn post_with_retry(
-        &self,
-        path: &str,
-        timeout_option: Option<Duration>,
-    ) -> Result<SubscriptionResponse> {
-        let mut failures = 0;
-        loop {
-            match self.post_with_timeout(path, timeout_option).await {
-                Ok(response) => return Ok(response),
-                Err(error) if error.is::<Refusal>() => return Err(error),
-                Err(error) => {
-                    failures += 1;
-                    let delay = exponential_backoff(failures, INITIAL_RETRY_DELAY, MAX_RETRY_DELAY);
-                    let url = self.url_of(path);
-                    warn!("{url} failed, retrying in {delay:?}: {error:#}");
-                    sleep(delay).await;
-                }
             }
         }
     }
@@ -169,12 +125,94 @@ impl ProviderSession {
     }
 }
 
+/// One provider endpoint: its base URL, JSON transport, refusal classification and retry policy.
+pub(crate) struct ProviderHttpClient {
+    client: Client,
+    /// `http://<provider_address>/`; each request joins its path to it.
+    base_url: Url,
+}
+
+impl ProviderHttpClient {
+    pub(crate) fn new(provider_address: SocketAddr) -> Result<Self> {
+        Ok(Self {
+            client: Client::builder().timeout(REQUEST_TIMEOUT).build()?,
+            base_url: Url::parse(&format!("http://{provider_address}"))?,
+        })
+    }
+
+    /// The URL of the API endpoint at `path`, one of the `*_PATH` constants.
+    fn url_of(&self, path: &str) -> Url {
+        self.base_url
+            .join(path)
+            .expect("an absolute API path joins to any http URL")
+    }
+
+    /// Sends `request` to `path` as JSON and reads a JSON answer. A 4xx answer is a
+    /// `ProviderRefusal`, which retrying cannot fix; every other failure is an ordinary error.
+    pub(crate) async fn post<Request: Serialize, Response: DeserializeOwned>(
+        &self,
+        path: &str,
+        request: &Request,
+        timeout_option: Option<Duration>,
+        refused_request: &'static str,
+    ) -> Result<Response> {
+        let mut builder = self.client.post(self.url_of(path)).json(request);
+        if let Some(timeout) = timeout_option {
+            builder = builder.timeout(timeout);
+        }
+        let response = builder.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            // The body of an error answer carries the provider's reason.
+            let reason = response.text().await?;
+            if status.is_client_error() {
+                return Err(ProviderRefusal {
+                    status,
+                    reason,
+                    refused_request,
+                }
+                .into());
+            }
+            bail!("provider answered {status}: {reason}");
+        }
+        Ok(response.json().await?)
+    }
+
+    /// Retries until the provider answers, unless it refuses the request itself.
+    pub(crate) async fn post_with_retry<Request: Serialize, Response: DeserializeOwned>(
+        &self,
+        path: &str,
+        request: &Request,
+        timeout_option: Option<Duration>,
+        refused_request: &'static str,
+        failure_subject: impl Display,
+    ) -> Result<Response> {
+        let mut failures = 0;
+        loop {
+            match self
+                .post(path, request, timeout_option, refused_request)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) if error.is::<ProviderRefusal>() => return Err(error),
+                Err(error) => {
+                    failures += 1;
+                    let delay = exponential_backoff(failures, INITIAL_RETRY_DELAY, MAX_RETRY_DELAY);
+                    warn!("{failure_subject} failed, retrying in {delay:?}: {error:#}");
+                    sleep(delay).await;
+                }
+            }
+        }
+    }
+}
+
 /// A 4xx answer, such as a `demo` the provider does not serve: sending the request again cannot help.
 #[derive(Debug, thiserror::Error)]
-#[error("provider refused the request with {status}: {reason}")]
-struct Refusal {
+#[error("provider refused {refused_request} with {status}: {reason}")]
+pub(crate) struct ProviderRefusal {
     status: StatusCode,
     reason: String,
+    refused_request: &'static str,
 }
 
 fn extract_successful_subscriptions(
@@ -629,7 +667,7 @@ mod tests {
         .subscribe()
         .await
         .expect_err("a refused subscription is expected to fail");
-        assert!(error.is::<Refusal>(), "{error:#}");
+        assert!(error.is::<ProviderRefusal>(), "{error:#}");
         assert!(
             error
                 .to_string()

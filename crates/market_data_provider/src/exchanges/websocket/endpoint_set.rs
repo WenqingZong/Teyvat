@@ -60,23 +60,19 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     ) -> Self {
         let endpoints = from_fn(|index| {
             let endpoint = Endpoint::from_index(index);
-            Self::new_state(create_websocket(endpoint), heartbeat)
+            EndpointState {
+                connection: WebSocketConnection::new(create_websocket(endpoint), heartbeat),
+                topics_by_key: HashMap::new(),
+                restore_plan: None,
+                restoring: false,
+                pending_restore_request: None,
+                last_request_sent_at: None,
+            }
         });
         Self {
             endpoints,
             create_websocket: Box::new(create_websocket),
             _endpoint: PhantomData,
-        }
-    }
-
-    fn new_state(client: Client, heartbeat: Heartbeat) -> EndpointState<Client> {
-        EndpointState {
-            connection: WebSocketConnection::new(client, heartbeat),
-            topics_by_key: HashMap::new(),
-            restore_plan: None,
-            restoring: false,
-            pending_restore_request: None,
-            last_request_sent_at: None,
         }
     }
 
@@ -129,31 +125,31 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     }
 
     pub(crate) fn expired_restore_requests(&self, now: Instant) -> Vec<Endpoint> {
-        let mut endpoints = Vec::new();
-        for (endpoint_index, state) in self.endpoints.iter().enumerate() {
-            if state
-                .pending_restore_request
-                .is_some_and(|(_, deadline)| deadline <= now)
-            {
-                endpoints.push(Endpoint::from_index(endpoint_index));
-            }
-        }
-        endpoints
+        self.endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| {
+                state
+                    .pending_restore_request
+                    .is_some_and(|(_, deadline)| deadline <= now)
+            })
+            .map(|(endpoint_index, _)| Endpoint::from_index(endpoint_index))
+            .collect()
     }
 
     pub(crate) fn due_endpoints(&self, now: Instant) -> Vec<Endpoint> {
-        let mut endpoints = Vec::new();
-        for (endpoint_index, state) in self.endpoints.iter().enumerate() {
-            if !state.restoring
-                && state.pending_restore_request.is_none()
-                && state
-                    .restore_plan
-                    .is_some_and(|restore_plan| restore_plan.scheduled_at <= now)
-            {
-                endpoints.push(Endpoint::from_index(endpoint_index));
-            }
-        }
-        endpoints
+        self.endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| {
+                !state.restoring
+                    && state.pending_restore_request.is_none()
+                    && state
+                        .restore_plan
+                        .is_some_and(|restore_plan| restore_plan.scheduled_at <= now)
+            })
+            .map(|(endpoint_index, _)| Endpoint::from_index(endpoint_index))
+            .collect()
     }
 
     /// Records topics by venue key and returns the sorted keys this connection had not seen yet.

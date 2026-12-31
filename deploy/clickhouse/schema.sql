@@ -5,7 +5,7 @@
 -- a few million rows even with several processes, and latency reports add a few rows per window.
 -- There is no TTL; capacity is watched by hand, as plan/database.md says.
 --
--- `server` is the reporting machine (Osaka, Tokyo). In the code it is still a Celestia client,
+-- `server` is the reporting machine. In the code it is still a Celestia client,
 -- because that is what it is to Phanes; the database names it after what it is to whoever reads
 -- the samples later, and the row structs map their `client` field onto it.
 

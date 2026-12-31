@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{Currency, Exchange, UnderlyingType};
 
+/// One tradable instrument: venue, base and quote currency, and spot or perpetual.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Instrument {

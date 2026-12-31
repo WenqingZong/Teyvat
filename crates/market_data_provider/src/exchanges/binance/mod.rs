@@ -8,7 +8,6 @@ mod venue_stream;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{pending, ready};
-use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -41,8 +40,8 @@ use layline::bark::Notifier;
 use layline::gnosis::binance::BinanceSbeApiKey;
 use layline::types::ConnectedApi;
 use layline::types::{
-    Bbo, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketData, MarketDataType, PriceLevel,
-    Side, Topic, Trade, UnderlyingType,
+    Bbo, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, PriceLevel, Topic, Trade,
+    UnderlyingType,
 };
 use layline::websocket::{
     Header, Heartbeat, Keepalive, ReceivedMessage, TungsteniteClient, WebSocketClient,
@@ -226,7 +225,9 @@ where
         }
         for topic in topics {
             if is_spot_order_book(topic) {
-                self.start_spot_book(topic.instrument);
+                self.spot_books
+                    .entry(topic.instrument)
+                    .or_insert_with(|| SpotBook::new(topic.instrument));
             }
         }
         Ok(())
@@ -368,13 +369,14 @@ where
     }
 
     fn arm_housekeeping_timer(&mut self) {
-        let deadline_option = min_instant(
-            min_instant(
-                self.endpoint_set.next_restore_at(),
-                self.endpoint_set.next_restore_timeout(),
-            ),
+        let deadline_option = [
+            self.endpoint_set.next_restore_at(),
+            self.endpoint_set.next_restore_timeout(),
             self.next_reconcile_at(),
-        );
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match deadline_option {
             Some(deadline) => {
                 self.housekeeping_timer.as_mut().reset(deadline);
@@ -389,23 +391,9 @@ where
     async fn run_housekeeping(&mut self) {
         let now = Instant::now();
         self.expire_restore_requests(now).await;
-        if self
-            .endpoint_set
-            .next_restore_at()
-            .is_some_and(|scheduled_at| scheduled_at <= now)
-        {
-            self.restore_due_endpoints().await;
-        }
+        self.restore_due_endpoints(now).await;
         self.maybe_start_reconciliation(now);
         self.arm_housekeeping_timer();
-    }
-
-    fn start_spot_book(&mut self, instrument: Instrument) {
-        if self.spot_books.contains_key(&instrument) {
-            return;
-        }
-        self.spot_books
-            .insert(instrument, SpotBook::new(instrument));
     }
 
     fn request_snapshot(&mut self, instrument: Instrument, delay: Duration, kind: SnapshotKind) {
@@ -554,11 +542,7 @@ where
                     failures,
                     &error.to_string(),
                 ) {
-                    let alert = self.alert.clone();
-                    let background_runtime = self.background_runtime.clone();
-                    background_runtime.spawn(async move {
-                        alert.send_alert(&title, &body).await;
-                    });
+                    self.send_alert_in_background(title, body);
                 }
                 self.request_snapshot(instrument, delay, SnapshotKind::InitialSync);
             }
@@ -572,36 +556,36 @@ where
         diff: &SbeDepthDiff<'_>,
         latency_metric: LatencyMetric,
     ) {
+        self.scratch_bids.clear();
+        for level_result in diff.bids() {
+            match level_result {
+                Ok(level) => self.scratch_bids.push(PriceLevel::from(level)),
+                Err(error) => {
+                    let symbol = diff.symbol;
+                    warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
+                    self.reset_spot_book(instrument);
+                    return;
+                }
+            }
+        }
+        self.scratch_asks.clear();
+        for level_result in diff.asks() {
+            match level_result {
+                Ok(level) => self.scratch_asks.push(PriceLevel::from(level)),
+                Err(error) => {
+                    let symbol = diff.symbol;
+                    warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
+                    self.reset_spot_book(instrument);
+                    return;
+                }
+            }
+        }
         let is_reconciling = self.reconciling_instrument == Some(instrument);
         let is_synced = self
             .spot_books
             .get(&instrument)
             .is_some_and(|book| book.state.is_synced());
         let outcome = if is_synced && !is_reconciling {
-            self.scratch_bids.clear();
-            for level_result in diff.bids() {
-                match level_result {
-                    Ok(level) => self.scratch_bids.push(PriceLevel::from(level)),
-                    Err(error) => {
-                        let symbol = diff.symbol;
-                        warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
-                        self.reset_spot_book(instrument);
-                        return;
-                    }
-                }
-            }
-            self.scratch_asks.clear();
-            for level_result in diff.asks() {
-                match level_result {
-                    Ok(level) => self.scratch_asks.push(PriceLevel::from(level)),
-                    Err(error) => {
-                        let symbol = diff.symbol;
-                        warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
-                        self.reset_spot_book(instrument);
-                        return;
-                    }
-                }
-            }
             let Some(book) = self.spot_books.get_mut(&instrument) else {
                 return;
             };
@@ -614,14 +598,13 @@ where
                 self.scratch_asks.iter().copied(),
             )
         } else {
-            let update = match depth_update_from_sbe(diff, latency_metric) {
-                Ok(update) => update,
-                Err(error) => {
-                    let symbol = diff.symbol;
-                    warn!("dropping a {symbol} depth diff from {endpoint}: {error:#}");
-                    self.reset_spot_book(instrument);
-                    return;
-                }
+            let update = OrderBookUpdate {
+                first_sequence: diff.first_update_id,
+                last_sequence: diff.last_update_id,
+                exchange_time_nanoseconds: Some(diff.event_time_nanoseconds),
+                latency_metric,
+                bids: self.scratch_bids.clone(),
+                asks: self.scratch_asks.clone(),
             };
             let Some(book) = self.spot_books.get_mut(&instrument) else {
                 return;
@@ -643,13 +626,10 @@ where
                     ));
                 }
             }
-            OrderBookUpdateOutcome::Buffered => {
+            OrderBookUpdateOutcome::Buffered | OrderBookUpdateOutcome::NeedsSnapshot => {
                 self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
             }
             OrderBookUpdateOutcome::Ignored => {}
-            OrderBookUpdateOutcome::NeedsSnapshot => {
-                self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
-            }
             OrderBookUpdateOutcome::CrossedBook { best_bid, best_ask } => {
                 warn!(
                     "crossed spot order book for {instrument} (best bid {best_bid} >= best ask {best_ask}); resyncing"
@@ -671,11 +651,8 @@ where
 
     fn resync_spot_books(&mut self) {
         self.reconciling_instrument = None;
-        let instruments: Vec<Instrument> = self.spot_books.keys().copied().collect();
-        for instrument in instruments {
-            if let Some(book) = self.spot_books.get_mut(&instrument) {
-                book.reset();
-            }
+        for book in self.spot_books.values_mut() {
+            book.reset();
         }
         self.arm_housekeeping_timer();
     }
@@ -777,22 +754,14 @@ where
     /// Launches non-blocking TCP/TLS/WS reconnects on the worker's own runtime so a slow or hung
     /// endpoint never stalls live market data on other endpoints, while the recovered connection
     /// stays registered with the pinned worker's I/O driver.
-    async fn restore_due_endpoints(&mut self) {
-        let due = self.endpoint_set.due_endpoints(Instant::now());
+    async fn restore_due_endpoints(&mut self, now: Instant) {
+        let due = self.endpoint_set.due_endpoints(now);
         for endpoint in due {
             if self.endpoint_set.state(endpoint).topics_by_key.is_empty() {
                 self.endpoint_set.clear_restore(endpoint);
                 continue;
             }
-            let header_option = match endpoint {
-                BinanceEndpoint::SpotSbe => Some(Header {
-                    name: API_KEY_HEADER,
-                    value: self.sbe_api_key().await,
-                }),
-                BinanceEndpoint::SpotJson
-                | BinanceEndpoint::FuturesPublic
-                | BinanceEndpoint::FuturesMarket => None,
-            };
+            let header_option = self.connect_header(endpoint).await;
             self.endpoint_set.state_mut(endpoint).restoring = true;
             let client = self.endpoint_set.new_client(endpoint);
             let url = endpoint.url(self.demo);
@@ -834,32 +803,39 @@ where
         let state = self.endpoint_set.state_mut(endpoint);
         state.connection = new_connection;
         state.last_request_sent_at = None;
-        let id = self.next_request_id;
-        self.next_request_id += 1;
-        let request = Request {
-            method: SUBSCRIBE,
-            params: &names,
-            id,
-        };
-        let text = match serde_json::to_string(&request) {
-            Ok(text) => text,
+        let id = match self.send_request(endpoint, SUBSCRIBE, &names).await {
+            Ok(id) => id,
             Err(error) => {
-                self.record_restore_failure(endpoint, &error.into()).await;
+                self.record_restore_failure(endpoint, &error).await;
                 return;
             }
         };
-        let pretty = to_pretty_json(&request);
-        info!("sending to {endpoint}:\n{pretty}");
-        let state = self.endpoint_set.state_mut(endpoint);
-        state.last_request_sent_at = Some(Instant::now());
-        if let Err(error) = state.connection.send_text(text).await {
-            self.record_restore_failure(endpoint, &error).await;
-            return;
-        }
         self.endpoint_set
             .state_mut(endpoint)
             .pending_restore_request = Some((id, Instant::now() + RESPONSE_TIMEOUT));
         self.arm_housekeeping_timer();
+    }
+
+    async fn send_request(
+        &mut self,
+        endpoint: BinanceEndpoint,
+        method: &str,
+        names: &[String],
+    ) -> Result<u64> {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        let request = Request {
+            method,
+            params: names,
+            id,
+        };
+        let text = serde_json::to_string(&request)?;
+        let pretty = to_pretty_json(&request);
+        info!("sending to {endpoint}:\n{pretty}");
+        let state = self.endpoint_set.state_mut(endpoint);
+        state.last_request_sent_at = Some(Instant::now());
+        state.connection.send_text(text).await?;
+        Ok(id)
     }
 
     async fn expire_restore_requests(&mut self, now: Instant) {
@@ -885,15 +861,19 @@ where
             failures,
             &format!("{error:#}"),
         ) {
-            let alert = self.alert.clone();
-            self.background_runtime.spawn(async move {
-                alert.send_alert(&title, &body).await;
-            });
+            self.send_alert_in_background(title, body);
         }
     }
 
-    async fn connect(&mut self, endpoint: BinanceEndpoint) -> Result<()> {
-        let header_option = match endpoint {
+    fn send_alert_in_background(&self, title: String, body: String) {
+        let alert = self.alert.clone();
+        self.background_runtime.spawn(async move {
+            alert.send_alert(&title, &body).await;
+        });
+    }
+
+    async fn connect_header(&mut self, endpoint: BinanceEndpoint) -> Option<Header> {
+        match endpoint {
             BinanceEndpoint::SpotSbe => Some(Header {
                 name: API_KEY_HEADER,
                 value: self.sbe_api_key().await,
@@ -901,7 +881,11 @@ where
             BinanceEndpoint::SpotJson
             | BinanceEndpoint::FuturesPublic
             | BinanceEndpoint::FuturesMarket => None,
-        };
+        }
+    }
+
+    async fn connect(&mut self, endpoint: BinanceEndpoint) -> Result<()> {
+        let header_option = self.connect_header(endpoint).await;
         let url = endpoint.url(self.demo);
         let state = self.endpoint_set.state_mut(endpoint);
         state.last_request_sent_at = None;
@@ -949,19 +933,7 @@ where
                 sleep_until(earliest).await;
             }
         }
-        let id = self.next_request_id;
-        self.next_request_id += 1;
-        let request = Request {
-            method,
-            params: names,
-            id,
-        };
-        let text = serde_json::to_string(&request)?;
-        let pretty = to_pretty_json(&request);
-        info!("sending to {endpoint}:\n{pretty}");
-        let state = self.endpoint_set.state_mut(endpoint);
-        state.last_request_sent_at = Some(Instant::now());
-        state.connection.send_text(text).await?;
+        let id = self.send_request(endpoint, method, names).await?;
         let answer = timeout(RESPONSE_TIMEOUT, self.await_response(endpoint, id))
             .await
             .map_err(|_| anyhow!("no answer to {method} within {RESPONSE_TIMEOUT:?}"))?;
@@ -1279,17 +1251,25 @@ where
                     }
                 }
                 if wants_aggregate {
-                    let aggregate_result = match aggregate_error_option {
-                        Some(error) => Err(error),
-                        None => build_aggregate_trade(
-                            instrument,
-                            trades.transaction_time_nanoseconds,
-                            latency_metric,
-                            &average,
-                            aggregate_side_option,
-                            last_trade_id_option,
-                        ),
-                    };
+                    let aggregate_result =
+                        match aggregate_error_option {
+                            Some(error) => Err(error),
+                            None => average.price().context("no fill of nonzero size").and_then(
+                                |price| {
+                                    Ok(Trade {
+                                        instrument,
+                                        exchange_time_nanoseconds: Some(
+                                            trades.transaction_time_nanoseconds,
+                                        ),
+                                        latency_metric,
+                                        price,
+                                        size: average.size(),
+                                        taker_side: aggregate_side_option.context("no fills")?,
+                                        sequence: last_trade_id_option.context("no fills")?,
+                                    })
+                                },
+                            ),
+                        };
                     match aggregate_result {
                         Ok(trade) => self.pending.push_back(MarketData::AggregateTrade(trade)),
                         Err(error) => {
@@ -1368,39 +1348,9 @@ async fn fetch_snapshot_until_success<SnapshotsSource, Alerter>(
     }
 }
 
-fn min_instant(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
-    match (left, right) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
 fn is_spot_order_book(topic: &Topic) -> bool {
     topic.instrument.underlying_type == UnderlyingType::Spot
         && topic.market_data_type == MarketDataType::OrderBook
-}
-
-fn depth_update_from_sbe(
-    diff: &SbeDepthDiff<'_>,
-    latency_metric: LatencyMetric,
-) -> Result<OrderBookUpdate> {
-    Ok(OrderBookUpdate {
-        first_sequence: diff.first_update_id,
-        last_sequence: diff.last_update_id,
-        exchange_time_nanoseconds: Some(diff.event_time_nanoseconds),
-        latency_metric,
-        bids: sbe_price_levels(diff.bids())?,
-        asks: sbe_price_levels(diff.asks())?,
-    })
-}
-
-/// Every level of one side of an SBE diff, which is `None` if any of them fails to decode.
-fn sbe_price_levels(
-    levels: impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>>,
-) -> Result<Vec<PriceLevel>> {
-    levels
-        .map(|level_result| level_result.map(PriceLevel::from))
-        .collect()
 }
 
 /// The subscribed topics of a JSON event; none if nothing subscribes, and a free function for the
@@ -1431,25 +1381,6 @@ fn sbe_topics<'a, WebSocket: WebSocketClient>(
         return &[];
     };
     topics
-}
-
-fn build_aggregate_trade(
-    instrument: Instrument,
-    transaction_time_nanoseconds: NonZeroU64,
-    latency_metric: LatencyMetric,
-    average: &VolumeWeightedAveragePrice,
-    taker_side_option: Option<Side>,
-    last_trade_id_option: Option<u64>,
-) -> Result<Trade> {
-    Ok(Trade {
-        instrument,
-        exchange_time_nanoseconds: Some(transaction_time_nanoseconds),
-        latency_metric,
-        price: average.price().context("no fill of nonzero size")?,
-        size: average.size(),
-        taker_side: taker_side_option.context("no fills")?,
-        sequence: last_trade_id_option.context("no fills")?,
-    })
 }
 
 fn log_stray_response(endpoint: BinanceEndpoint, response: &Response) {
@@ -1497,10 +1428,12 @@ fn describe_streams(streams_by_endpoint: &BTreeMap<BinanceEndpoint, TopicsByKey>
 mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::future::Future;
+    use std::num::NonZeroU64;
     use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
     use strum::IntoEnumIterator;
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -1516,8 +1449,8 @@ mod tests {
     use layline::gnosis::{Gnosis, GnosisId};
     use layline::testing::{test_instrument, test_topic};
     use layline::types::{
-        Bbo, Currency, Exchange, LatencyMetric, MarketDataType, OrderBook, PriceLevel, Side,
-        UnderlyingType,
+        Bbo, Currency, Exchange, FixedDecimal, LatencyMetric, MarketDataType, OrderBook,
+        PriceLevel, Side, UnderlyingType,
     };
     use layline::websocket::testing::{
         MockVenue, MockVenueConnection, MockWebSocketClient, Responder,
@@ -1548,6 +1481,8 @@ mod tests {
     struct MockDepthSnapshots {
         responses: Arc<Mutex<VecDeque<Result<OrderBookSnapshot>>>>,
         requested: Arc<Mutex<Vec<Instrument>>>,
+        /// Holds the next fetched snapshot until the test releases it.
+        gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     }
 
     impl MockDepthSnapshots {
@@ -1563,6 +1498,16 @@ mod tests {
                 .lock()
                 .expect("the mock request list is not poisoned")
                 .clone()
+        }
+
+        /// Makes the next snapshot wait until the returned sender is used.
+        fn hold_next(&self) -> oneshot::Sender<()> {
+            let (sender, receiver) = oneshot::channel();
+            *self
+                .gate
+                .lock()
+                .expect("the mock snapshot gate is not poisoned") = Some(receiver);
+            sender
         }
     }
 
@@ -1581,7 +1526,17 @@ mod tests {
                 .expect("the mock snapshot queue is not poisoned")
                 .pop_front()
                 .unwrap_or_else(|| Err(anyhow!("no mock snapshot")));
-            async move { snapshot_result }
+            let gate_option = self
+                .gate
+                .lock()
+                .expect("the mock snapshot gate is not poisoned")
+                .take();
+            async move {
+                if let Some(gate) = gate_option {
+                    let _ = gate.await;
+                }
+                snapshot_result
+            }
         }
     }
 
@@ -2127,6 +2082,7 @@ mod tests {
         let mut drifted = depth_snapshot(4);
         drifted.asks[0].price = fixed("102");
         fixture.snapshots.push(Ok(drifted));
+        let release_snapshot = fixture.snapshots.hold_next();
         fixture
             .connector
             .spot_books
@@ -2134,7 +2090,18 @@ mod tests {
             .expect("spot book exists")
             .next_reconcile_at = Instant::now();
         fixture.connector.arm_housekeeping_timer();
+        // Let the timer start reconciliation while the snapshot is held, so the next diff is
+        // buffered for reconciliation before the snapshot arrives.
+        assert!(fixture.run_for(Duration::from_millis(1)).await.is_empty());
+        assert_eq!(
+            Some(spot_order_book().instrument),
+            fixture.connector.reconciling_instrument
+        );
         spot.send(depth_diff(4, 4));
+        fixture.run_for(Duration::from_millis(1)).await;
+        release_snapshot
+            .send(())
+            .expect("the reconciliation task waits for the snapshot gate");
         let healed = fixture.run_for(Duration::from_millis(50)).await;
         assert!(
             healed

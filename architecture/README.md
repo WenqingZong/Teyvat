@@ -1,6 +1,6 @@
 # 架构文档
 
-本目录描述**已经实现**的系统，给 AI 读：改动某个组件之前，先读它的文档；改完之后，在同一处更新。尚未实现的设计在 [`plan/`](../plan/README.md)，实现后把描述移到这里并从 plan 删除。面向人的系统全貌在 [`README.md`](../README.md)，部署步骤在 [`deploy/README.md`](../deploy/README.md)。
+本目录描述**已经实现**的系统，给 AI 读：改动某个组件之前，先读它的文档；改完之后，在同一处更新。尚未实现的设计在 [`plan/`](../plan/README.md)，实现后把描述移到这里并从 plan 删除。面向人的系统全貌在 [`README.md`](../README.md)，crate 和公共 API 的文档在源码的 Rustdoc 注释里（`cargo doc --workspace --no-deps --open`），部署步骤在 [`deploy/README.md`](../deploy/README.md)。
 
 | 文档 | 内容 |
 |---|---|
@@ -11,7 +11,6 @@
 | [`affinity.md`](affinity.md) | CPU 亲和性、忙轮询、NUMA 放置和 `affinity_validator` |
 | [`latency_analyzer.md`](latency_analyzer.md) | 占位策略和延迟测试 |
 | [`latency_baseline.md`](latency_baseline.md) | 独立直连 Binance 的 BTC BBO 延迟基准，用来对比 provider 的额外开销 |
-| [`latency_progress.md`](latency_progress.md) | 开发机上的延迟优化记录：测试平台、各阶段结果、限制和下一步 |
 | [`market_data_recorder.md`](market_data_recorder.md) | 行情采集器：K 线和收盘后 10 秒的 orderbook 写 ClickHouse |
 | [`strategy_framework.md`](strategy_framework.md) | 策略执行脚手架：主线程、后台订阅、共享 WebSocket 层和 Binance 私有回报流订阅 |
 

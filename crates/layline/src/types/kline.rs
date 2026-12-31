@@ -21,7 +21,9 @@ pub struct Kline {
     /// since the venue reports no time for it.
     pub exchange_time_nanoseconds: Option<NonZeroU64>,
     pub latency_metric: LatencyMetric,
+    /// Inclusive start of the bar; this is the deduplication key.
     pub open_time_nanoseconds: NonZeroU64,
+    /// Exclusive end of the bar; `close = open + KLINE_INTERVAL_NANOSECONDS`.
     pub close_time_nanoseconds: NonZeroU64,
     pub open_price: FixedDecimal,
     pub high_price: FixedDecimal,

@@ -79,20 +79,10 @@ impl<Source: MarketDataSource, TimeSource: Clock> ConsumerCore<Source, TimeSourc
         shutdown_flag: &AtomicBool,
     ) -> Result<()> {
         self.start(consumer);
-        let mut loop_counter = 0u64;
-        loop {
-            if (loop_counter & SHUTDOWN_CHECK_SPIN_MASK) == 0
-                && shutdown_flag.load(Ordering::Acquire)
-            {
-                consumer.on_idle(self.clock.now());
-                return Ok(());
-            }
-            let handled = self.poll_once(consumer)?;
-            if handled > 0 && shutdown_flag.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            loop_counter = loop_counter.wrapping_add(1);
+        if run_hot_loop(|| self.poll_once(consumer), shutdown_flag)? {
+            consumer.on_idle(self.clock.now());
         }
+        Ok(())
     }
 }
 
@@ -139,11 +129,15 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
     }
 
     pub fn start(&mut self, strategy: &mut impl Strategy) {
-        let mut context = ExecutionContext {
+        let mut context = self.context();
+        strategy.on_start(&mut context);
+    }
+
+    fn context(&mut self) -> ExecutionContext<'_> {
+        ExecutionContext {
             order_manager: &mut self.order_manager,
             position_manager: &self.position_manager,
-        };
-        strategy.on_start(&mut context);
+        }
     }
 
     /// Executes one deterministic tick on Hot Core 1:
@@ -172,28 +166,19 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
                 }
                 ExecutionEvent::CommandNotSent { request_id } => {
                     if let Some(order_event) = self.order_manager.on_command_not_sent(request_id) {
-                        let mut context = ExecutionContext {
-                            order_manager: &mut self.order_manager,
-                            position_manager: &self.position_manager,
-                        };
+                        let mut context = self.context();
                         strategy.on_order_event(&order_event, &mut context);
                     }
                 }
                 ExecutionEvent::Order(update) => {
                     if let Some(order_event) = self.order_manager.on_order_update(update) {
-                        let mut context = ExecutionContext {
-                            order_manager: &mut self.order_manager,
-                            position_manager: &self.position_manager,
-                        };
+                        let mut context = self.context();
                         strategy.on_order_event(&order_event, &mut context);
                     }
                 }
                 ExecutionEvent::Position(update) => {
                     self.position_manager.on_position_update(update);
-                    let mut context = ExecutionContext {
-                        order_manager: &mut self.order_manager,
-                        position_manager: &self.position_manager,
-                    };
+                    let mut context = self.context();
                     strategy.on_position_update(&update, &mut context);
                 }
             }
@@ -214,10 +199,7 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
         self.spin_count = self.spin_count.wrapping_add(1);
         if total_work > 0 || (self.spin_count & IDLE_CHECK_SPIN_MASK) == 0 {
             let now = self.clock.now();
-            let mut context = ExecutionContext {
-                order_manager: &mut self.order_manager,
-                position_manager: &self.position_manager,
-            };
+            let mut context = self.context();
             strategy.on_idle(now, &mut context);
         }
         Ok(total_work)
@@ -229,25 +211,32 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
         shutdown_flag: &AtomicBool,
     ) -> Result<()> {
         self.start(strategy);
-        let mut loop_counter = 0u64;
-        loop {
-            if (loop_counter & SHUTDOWN_CHECK_SPIN_MASK) == 0
-                && shutdown_flag.load(Ordering::Acquire)
-            {
-                let now = self.clock.now();
-                let mut context = ExecutionContext {
-                    order_manager: &mut self.order_manager,
-                    position_manager: &self.position_manager,
-                };
-                strategy.on_idle(now, &mut context);
-                return Ok(());
-            }
-            let work = self.poll_once(strategy)?;
-            if work > 0 && shutdown_flag.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            loop_counter = loop_counter.wrapping_add(1);
+        if run_hot_loop(|| self.poll_once(strategy), shutdown_flag)? {
+            let now = self.clock.now();
+            let mut context = self.context();
+            strategy.on_idle(now, &mut context);
         }
+        Ok(())
+    }
+}
+
+/// Drives `poll_once` until `shutdown_flag` is set. Returns `true` when the loop exited at the
+/// periodic shutdown check, where the caller still owes one final idle notification.
+#[inline(always)]
+fn run_hot_loop(
+    mut poll_once: impl FnMut() -> Result<usize>,
+    shutdown_flag: &AtomicBool,
+) -> Result<bool> {
+    let mut loop_counter = 0u64;
+    loop {
+        if (loop_counter & SHUTDOWN_CHECK_SPIN_MASK) == 0 && shutdown_flag.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let work = poll_once()?;
+        if work > 0 && shutdown_flag.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        loop_counter = loop_counter.wrapping_add(1);
     }
 }
 

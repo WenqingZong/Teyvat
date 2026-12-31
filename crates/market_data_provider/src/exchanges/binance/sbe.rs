@@ -90,8 +90,6 @@ pub(super) struct SbeDepthDiff<'a> {
     size_exponent: i8,
     bids: &'a [u8],
     asks: &'a [u8],
-    bid_count: usize,
-    ask_count: usize,
     entry_length: usize,
 }
 
@@ -99,7 +97,6 @@ impl SbeDepthDiff<'_> {
     pub(super) fn bids(&self) -> impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>> + '_ {
         depth_levels(
             self.bids,
-            self.bid_count,
             self.entry_length,
             self.price_exponent,
             self.size_exponent,
@@ -109,7 +106,6 @@ impl SbeDepthDiff<'_> {
     pub(super) fn asks(&self) -> impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>> + '_ {
         depth_levels(
             self.asks,
-            self.ask_count,
             self.entry_length,
             self.price_exponent,
             self.size_exponent,
@@ -119,24 +115,20 @@ impl SbeDepthDiff<'_> {
 
 fn depth_levels(
     entries: &[u8],
-    count: usize,
     entry_length: usize,
     price_exponent: i8,
     size_exponent: i8,
 ) -> impl Iterator<Item = Result<(FixedDecimal, FixedDecimal)>> + '_ {
-    entries
-        .chunks_exact(entry_length)
-        .take(count)
-        .map(move |entry| {
-            let mut reader = Reader {
-                frame: entry,
-                offset: 0,
-            };
-            Ok((
-                fixed_decimal(reader.i64()?, price_exponent)?,
-                fixed_decimal(reader.i64()?, size_exponent)?,
-            ))
-        })
+    entries.chunks_exact(entry_length).map(move |entry| {
+        let mut reader = Reader {
+            frame: entry,
+            offset: 0,
+        };
+        Ok((
+            fixed_decimal(reader.i64()?, price_exponent)?,
+            fixed_decimal(reader.i64()?, size_exponent)?,
+        ))
+    })
 }
 
 pub(super) fn decode(frame: &[u8]) -> Result<SbeFrame<'_>> {
@@ -224,18 +216,8 @@ fn decode_depth_diff(mut reader: Reader<'_>, block_length: usize) -> Result<SbeF
     let size_exponent = reader.i8()?;
     reader.seek(HEADER_LENGTH + block_length)?;
 
-    let (bid_entry_length, bid_count) = depth_group_header(&mut reader)?;
-    let bids = reader.bytes(
-        bid_count
-            .checked_mul(bid_entry_length)
-            .context("bid group length overflow")?,
-    )?;
-    let (ask_entry_length, ask_count) = depth_group_header(&mut reader)?;
-    let asks = reader.bytes(
-        ask_count
-            .checked_mul(ask_entry_length)
-            .context("ask group length overflow")?,
-    )?;
+    let (bid_entry_length, bids) = read_depth_group(&mut reader, "bid")?;
+    let (ask_entry_length, asks) = read_depth_group(&mut reader, "ask")?;
     if bid_entry_length < DEPTH_LEVEL_LENGTH || ask_entry_length < DEPTH_LEVEL_LENGTH {
         bail!("depth level is shorter than {DEPTH_LEVEL_LENGTH} bytes");
     }
@@ -252,16 +234,17 @@ fn decode_depth_diff(mut reader: Reader<'_>, block_length: usize) -> Result<SbeF
         size_exponent,
         bids,
         asks,
-        bid_count,
-        ask_count,
         entry_length: bid_entry_length,
     }))
 }
 
-fn depth_group_header(reader: &mut Reader<'_>) -> Result<(usize, usize)> {
+fn read_depth_group<'a>(reader: &mut Reader<'a>, side: &str) -> Result<(usize, &'a [u8])> {
     let entry_length = usize::from(reader.u16()?);
     let count = usize::from(reader.u16()?);
-    Ok((entry_length, count))
+    let levels_length = count
+        .checked_mul(entry_length)
+        .with_context(|| format!("{side} group length overflow"))?;
+    Ok((entry_length, reader.bytes(levels_length)?))
 }
 
 /// Binance encodes microseconds as `i64`; a negative one is invalid.

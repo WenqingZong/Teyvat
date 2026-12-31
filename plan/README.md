@@ -4,18 +4,18 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`celestia.md`](celestia.md) | 进程监控：磁盘 spool、限速补发、阈值告警（入库、看板和心跳已实现） |
-| [`database.md`](database.md) | 数据库：ClickHouse 表设计、回测数据读取、研究行情采集 |
-| [`latency.md`](latency.md) | 延迟：ring 大页、生产裸机内核隔离、现货 trades 整帧发布等提速方向（换机后需在新机重测） |
-| [`market_data_provider.md`](market_data_provider.md) | 行情服务：Coindesk 检查、订阅持久化、OKX |
+| [`celestia.md`](celestia.md) | 进程监控：业务内部数据 API、磁盘 spool 与限速补发、阈值告警（采集、上报、入库、看板和心跳已实现） |
+| [`database.md`](database.md) | 数据库：尚未实现的业务延迟数据、成交流水、缺口表和回测设计（Celestia 表和行情采集表已实现） |
+| [`latency.md`](latency.md) | 延迟：ring 大页、生产裸机内核隔离、现货 trades 帧整批发布等提速方向（换机后需重新实测） |
+| [`market_data_provider.md`](market_data_provider.md) | 行情服务：Coindesk 检查、订阅持久化、真实 OKX connector、待讨论的接口和优化 |
 | [`kline.md`](kline.md) | 策略侧 K 线 buffer（provider 侧订阅、实时 ring 和 `/k_line_history` 已实现） |
-| [`strategy_execution.md`](strategy_execution.md) | 策略执行：脚手架、共享异步 WebSocket、Binance 私有流订阅、主线程下单连接和 place/cancel 发送已实现；余下是应答/回报解析、恢复、amend 和 PositionManager |
-| [`order_manager.md`](order_manager.md) | 订单管理器：直接命令接口和下单连接已实现；余下是应答/回报解析、订单快照、事件归属、恢复和 amend |
+| [`strategy_execution.md`](strategy_execution.md) | 策略执行：下单应答/回报解析、回报流同步、未知结果恢复、amend 和 PositionManager 初始同步 |
+| [`order_manager.md`](order_manager.md) | 订单管理器：应答/回报接入、订单快照、恢复和 amend |
 
 ## 部署后的手工步骤
 
-- [ ] **Cloudflare WAF**：给 Phanes 的主机名加自定义规则 `(http.host eq "phanes.wenqing.dev" and not ip.src in {<Osaka IPv4> <Osaka IPv6>})` → Block（步骤见 [`deploy/README.md`](../deploy/README.md)「Cloudflare Tunnel」）。代码层已完成，见 [`architecture/phanes.md`](../architecture/phanes.md)「IP 白名单」。
+- [ ] **Cloudflare WAF**：给 Phanes 的主机名加自定义规则 `(http.host eq "<phanes-host>" and not ip.src in {<client IPv4> <client IPv6>})` → Block（步骤见 [`deploy/README.md`](../deploy/README.md)「Cloudflare Tunnel」）。代码层已完成，见 [`architecture/phanes.md`](../architecture/phanes.md)「IP 白名单」。
 
 ## 面向用户的文档
 
-- [ ] 编写面向用户的文档：`architecture/` 和 `plan/` 都是写给 AI 辅助开发看的，开源之前要另写一份给使用者看的——怎么部署、怎么订阅、每种行情类型的含义（例如 `TRADE` 与 `AGGREGATE_TRADE` 的区别，以及各交易所聚合口径的不同）。
+面向用户的文档以 [`README.md`](../README.md) 为入口，crate 和公共 API 的说明写在代码的 Rustdoc 注释里（见 [`AGENTS.md`](../AGENTS.md)「Documentation rules」）。不再单独维护用户手册。

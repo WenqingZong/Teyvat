@@ -133,14 +133,13 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
     /// Reconnection belongs to the venue connector: this type has no stream names, credentials or
     /// restore plan to reconnect with. A read failure disconnects it and returns the error; the
     /// Binance connector's user data streams reconnect in
-    /// `crates/strategy/src/exchanges/binance/user_data.rs`.
+    /// `crates/morax/src/exchanges/binance/user_data.rs`.
     async fn receive(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
         if !self.connected {
             bail!("not connected");
         }
         if let Some(control_frame) = self.pending_control_frame.clone() {
-            self.send(control_frame).await.context("pong failed")?;
-            self.pending_control_frame = None;
+            self.send_control_frame(control_frame).await?;
         } else if self.flush_pending {
             self.client.flush().await.context("flush failed")?;
             self.flush_pending = false;
@@ -167,53 +166,38 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
                     // Decoding cannot start before the bytes are in userspace.
                     let decode_start_time_nanoseconds =
                         receive_call_start_time_nanoseconds.max(user_space_receive_time_nanoseconds);
-                    match message {
+                    let message = match message {
                         Message::Text(text) => {
                             if let Keepalive::Text { ping, pong } = self.heartbeat.keepalive {
                                 if text.as_str() == pong {
                                     continue;
                                 }
                                 if text.as_str() == ping {
-                                    let reply = Message::text(pong);
-                                    self.pending_control_frame = Some(reply.clone());
-                                    self.send(reply).await.context("pong failed")?;
-                                    self.pending_control_frame = None;
+                                    self.send_control_frame(Message::text(pong)).await?;
                                     continue;
                                 }
                             }
-                            let tls_decoded_time_nanoseconds = clock.monotonic_now();
-                            return Ok(ReceivedMessage {
-                                message: Message::Text(text),
-                                kernel_receive_wall_time_nanoseconds,
-                                kernel_receive_time_nanoseconds,
-                                user_space_receive_time_nanoseconds,
-                                decode_start_time_nanoseconds,
-                                tls_decoded_time_nanoseconds,
-                            });
+                            Message::Text(text)
                         }
-                        Message::Binary(bytes) => {
-                            let tls_decoded_time_nanoseconds = clock.monotonic_now();
-                            return Ok(ReceivedMessage {
-                                message: Message::Binary(bytes),
-                                kernel_receive_wall_time_nanoseconds,
-                                kernel_receive_time_nanoseconds,
-                                user_space_receive_time_nanoseconds,
-                                decode_start_time_nanoseconds,
-                                tls_decoded_time_nanoseconds,
-                            });
-                        }
+                        Message::Binary(bytes) => Message::Binary(bytes),
                         Message::Ping(payload) => {
-                            let reply = Message::Pong(payload);
-                            self.pending_control_frame = Some(reply.clone());
-                            self.send(reply).await.context("pong failed")?;
-                            self.pending_control_frame = None;
+                            self.send_control_frame(Message::Pong(payload)).await?;
                             continue;
                         }
                         Message::Pong(_) | Message::Frame(_) => continue,
                         Message::Close(close_frame_option) => {
                             return Err(self.closed_by_peer(close_frame_option).await);
                         }
-                    }
+                    };
+                    let tls_decoded_time_nanoseconds = clock.monotonic_now();
+                    return Ok(ReceivedMessage {
+                        message,
+                        kernel_receive_wall_time_nanoseconds,
+                        kernel_receive_time_nanoseconds,
+                        user_space_receive_time_nanoseconds,
+                        decode_start_time_nanoseconds,
+                        tls_decoded_time_nanoseconds,
+                    });
                 }
                 () = &mut self.heartbeat_timer => {
                     let now = Instant::now();
@@ -268,6 +252,15 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
         self.flush_pending = true;
         self.client.send(message).await?;
         self.flush_pending = false;
+        Ok(())
+    }
+
+    /// Sends a heartbeat reply, keeping it pending until the send succeeds so a cancelled send is
+    /// flushed on the next call.
+    async fn send_control_frame(&mut self, frame: Message) -> Result<()> {
+        self.pending_control_frame = Some(frame.clone());
+        self.send(frame).await.context("pong failed")?;
+        self.pending_control_frame = None;
         Ok(())
     }
 

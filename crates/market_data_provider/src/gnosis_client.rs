@@ -58,6 +58,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::alert::tests::{RecordingAlert, expect_alert_and_panic};
+    use layline::config::LogUrl;
     use layline::gnosis::GnosisId;
     use layline::gnosis::binance::{BinanceApiKey, BinanceSbeApiKey};
     use layline::gnosis::client::GnosisClientConfig;
@@ -81,7 +82,7 @@ pub(crate) mod tests {
         let (client_gnosis_private_key, _) = test_keypair();
         let (_, phanes_gnosis_public_key) = test_keypair();
         let config = GnosisClientConfig {
-            url: Url::parse("https://phanes.invalid").expect("the test URL is valid"),
+            url: LogUrl(Url::parse("https://phanes.invalid").expect("the test URL is valid")),
             client_gnosis_private_key,
             phanes_gnosis_public_key,
         };

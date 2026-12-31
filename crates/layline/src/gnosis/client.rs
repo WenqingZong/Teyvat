@@ -2,7 +2,6 @@
 //! gnoses from Phanes, beside `celestia::client::CelestiaClientConfig`, the table of every
 //! service that reports to Celestia.
 
-use std::fmt::{Debug, Formatter, Result as FormatResult};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -14,18 +13,18 @@ use url::Url;
 
 use super::{GNOSIS_PATH, Gnosis, Initiator, Request, Response};
 use crate::build::RELEASE_BUILD;
-use crate::config::transport_is_acceptable;
+use crate::config::{LogUrl, transport_is_acceptable};
 use crate::http::REQUEST_TIMEOUT;
 use crate::noise::{StaticKey, clone_key, deserialize_key};
 use crate::time::get_current_timestamp_nanoseconds;
 
 /// The `[gnosis_client]` table of the config. Like Phanes itself, each service has its own key
 /// pair. The client's public key is not needed: Noise derives it from the private key.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GnosisClientConfig {
     /// Phanes, as Cloudflare exposes it.
-    pub url: Url,
+    pub url: LogUrl,
     /// Base64 X25519 private key this client authenticates to Gnosis with.
     #[serde(deserialize_with = "deserialize_key")]
     pub client_gnosis_private_key: SecretBox<StaticKey>,
@@ -47,10 +46,10 @@ impl GnosisClientConfig {
     /// only to loopback.
     pub fn validate(&self) -> Result<(), GnosisUrlError> {
         if !matches!(self.url.scheme(), "http" | "https") {
-            return Err(GnosisUrlError::UnsupportedScheme(self.url.clone()));
+            return Err(GnosisUrlError::UnsupportedScheme(self.url.0.clone()));
         }
         if !transport_is_acceptable(&self.url, RELEASE_BUILD) {
-            return Err(GnosisUrlError::UnencryptedPublicUrl(self.url.clone()));
+            return Err(GnosisUrlError::UnencryptedPublicUrl(self.url.0.clone()));
         }
         Ok(())
     }
@@ -111,29 +110,11 @@ impl GnosisClient<Client> {
     pub fn new(config: &GnosisClientConfig) -> Result<Self> {
         let client = Client::builder().timeout(REQUEST_TIMEOUT).build()?;
         Ok(Self {
-            url: config.url.clone(),
+            url: config.url.0.clone(),
             client_gnosis_private_key: Arc::new(clone_key(&config.client_gnosis_private_key)),
             phanes_gnosis_public_key: Arc::new(clone_key(&config.phanes_gnosis_public_key)),
             http: client,
         })
-    }
-}
-
-/// Written by hand so `url` prints as one URL rather than `Url`'s fields; the keys print as
-/// `[REDACTED]`.
-impl Debug for GnosisClientConfig {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        let Self {
-            url,
-            client_gnosis_private_key,
-            phanes_gnosis_public_key,
-        } = self;
-        formatter
-            .debug_struct("GnosisClientConfig")
-            .field("url", &format_args!("{url}"))
-            .field("client_gnosis_private_key", client_gnosis_private_key)
-            .field("phanes_gnosis_public_key", phanes_gnosis_public_key)
-            .finish()
     }
 }
 

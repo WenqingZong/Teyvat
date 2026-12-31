@@ -370,12 +370,7 @@ pub fn validate_layout(topology: &Topology, layout: &AffinityLayout) -> Result<(
             role.name,
             role_cpu
         );
-        let siblings = topology.siblings(role.cpu).with_context(|| {
-            format!(
-                "{}: no sibling topology for {} CPU {}",
-                layout.service, role.name, role_cpu
-            )
-        })?;
+        let siblings = siblings_of(topology, &layout.service, role)?;
         for sibling in siblings.iter() {
             // Housekeeping must not take the hot CPU's SMT sibling either.
             ensure!(
@@ -425,12 +420,7 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
     for layout in layouts {
         for role in &layout.hot_roles {
             let role_cpu = role.cpu.id;
-            let siblings = topology.siblings(role.cpu).with_context(|| {
-                format!(
-                    "{}: no sibling topology for {} CPU {}",
-                    layout.service, role.name, role_cpu
-                )
-            })?;
+            let siblings = siblings_of(topology, &layout.service, role)?;
             for sibling in siblings.iter() {
                 if let Some((other_layout, other_role)) = owners.get(&sibling) {
                     bail!(
@@ -452,12 +442,7 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
         for owner_layout in layouts {
             for role in &owner_layout.hot_roles {
                 let role_cpu = role.cpu.id;
-                let siblings = topology.siblings(role.cpu).with_context(|| {
-                    format!(
-                        "{}: no sibling topology for {} CPU {}",
-                        owner_layout.service, role.name, role_cpu
-                    )
-                })?;
+                let siblings = siblings_of(topology, &owner_layout.service, role)?;
                 for sibling in siblings.iter() {
                     // Another process's housekeeping must not occupy a hot CPU's sibling.
                     ensure!(
@@ -473,6 +458,19 @@ pub fn validate_layouts(topology: &Topology, layouts: &[AffinityLayout]) -> Resu
         }
     }
     Ok(())
+}
+
+/// The SMT siblings of a hot role's CPU, or the error naming the topology gap.
+fn siblings_of<'topology>(
+    topology: &'topology Topology,
+    service: &str,
+    role: &HotRole,
+) -> Result<&'topology CpuSet> {
+    let role_name = &role.name;
+    let role_cpu = role.cpu.id;
+    topology
+        .siblings(role.cpu)
+        .with_context(|| format!("{service}: no sibling topology for {role_name} CPU {role_cpu}"))
 }
 
 // core_affinity pins the current thread to one core and reports its allowed cores; housekeeping

@@ -1,3 +1,11 @@
+//! Read-only market data consumer that measures the latency of every stage from the exchange's
+//! network receive to the strategy callback.
+//!
+//! It reads the provider's shared-memory rings, records per-ring histograms and closes a window
+//! every `celestia_report_interval_seconds`. Release builds report each window's percentiles to
+//! Phanes; debug builds print them locally and can also sample market data to stdout. The
+//! configuration is a `strategy.toml`.
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -16,9 +24,9 @@ use crate::latency_bench::LatencyBench;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::logging::init_tracing;
 use layline::types::{MarketData, Topic};
-use strategy::MarketDataConsumer;
-use strategy::config::StrategyConfig;
-use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use morax::MarketDataConsumer;
+use morax::config::StrategyConfig;
+use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 
 /// How many market data snapshots may wait for the printer; a burst beyond that is dropped and
 /// counted, so a slow printer can never slow the polling thread.
@@ -55,58 +63,50 @@ impl DataPrintMode {
 /// only throttles and copies the message: formatting a whole `Debug` message is far too slow to do
 /// between two ring reads. The copied `MarketData` is small and `Copy`, and only due messages pay
 /// the copy, so a high-rate stream costs one timestamp comparison per message.
-struct DataSnapshots {
-    last_printed_at_nanoseconds: HashMap<Topic, NonZeroU64>,
-    print_mode: DataPrintMode,
-    /// Absent when nothing is printed: a release build spawns no printer task at all.
-    printer_option: Option<SnapshotPrinter>,
-}
-
 struct SnapshotPrinter {
     sender: Sender<MarketData>,
     /// Snapshots the printer had no room for; the printer task reports and resets the count.
     dropped: Arc<AtomicU64>,
+    print_mode: DataPrintMode,
+    last_printed_at_nanoseconds: HashMap<Topic, NonZeroU64>,
 }
 
-impl DataSnapshots {
-    fn new(runtime: &Handle, print_mode: DataPrintMode) -> Self {
-        let printer_option = (print_mode != DataPrintMode::Never).then(|| {
-            let (sender, receiver) = channel(SNAPSHOT_QUEUE_CAPACITY);
-            let dropped = Arc::new(AtomicU64::new(0));
-            runtime.spawn(run_snapshot_printer(receiver, Arc::clone(&dropped)));
-            SnapshotPrinter { sender, dropped }
-        });
-        Self {
-            last_printed_at_nanoseconds: HashMap::new(),
-            print_mode,
-            printer_option,
+impl SnapshotPrinter {
+    /// Absent when nothing is printed: a release build spawns no printer task at all.
+    fn new(runtime: &Handle, print_mode: DataPrintMode) -> Option<Self> {
+        if print_mode == DataPrintMode::Never {
+            return None;
         }
+        let (sender, receiver) = channel(SNAPSHOT_QUEUE_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        runtime.spawn(run_snapshot_printer(receiver, Arc::clone(&dropped)));
+        Some(Self {
+            sender,
+            dropped,
+            print_mode,
+            last_printed_at_nanoseconds: HashMap::new(),
+        })
     }
 
     /// Prints the message if its topic is due, measured against the time the reader took it: this
     /// costs no extra clock read and happens after the latency of the message was recorded, so
     /// printing is never part of the measured latency.
     fn print_if_due(&mut self, data: MarketData, received_at_nanoseconds: NonZeroU64) {
-        let Some(printer) = &self.printer_option else {
-            return;
-        };
         let topic = data.topic();
         match self.print_mode {
             DataPrintMode::Never => {}
-            DataPrintMode::EveryMessage => printer.print(data),
+            DataPrintMode::EveryMessage => self.print(data),
             DataPrintMode::AtMost(interval) => {
                 let last_printed_at_option = self.last_printed_at_nanoseconds.get(&topic).copied();
                 if snapshot_is_due(last_printed_at_option, received_at_nanoseconds, interval) {
                     self.last_printed_at_nanoseconds
                         .insert(topic, received_at_nanoseconds);
-                    printer.print(data);
+                    self.print(data);
                 }
             }
         }
     }
-}
 
-impl SnapshotPrinter {
     fn print(&self, data: MarketData) {
         if self.sender.try_send(data).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -142,13 +142,15 @@ async fn run_snapshot_printer(mut receiver: Receiver<MarketData>, dropped: Arc<A
 
 struct LatencyConsumer {
     bench: LatencyBench,
-    snapshots: DataSnapshots,
+    snapshot_printer_option: Option<SnapshotPrinter>,
 }
 
 impl MarketDataConsumer for LatencyConsumer {
     fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
-        self.bench.on_market_data(data, received_at_nanoseconds);
-        self.snapshots.print_if_due(*data, received_at_nanoseconds);
+        self.bench.record(data, received_at_nanoseconds);
+        if let Some(printer) = &mut self.snapshot_printer_option {
+            printer.print_if_due(*data, received_at_nanoseconds);
+        }
         if self.bench.flush_requested() {
             self.bench.close_window();
         }
@@ -213,8 +215,11 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
         None
     };
     let bench = LatencyBench::new(reporting_interval, &runtime.handle(), sample_sender_option);
-    let snapshots = DataSnapshots::new(&runtime.handle(), data_print_mode);
-    let mut consumer = LatencyConsumer { bench, snapshots };
+    let snapshot_printer_option = SnapshotPrinter::new(&runtime.handle(), data_print_mode);
+    let mut consumer = LatencyConsumer {
+        bench,
+        snapshot_printer_option,
+    };
     launch::run_consumer(&strategy_config, &mut consumer, runtime)
 }
 
@@ -264,8 +269,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_release_build_without_printing_spawns_no_printer() {
-        let snapshots = DataSnapshots::new(&Handle::current(), DataPrintMode::Never);
-        assert!(snapshots.printer_option.is_none());
+        let printer_option = SnapshotPrinter::new(&Handle::current(), DataPrintMode::Never);
+        assert!(printer_option.is_none());
     }
 
     #[tokio::test]
@@ -295,6 +300,7 @@ mod steal {
     //! The host's CPU steal time, read from `/proc/stat` so a latency report can say whether the
     //! hypervisor took the CPUs away or the code itself was slow.
 
+    use std::array::from_fn;
     use std::fs::read_to_string;
 
     /// The aggregate `cpu` line of `/proc/stat`, in USER_HZ ticks: the time the hypervisor stole and
@@ -347,12 +353,6 @@ mod steal {
         }
     }
 
-    impl Default for StealTime {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
     fn read_cpu_times() -> CpuTimes {
         let proc_stat = read_to_string("/proc/stat").expect("/proc/stat is readable on Linux");
         parse_cpu_times(&proc_stat)
@@ -366,21 +366,21 @@ mod steal {
             .lines()
             .find(|line| line.starts_with("cpu "))
             .expect("/proc/stat has an aggregate cpu line");
-        let fields: Vec<u64> = line
-            .split_whitespace()
-            .skip(1)
-            .map(|field| {
-                field
-                    .parse()
-                    .expect("the aggregate cpu line holds only numbers")
-            })
-            .collect();
-        let accounted = fields
-            .get(..8)
-            .expect("/proc/stat reports the steal and guest fields");
+        let mut fields = line.split_whitespace().skip(1).map(|field| {
+            field
+                .parse()
+                .expect("the aggregate cpu line holds only numbers")
+        });
+        let [user, nice, system, idle, iowait, irq, softirq, steal] = from_fn(|_| {
+            fields
+                .next()
+                .expect("/proc/stat reports the steal and guest fields")
+        });
+        // Parse the trailing guest and guest_nice fields too, so malformed data still panics.
+        let _ = fields.count();
         CpuTimes {
-            stolen_ticks: accounted[7],
-            total_ticks: accounted.iter().sum(),
+            stolen_ticks: steal,
+            total_ticks: user + nice + system + idle + iowait + irq + softirq + steal,
         }
     }
 
@@ -424,6 +424,7 @@ mod steal {
 }
 
 mod latency_bench {
+    use std::array::from_fn;
     use std::collections::HashMap;
     use std::mem::take;
     use std::num::NonZeroU64;
@@ -443,7 +444,6 @@ mod latency_bench {
     use layline::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
     use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
     use layline::types::{MarketData, RingKey};
-    use strategy::MarketDataConsumer;
 
     /// Three figures keep the relative error under 0.1 %, far below what a report needs. The count array
     /// grows with `2 * 10^figures`, so each extra figure multiplies the memory by ten: five figures cost
@@ -452,7 +452,7 @@ mod latency_bench {
     /// One nanosecond, because provider latencies are often below a microsecond and rounding them up to
     /// one would distort the percentiles the report exists to show.
     const HISTOGRAM_LOWEST_DISCERNIBLE_NANOSECONDS: u64 = 1;
-    /// Ten seconds, comfortably above the worst sample seen on either host (1.09 s on oversold Osaka).
+    /// Ten seconds, comfortably above the worst sample observed (over a second on a heavily oversubscribed VM).
     /// A bounded histogram never resizes, so its count array keeps its size no matter what arrives: a
     /// stalled host cannot make the bench allocate more than that. Samples above the bound are clamped,
     /// so a reported max of exactly 10.00 s means "at least 10 s".
@@ -460,14 +460,9 @@ mod latency_bench {
 
     /// One window's samples of one ring, in nanoseconds.
     struct LatencySamples {
-        provider_nanoseconds: Histogram<u64>,
-        provider_wait_nanoseconds: Histogram<u64>,
-        provider_decode_nanoseconds: Histogram<u64>,
-        provider_parse_nanoseconds: Histogram<u64>,
-        provider_queue_nanoseconds: Histogram<u64>,
-        transport_nanoseconds: Histogram<u64>,
-        strategy_parse_nanoseconds: Histogram<u64>,
-        internal_nanoseconds: Histogram<u64>,
+        /// Provider total, wait, decode, parse and publish queue; strategy transport and parse; then
+        /// the internal total.
+        histograms: [Histogram<u64>; 8],
         /// Only BBO messages carry a venue time, so only their rings get this histogram.
         network_latency_nanoseconds: Option<NetworkLatencySamples>,
     }
@@ -475,40 +470,19 @@ mod latency_bench {
     impl Default for LatencySamples {
         fn default() -> Self {
             Self {
-                provider_nanoseconds: histogram(),
-                provider_wait_nanoseconds: histogram(),
-                provider_decode_nanoseconds: histogram(),
-                provider_parse_nanoseconds: histogram(),
-                provider_queue_nanoseconds: histogram(),
-                transport_nanoseconds: histogram(),
-                strategy_parse_nanoseconds: histogram(),
-                internal_nanoseconds: histogram(),
+                histograms: from_fn(|_| histogram()),
                 network_latency_nanoseconds: None,
             }
         }
-    }
-
-    /// One message's provider-side phases.
-    struct ProviderLatencies {
-        total_nanoseconds: u64,
-        wait_nanoseconds: u64,
-        decode_nanoseconds: u64,
-        parse_nanoseconds: u64,
-        queue_nanoseconds: u64,
     }
 
     impl LatencySamples {
         /// Clears every histogram in place so a finished window's samples can be reused without
         /// allocating eight new histograms on the polling thread.
         fn reset(&mut self) {
-            self.provider_nanoseconds.reset();
-            self.provider_wait_nanoseconds.reset();
-            self.provider_decode_nanoseconds.reset();
-            self.provider_parse_nanoseconds.reset();
-            self.provider_queue_nanoseconds.reset();
-            self.transport_nanoseconds.reset();
-            self.strategy_parse_nanoseconds.reset();
-            self.internal_nanoseconds.reset();
+            for histogram in &mut self.histograms {
+                histogram.reset();
+            }
             if let Some(network_latency_nanoseconds) = &mut self.network_latency_nanoseconds {
                 network_latency_nanoseconds.negative_count = 0;
                 network_latency_nanoseconds.positive_nanoseconds.reset();
@@ -516,37 +490,38 @@ mod latency_bench {
         }
 
         fn is_empty(&self) -> bool {
-            self.provider_nanoseconds.is_empty()
+            let [provider, ..] = &self.histograms;
+            provider.is_empty()
         }
 
-        fn record(
-            &mut self,
-            provider: ProviderLatencies,
-            transport_nanoseconds: u64,
-            strategy_parse_nanoseconds: u64,
-        ) {
+        fn record(&mut self, latencies: [u64; 7]) {
+            let [
+                provider_nanoseconds,
+                provider_wait_nanoseconds,
+                provider_decode_nanoseconds,
+                provider_parse_nanoseconds,
+                provider_queue_nanoseconds,
+                transport_nanoseconds,
+                strategy_parse_nanoseconds,
+            ] = latencies;
+            let internal_nanoseconds = provider_nanoseconds
+                .saturating_add(transport_nanoseconds)
+                .saturating_add(strategy_parse_nanoseconds);
             // A sample beyond the bound is clamped, not an error: measuring must never bring down the
             // process it measures.
-            self.provider_nanoseconds
-                .saturating_record(provider.total_nanoseconds);
-            self.provider_wait_nanoseconds
-                .saturating_record(provider.wait_nanoseconds);
-            self.provider_decode_nanoseconds
-                .saturating_record(provider.decode_nanoseconds);
-            self.provider_parse_nanoseconds
-                .saturating_record(provider.parse_nanoseconds);
-            self.provider_queue_nanoseconds
-                .saturating_record(provider.queue_nanoseconds);
-            self.transport_nanoseconds
-                .saturating_record(transport_nanoseconds);
-            self.strategy_parse_nanoseconds
-                .saturating_record(strategy_parse_nanoseconds);
-            self.internal_nanoseconds.saturating_record(
-                provider
-                    .total_nanoseconds
-                    .saturating_add(transport_nanoseconds)
-                    .saturating_add(strategy_parse_nanoseconds),
-            );
+            let samples = [
+                provider_nanoseconds,
+                provider_wait_nanoseconds,
+                provider_decode_nanoseconds,
+                provider_parse_nanoseconds,
+                provider_queue_nanoseconds,
+                transport_nanoseconds,
+                strategy_parse_nanoseconds,
+                internal_nanoseconds,
+            ];
+            for (histogram, sample) in self.histograms.iter_mut().zip(samples) {
+                histogram.saturating_record(sample);
+            }
         }
 
         fn record_network_latency(&mut self, network_latency_nanoseconds: Option<u64>) {
@@ -580,10 +555,6 @@ mod latency_bench {
             };
             self.positive_nanoseconds
                 .saturating_record(network_latency_nanoseconds);
-        }
-
-        fn negative_count(&self) -> u64 {
-            self.negative_count
         }
 
         fn percentiles(&self) -> Option<Percentiles> {
@@ -693,7 +664,7 @@ mod latency_bench {
             }
         }
 
-        fn record(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
+        pub(super) fn record(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
             // K line history and an order book built only from a REST snapshot have no venue event
             // time; their receive time is the REST answer, not a live event, so their latency is
             // not comparable with live messages.
@@ -737,17 +708,15 @@ mod latency_bench {
                 .get()
                 .saturating_sub(received_at_nanoseconds.get());
             let samples = self.samples.entry(data.topic().ring_key()).or_default();
-            samples.record(
-                ProviderLatencies {
-                    total_nanoseconds: provider_latency_nanoseconds,
-                    wait_nanoseconds: provider_wait_nanoseconds,
-                    decode_nanoseconds: provider_decode_nanoseconds,
-                    parse_nanoseconds: provider_parse_nanoseconds,
-                    queue_nanoseconds: provider_queue_nanoseconds,
-                },
+            samples.record([
+                provider_latency_nanoseconds,
+                provider_wait_nanoseconds,
+                provider_decode_nanoseconds,
+                provider_parse_nanoseconds,
+                provider_queue_nanoseconds,
                 transport_latency_nanoseconds,
                 strategy_parse_latency_nanoseconds,
-            );
+            ]);
             if let MarketData::Bbo(bbo) = data
                 && let Some(exchange_time_nanoseconds) = bbo.exchange_time_nanoseconds
             {
@@ -781,15 +750,9 @@ mod latency_bench {
         }
     }
 
-    impl MarketDataConsumer for LatencyBench {
-        fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
-            self.record(data, received_at_nanoseconds);
-        }
-    }
-
     #[cfg(test)]
     fn on_market_data(bench: &mut LatencyBench, data: &MarketData, now: NonZeroU64) {
-        bench.on_market_data(data, now);
+        bench.record(data, now);
     }
 
     async fn run_window_timer(report_interval: Duration, flush_requested: Arc<AtomicBool>) {
@@ -832,11 +795,21 @@ mod latency_bench {
             .iter()
             .filter(|(_, samples)| !samples.is_empty())
             .map(|(ring_key, samples)| {
-                let sample_count = samples.provider_nanoseconds.len();
+                let [
+                    provider,
+                    provider_wait,
+                    provider_decode,
+                    provider_parse,
+                    provider_queue,
+                    transport,
+                    strategy_parse,
+                    internal,
+                ] = &samples.histograms;
+                let sample_count = provider.len();
                 let negative_network_sample_count = samples
                     .network_latency_nanoseconds
                     .as_ref()
-                    .map_or(0, NetworkLatencySamples::negative_count);
+                    .map_or(0, |samples| samples.negative_count);
                 let network = samples
                     .network_latency_nanoseconds
                     .as_ref()
@@ -845,14 +818,14 @@ mod latency_bench {
                     *ring_key,
                     LatencyPercentiles {
                         sample_count,
-                        provider: latency_percentiles(&samples.provider_nanoseconds),
-                        provider_wait: latency_percentiles(&samples.provider_wait_nanoseconds),
-                        provider_decode: latency_percentiles(&samples.provider_decode_nanoseconds),
-                        provider_parse: latency_percentiles(&samples.provider_parse_nanoseconds),
-                        provider_queue: latency_percentiles(&samples.provider_queue_nanoseconds),
-                        transport: latency_percentiles(&samples.transport_nanoseconds),
-                        internal: latency_percentiles(&samples.internal_nanoseconds),
-                        strategy_parse: latency_percentiles(&samples.strategy_parse_nanoseconds),
+                        provider: latency_percentiles(provider),
+                        provider_wait: latency_percentiles(provider_wait),
+                        provider_decode: latency_percentiles(provider_decode),
+                        provider_parse: latency_percentiles(provider_parse),
+                        provider_queue: latency_percentiles(provider_queue),
+                        transport: latency_percentiles(transport),
+                        internal: latency_percentiles(internal),
+                        strategy_parse: latency_percentiles(strategy_parse),
                         network,
                         negative_network_sample_count,
                     },
@@ -1012,21 +985,9 @@ mod latency_bench {
         #[test]
         fn internal_is_provider_plus_transport_plus_strategy_parse() {
             let mut samples = LatencySamples::default();
-            samples.record(
-                ProviderLatencies {
-                    total_nanoseconds: 1_000,
-                    wait_nanoseconds: 0,
-                    decode_nanoseconds: 0,
-                    parse_nanoseconds: 0,
-                    queue_nanoseconds: 1_000,
-                },
-                2_000,
-                3_000,
-            );
-            assert_relative(
-                latency_percentiles(&samples.internal_nanoseconds).p50,
-                6_000.0,
-            );
+            samples.record([1_000, 0, 0, 0, 1_000, 2_000, 3_000]);
+            let [.., internal] = &samples.histograms;
+            assert_relative(latency_percentiles(internal).p50, 6_000.0);
         }
 
         #[test]
@@ -1249,7 +1210,7 @@ mod latency_bench {
         fn all_negative_network_samples_report_no_percentiles() {
             let mut samples = NetworkLatencySamples::default();
             samples.record(None);
-            assert_eq!(1, samples.negative_count());
+            assert_eq!(1, samples.negative_count);
             assert!(samples.percentiles().is_none());
         }
 

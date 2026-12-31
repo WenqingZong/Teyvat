@@ -34,12 +34,16 @@ impl From<(FixedDecimal, FixedDecimal)> for PriceLevel {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OrderBook {
     pub instrument: Instrument,
+    /// The venue's event time; `None` for an initial REST snapshot.
     pub exchange_time_nanoseconds: Option<NonZeroU64>,
     pub latency_metric: LatencyMetric,
+    /// Valid entries are `bid_levels[..bid_count]`, best bid first.
     pub bid_levels: [PriceLevel; ORDER_BOOK_DEPTH as usize],
+    /// Valid entries are `ask_levels[..ask_count]`, best ask first.
     pub ask_levels: [PriceLevel; ORDER_BOOK_DEPTH as usize],
     pub bid_count: u8,
     pub ask_count: u8,
+    /// Last applied venue update id.
     pub sequence: u64,
 }
 

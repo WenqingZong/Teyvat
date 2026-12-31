@@ -1,13 +1,14 @@
 //! A limiter whose allowance resets on fixed absolute boundaries.
 
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::{
     RateLimiter, RequestWeight, assert_weight_within_capacity, discounted_capacity, validate_window,
 };
+use crate::time::since_unix_epoch;
 
 /// Allows at most `capacity` weight per window, resetting on absolute window boundaries.
 ///
@@ -39,14 +40,11 @@ struct State {
 }
 
 impl FixedWindow {
-    /// `capacity` is the number the venue documents; the limiter keeps
-    /// [`CAPACITY_SAFETY_PERCENT`](super::CAPACITY_SAFETY_PERCENT) of it.
+    /// `capacity` is the number the venue documents; the limiter keeps 95% of it as a safety
+    /// margin.
     pub fn new(capacity: RequestWeight, window: Duration) -> Self {
         validate_window(window);
-        let elapsed_since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("the system clock is after the Unix epoch");
-        let until_next = offset_to_next_boundary(elapsed_since_epoch, window);
+        let until_next = offset_to_next_boundary(since_unix_epoch(), window);
         Self::with_next_reset(capacity, window, Instant::now() + until_next)
     }
 
@@ -106,10 +104,7 @@ fn offset_to_next_boundary(elapsed_since_epoch: Duration, window: Duration) -> D
 /// The end of the window that follows the one ending at `next_reset`, which can be many windows in
 /// the past when the limiter has not been asked for a while.
 fn next_boundary(now: Instant, next_reset: Instant, window: Duration) -> Instant {
-    let late = now.saturating_duration_since(next_reset).as_nanos();
-    let window_nanoseconds = window.as_nanos();
-    let remainder = late % window_nanoseconds;
-    now + Duration::from_nanos((window_nanoseconds - remainder) as u64)
+    now + offset_to_next_boundary(now.saturating_duration_since(next_reset), window)
 }
 
 #[cfg(test)]

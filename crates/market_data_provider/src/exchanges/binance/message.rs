@@ -10,11 +10,10 @@ use std::num::NonZeroU64;
 use anyhow::{Context, Result, anyhow};
 use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tracing::{error, warn};
 
 use super::kline::WsKlineMessage;
-use super::venue_stream::FUTURES_DEPTH_CHANNEL;
+use super::venue_stream::{FUTURES_DEPTH_CHANNEL, KLINE_CHANNEL};
 use layline::time::milliseconds_to_nanoseconds;
 use layline::types::{
     Bbo, FixedDecimal, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook,
@@ -123,8 +122,14 @@ pub(super) struct KlineEventData {
 }
 
 #[derive(Deserialize)]
-struct KlineEnvelope {
-    data: KlineEventData,
+struct DataEnvelope<T> {
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct StreamPeek<'a> {
+    #[serde(borrow)]
+    stream: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug)]
@@ -144,11 +149,6 @@ impl Display for VenueError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
         write!(formatter, "code {}: {}", self.code, self.msg)
     }
-}
-
-#[derive(Deserialize)]
-struct DepthEnvelope {
-    data: DepthEventData,
 }
 
 #[derive(Deserialize)]
@@ -237,21 +237,26 @@ pub(super) fn classify_text_frame(text: &str) -> Result<TextFrame<'_>> {
         return Ok(TextFrame::ServerShutdown);
     }
     if let Some(stream) = compact_stream(text) {
-        if is_partial_depth_stream(stream) {
-            let data = match parse_compact_depth(text) {
-                Some(parsed) => parsed,
-                None => depth_event_data(text)?,
-            };
-            return Ok(TextFrame::Depth {
-                stream: Cow::Borrowed(stream),
-                data,
-            });
-        }
-        if is_kline_stream(stream) {
-            return Ok(TextFrame::Kline {
-                stream: Cow::Borrowed(stream),
-                data: kline_event_data(text)?,
-            });
+        match stream_channel(stream) {
+            Some(FUTURES_DEPTH_CHANNEL) => {
+                let data = match parse_compact_depth(text) {
+                    Some(parsed) => parsed,
+                    None => depth_event_data(text)?,
+                };
+                return Ok(TextFrame::Depth {
+                    stream: Cow::Borrowed(stream),
+                    data,
+                });
+            }
+            // A kline event carries its bar in a nested `k` object, so the flat hand-written parser
+            // declines it and this serde path reads it.
+            Some(KLINE_CHANNEL) => {
+                return Ok(TextFrame::Kline {
+                    stream: Cow::Borrowed(stream),
+                    data: kline_event_data(text)?,
+                });
+            }
+            _ => {}
         }
         if let Some((_, data)) = parse_compact_event(text) {
             return Ok(TextFrame::Event {
@@ -282,30 +287,21 @@ fn compact_stream(text: &str) -> Option<&str> {
         .map(|(stream, _)| stream)
 }
 
-/// Only the partial-depth stream carries whole levels; a diff stream's `b`/`a` are changes to them,
-/// so reading one as a snapshot would publish a book that is missing every untouched level.
-fn is_partial_depth_stream(stream: &str) -> bool {
-    stream
-        .split_once('@')
-        .is_some_and(|(_, channel)| channel == FUTURES_DEPTH_CHANNEL)
-}
-
-/// A kline event carries its bar in a nested `k` object, so the flat hand-written parser declines it
-/// and this serde path reads it.
-fn is_kline_stream(stream: &str) -> bool {
-    stream
-        .split_once('@')
-        .is_some_and(|(_, channel)| channel == super::venue_stream::KLINE_CHANNEL)
+/// The channel part of a stream name (`symbol@channel`). Only a partial-depth channel carries whole
+/// levels; a diff stream's `b`/`a` are changes to them, so reading one as a snapshot would publish a
+/// book that is missing every untouched level.
+fn stream_channel(stream: &str) -> Option<&str> {
+    stream.split_once('@').map(|(_, channel)| channel)
 }
 
 fn kline_event_data(text: &str) -> Result<KlineEventData> {
-    let KlineEnvelope { data } = serde_json::from_str(text)?;
+    let DataEnvelope { data } = serde_json::from_str(text)?;
     Ok(data)
 }
 
 /// A depth event's `data`, wherever the frame came from.
 fn depth_event_data(text: &str) -> Result<DepthEventData> {
-    let DepthEnvelope { data } = serde_json::from_str(text)?;
+    let DataEnvelope { data } = serde_json::from_str(text)?;
     Ok(data)
 }
 
@@ -323,7 +319,7 @@ fn parse_compact_depth(text: &str) -> Option<DepthEventData> {
     let mut cursor = Cursor { text, position: 0 };
     cursor.expect(COMPACT_STREAM_PREFIX)?;
     let stream = cursor.string()?;
-    if !is_partial_depth_stream(stream) {
+    if stream_channel(stream) != Some(FUTURES_DEPTH_CHANNEL) {
         return None;
     }
     cursor.expect(COMPACT_DATA_PREFIX)?;
@@ -349,16 +345,9 @@ fn parse_compact_depth(text: &str) -> Option<DepthEventData> {
             "a" => {
                 asks_option = Some(cursor.top_levels()?);
             }
-            _ => match cursor.peek()? {
-                b'"' => {
-                    cursor.position += 1;
-                    cursor.string()?;
-                }
-                b'{' | b'[' => return None,
-                _ => {
-                    cursor.scalar()?;
-                }
-            },
+            _ => {
+                cursor.scalar_or_string()?;
+            }
         }
         match cursor.peek()? {
             b',' => cursor.position += 1,
@@ -390,14 +379,7 @@ fn parse_compact_event(text: &str) -> Option<(&str, EventData<'_>)> {
         cursor.expect("\"")?;
         let key = cursor.string()?;
         cursor.expect(":")?;
-        let value = match cursor.peek()? {
-            b'"' => {
-                cursor.position += 1;
-                cursor.string()?
-            }
-            b'{' | b'[' => return None,
-            _ => cursor.scalar()?,
-        };
+        let value = cursor.scalar_or_string()?;
         data.set(key, value)?;
         match cursor.peek()? {
             b',' => cursor.position += 1,
@@ -450,6 +432,19 @@ impl<'a> Cursor<'a> {
         self.text.get(start..self.position)
     }
 
+    /// A string or scalar value, `None` for nested objects and arrays.
+    #[inline]
+    fn scalar_or_string(&mut self) -> Option<&'a str> {
+        match self.peek()? {
+            b'"' => {
+                self.position += 1;
+                self.string()
+            }
+            b'{' | b'[' => None,
+            _ => self.scalar(),
+        }
+    }
+
     /// Reads `[["price","qty"],…]` up to `ORDER_BOOK_DEPTH` levels onto the stack.
     fn top_levels(&mut self) -> Option<TopLevels> {
         self.expect("[")?;
@@ -485,22 +480,25 @@ impl<'a> Cursor<'a> {
 }
 
 fn parse_with_serde(text: &str) -> Result<TextFrame<'_>> {
-    let value: Value = serde_json::from_str(text)?;
-    if let Some(stream) = value.get("stream").and_then(Value::as_str)
-        && is_partial_depth_stream(stream)
-    {
-        return Ok(TextFrame::Depth {
-            stream: Cow::Owned(stream.to_owned()),
-            data: depth_event_data(text)?,
-        });
-    }
-    if let Some(stream) = value.get("stream").and_then(Value::as_str)
-        && is_kline_stream(stream)
-    {
-        return Ok(TextFrame::Kline {
-            stream: Cow::Owned(stream.to_owned()),
-            data: kline_event_data(text)?,
-        });
+    let StreamPeek {
+        stream: stream_option,
+    } = serde_json::from_str(text)?;
+    if let Some(stream) = stream_option {
+        match stream_channel(&stream) {
+            Some(FUTURES_DEPTH_CHANNEL) => {
+                return Ok(TextFrame::Depth {
+                    stream,
+                    data: depth_event_data(text)?,
+                });
+            }
+            Some(KLINE_CHANNEL) => {
+                return Ok(TextFrame::Kline {
+                    stream,
+                    data: kline_event_data(text)?,
+                });
+            }
+            _ => {}
+        }
     }
     let envelope: Envelope = serde_json::from_str(text)?;
     match (envelope.stream, envelope.data) {
@@ -652,7 +650,7 @@ pub(super) fn taker_side(buyer_is_maker: bool) -> Side {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use layline::types::{Currency, Exchange, Instrument, UnderlyingType};

@@ -13,9 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use super::endpoint::{
-    FUTURES_WS_API_DEMO, FUTURES_WS_API_LIVE, SPOT_WS_API_DEMO, SPOT_WS_API_LIVE,
-};
+use super::endpoint::ws_api_url;
+use super::log_received_message;
 use super::signing::{
     encode_cancel_request, encode_place_request, log_sent_cancel, log_sent_place,
 };
@@ -25,16 +24,7 @@ use layline::backoff::exponential_backoff;
 use layline::gnosis::binance::BinanceApiKey;
 use layline::time::Clock;
 use layline::types::{Exchange, UnderlyingType};
-use layline::websocket::{Message, WebSocketClient, WebSocketConnection, WebSocketTarget};
-
-pub(super) fn order_entry_url(underlying_type: UnderlyingType, demo: bool) -> &'static str {
-    match (underlying_type, demo) {
-        (UnderlyingType::Spot, true) => SPOT_WS_API_DEMO,
-        (UnderlyingType::Spot, false) => SPOT_WS_API_LIVE,
-        (UnderlyingType::Perpetual, true) => FUTURES_WS_API_DEMO,
-        (UnderlyingType::Perpetual, false) => FUTURES_WS_API_LIVE,
-    }
-}
+use layline::websocket::{WebSocketClient, WebSocketConnection, WebSocketTarget};
 
 /// Drives one Binance market's (`Spot` or `Perpetual`) order-entry WebSocket session on Core 2.
 pub(crate) struct BinanceOrderEntry<WebSocket, TimeSource> {
@@ -79,7 +69,7 @@ where
     }
 
     pub(crate) async fn connect(&mut self) -> Result<()> {
-        let url = order_entry_url(self.underlying_type, self.demo);
+        let url = ws_api_url(self.underlying_type, self.demo);
         let underlying_type = self.underlying_type;
         info!("connecting Binance {underlying_type:?} order entry to {url}");
         self.connection
@@ -95,13 +85,13 @@ where
         match command {
             OrderCommand::Place(place) => {
                 let (frame, timestamp_milliseconds) =
-                    encode_place_request(&place, &self.api_key, &self.secret_key, now)?;
+                    encode_place_request(&place, &self.api_key, &self.secret_key, now);
                 self.connection.send_text(frame).await?;
                 log_sent_place(&place, timestamp_milliseconds);
             }
             OrderCommand::Cancel(cancel) => {
                 let (frame, timestamp_milliseconds) =
-                    encode_cancel_request(&cancel, &self.api_key, &self.secret_key, now)?;
+                    encode_cancel_request(&cancel, &self.api_key, &self.secret_key, now);
                 self.connection.send_text(frame).await?;
                 log_sent_cancel(&cancel, timestamp_milliseconds);
             }
@@ -154,19 +144,17 @@ where
         emit_event: &impl Fn(ExecutionEvent),
     ) -> bool {
         let underlying_type = self.underlying_type;
-        let mut attempts = if is_initial {
+        if is_initial {
             match self.connect().await {
                 Ok(()) => return true,
                 Err(error) => {
                     warn!(
                         "initial Binance {underlying_type:?} order entry connect failed: {error:#}"
                     );
-                    1
                 }
             }
-        } else {
-            1
-        };
+        }
+        let mut attempts = 1;
         loop {
             drain_unsent_commands(commands, emit_event);
             let delay = exponential_backoff(
@@ -231,22 +219,10 @@ where
                 }
                 received_result = self.connection.next_message(&self.clock) => {
                     match received_result {
-                        Ok(received) => match received.message {
-                            Message::Text(text) => {
-                                info!("received Binance {underlying_type:?} order entry message: {text}");
-                            }
-                            Message::Binary(bytes) => {
-                                let byte_count = bytes.len();
-                                info!(
-                                    "received Binance {underlying_type:?} order entry binary message: {byte_count} bytes"
-                                );
-                            }
-                            _ => {
-                                unreachable!(
-                                    "WebSocketConnection::next_message returns only Text or Binary frames"
-                                );
-                            }
-                        },
+                        Ok(received) => log_received_message(
+                            format_args!("{underlying_type:?} order entry"),
+                            received.message,
+                        ),
                         Err(error) => {
                             warn!("Binance {underlying_type:?} order entry disconnected: {error:#}");
                             return false;
@@ -279,11 +255,15 @@ mod tests {
     use serde_json::{Value, from_str};
     use tokio::sync::mpsc::unbounded_channel;
 
+    use super::super::endpoint::{
+        FUTURES_WS_API_DEMO, FUTURES_WS_API_LIVE, SPOT_WS_API_DEMO, SPOT_WS_API_LIVE,
+    };
     use super::*;
     use crate::order::{ClientOrderId, OrderType};
     use crate::protocol::{CancelOrderCommand, ExchangeSymbol, PlaceOrderCommand};
     use layline::testing::MockClock;
     use layline::types::Side;
+    use layline::websocket::Message;
     use layline::websocket::testing::mock_websocket;
 
     const NOW_NANOSECONDS: NonZeroU64 =
@@ -328,21 +308,15 @@ mod tests {
 
     #[test]
     fn selects_endpoints_by_underlying_and_demo() {
-        assert_eq!(
-            SPOT_WS_API_DEMO,
-            order_entry_url(UnderlyingType::Spot, true)
-        );
-        assert_eq!(
-            SPOT_WS_API_LIVE,
-            order_entry_url(UnderlyingType::Spot, false)
-        );
+        assert_eq!(SPOT_WS_API_DEMO, ws_api_url(UnderlyingType::Spot, true));
+        assert_eq!(SPOT_WS_API_LIVE, ws_api_url(UnderlyingType::Spot, false));
         assert_eq!(
             FUTURES_WS_API_DEMO,
-            order_entry_url(UnderlyingType::Perpetual, true)
+            ws_api_url(UnderlyingType::Perpetual, true)
         );
         assert_eq!(
             FUTURES_WS_API_LIVE,
-            order_entry_url(UnderlyingType::Perpetual, false)
+            ws_api_url(UnderlyingType::Perpetual, false)
         );
     }
 

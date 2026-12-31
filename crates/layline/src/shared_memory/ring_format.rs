@@ -207,36 +207,20 @@ pub(super) struct RawMmap {
 impl RawMmap {
     pub(super) fn map_read_write(file: File, length: usize) -> IoResult<Self> {
         allocate_backing_pages(&file, length)?;
-        let flags = mmap_shared_flags();
-        let pointer = unsafe {
-            libc::mmap(
-                null_mut(),
-                length,
-                libc::PROT_READ | libc::PROT_WRITE,
-                flags,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if pointer == libc::MAP_FAILED {
-            return Err(IoError::last_os_error());
-        }
-        let base = NonNull::new(pointer.cast::<u8>()).expect("successful mmap is non-null");
-        Ok(Self {
-            base,
-            length,
-            _file: file,
-        })
+        Self::map(file, length, libc::PROT_READ | libc::PROT_WRITE)
     }
 
     pub(super) fn map_read_only(file: File, length: usize) -> IoResult<Self> {
-        let flags = mmap_shared_flags();
+        Self::map(file, length, libc::PROT_READ)
+    }
+
+    fn map(file: File, length: usize, protection: libc::c_int) -> IoResult<Self> {
         let pointer = unsafe {
             libc::mmap(
                 null_mut(),
                 length,
-                libc::PROT_READ,
-                flags,
+                protection,
+                libc::MAP_SHARED | libc::MAP_POPULATE,
                 file.as_raw_fd(),
                 0,
             )
@@ -274,10 +258,6 @@ impl Drop for RawMmap {
             libc::munmap(self.base.as_ptr().cast(), self.length);
         }
     }
-}
-
-fn mmap_shared_flags() -> libc::c_int {
-    libc::MAP_SHARED | libc::MAP_POPULATE
 }
 
 /// Commits physical backing pages up front so hot-path touches never fault or trigger `SIGBUS`.

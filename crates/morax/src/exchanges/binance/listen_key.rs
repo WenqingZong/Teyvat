@@ -3,8 +3,8 @@
 use std::future::Future;
 
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, Method, Response};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tracing::info;
@@ -46,6 +46,22 @@ impl HttpListenKeySource {
             listen_key_url,
         }
     }
+
+    async fn send(&self, method: Method, api_key: &SecretString, action: &str) -> Result<Response> {
+        let response = self
+            .client
+            .request(method, self.listen_key_url.clone())
+            .headers(api_key_headers(api_key)?)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .with_context(|| format!("failed to {action} the Binance futures listenKey"))?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Binance refused to {action} the futures listenKey: {status}");
+        }
+        Ok(response)
+    }
 }
 
 #[derive(Deserialize)]
@@ -56,18 +72,7 @@ struct ListenKeyResponse {
 
 impl ListenKeySource for HttpListenKeySource {
     async fn create(&self, api_key: &SecretString) -> Result<SecretString> {
-        let response = self
-            .client
-            .post(self.listen_key_url.clone())
-            .headers(api_key_headers(api_key)?)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .context("failed to create the Binance futures listenKey")?;
-        let status = response.status();
-        if !status.is_success() {
-            bail!("Binance refused to create the futures listenKey: {status}");
-        }
+        let response = self.send(Method::POST, api_key, "create").await?;
         let response: ListenKeyResponse = response
             .json()
             .await
@@ -77,18 +82,7 @@ impl ListenKeySource for HttpListenKeySource {
     }
 
     async fn renew(&self, api_key: &SecretString) -> Result<()> {
-        let response = self
-            .client
-            .put(self.listen_key_url.clone())
-            .headers(api_key_headers(api_key)?)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .context("failed to renew the Binance futures listenKey")?;
-        let status = response.status();
-        if !status.is_success() {
-            bail!("Binance refused to renew the futures listenKey: {status}");
-        }
+        self.send(Method::PUT, api_key, "renew").await?;
         info!("renewed Binance futures listenKey");
         Ok(())
     }

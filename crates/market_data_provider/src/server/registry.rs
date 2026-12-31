@@ -1,3 +1,5 @@
+//! The subscription registry: one entry per active strategy.
+
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 

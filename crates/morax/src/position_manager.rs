@@ -1,3 +1,5 @@
+//! Latest perpetual positions and spot balances for one strategy on Hot Core 1.
+
 use std::collections::HashMap;
 
 use rust_decimal::Decimal;
@@ -21,6 +23,7 @@ pub struct PositionManager {
 }
 
 impl PositionManager {
+    /// Creates an empty position manager.
     pub fn new() -> Self {
         info!("PositionManager initialized");
         Self::default()
@@ -39,6 +42,7 @@ impl PositionManager {
         self.spot_balances.get(&(exchange, currency)).copied()
     }
 
+    /// Applies one normalized position or balance update.
     pub fn on_position_update(&mut self, update: PositionUpdate) {
         match update {
             PositionUpdate::Perpetual { instrument, size } => {

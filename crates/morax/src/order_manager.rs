@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 use tracing::{info, warn};
 
 use crate::order::{
-    CancelOrigin, ClientOrderId, DesiredState, ExchangeReport, Order, OrderStatus, OrderType,
+    ClientOrderId, DesiredState, ExchangeReport, Order, OrderStatus, OrderType,
     PreCheckCancelRejectionReason, PreCheckPlaceRejectionReason, PreCheckRejection, RequestId,
 };
 use crate::order_request::{InflightRequestManager, RequestKind, RequestStatus};
@@ -121,7 +121,7 @@ impl OrderManager {
 
     /// Validates `order` synchronously on Core 1 and enqueues a `Place` command for Core 2.
     pub fn place(&mut self, order: Order) -> Result<RequestId, OrderCommandError> {
-        let request_id = next_request_id();
+        let request_id = get_current_timestamp_nanoseconds();
         if self.orders.contains_key(&order.client_order_id) {
             return Err(order_command_error_pre_check_place(
                 request_id,
@@ -136,18 +136,8 @@ impl OrderManager {
         if let Some(reason) = new_order_pre_check(&order, rule) {
             return Err(order_command_error_pre_check_place(request_id, reason));
         }
-        let Ok(exchange_symbol) = ExchangeSymbol::new(&rule.exchange_symbol) else {
-            return Err(OrderCommandError::InvalidExchangeSymbol {
-                instrument: order.instrument,
-                symbol: rule.exchange_symbol.clone(),
-            });
-        };
-        let venue_market_key = VenueMarketKey::of(order.instrument);
-        if !self.ready_markets.contains(&venue_market_key) {
-            return Err(OrderCommandError::NoOrderEntryConnection {
-                instrument: order.instrument,
-            });
-        }
+        let (venue_market_key, exchange_symbol) =
+            self.resolve_ready_market(order.instrument, rule)?;
 
         let client_order_id = order.client_order_id;
         let command = OrderCommand::Place(PlaceOrderCommand {
@@ -188,7 +178,7 @@ impl OrderManager {
             // AI TODO: 如前所述, 我感觉这里应该会PreCheckRejection, 把OrderNotFound从OrderCommandError里删掉.
             return Err(OrderCommandError::OrderNotFound { client_order_id });
         };
-        let request_id = next_request_id();
+        let request_id = get_current_timestamp_nanoseconds();
         if waiting_cancel {
             return Err(OrderCommandError::PreCheckRejection(
                 PreCheckRejection::CancelRejected {
@@ -200,16 +190,7 @@ impl OrderManager {
         let Some(rule) = self.instrument_rules.get(&instrument) else {
             return Err(OrderCommandError::MissingInstrumentRule { instrument });
         };
-        let Ok(exchange_symbol) = ExchangeSymbol::new(&rule.exchange_symbol) else {
-            return Err(OrderCommandError::InvalidExchangeSymbol {
-                instrument,
-                symbol: rule.exchange_symbol.clone(),
-            });
-        };
-        let venue_market_key = VenueMarketKey::of(instrument);
-        if !self.ready_markets.contains(&venue_market_key) {
-            return Err(OrderCommandError::NoOrderEntryConnection { instrument });
-        }
+        let (venue_market_key, exchange_symbol) = self.resolve_ready_market(instrument, rule)?;
 
         let command = OrderCommand::Cancel(CancelOrderCommand {
             request_id,
@@ -229,6 +210,25 @@ impl OrderManager {
             .cancel(request_id);
         info!("queued cancel for order {client_order_id}, request_id={request_id}");
         Ok(request_id)
+    }
+
+    /// Resolves the fixed exchange symbol and checks that the market's order-entry link is ready.
+    fn resolve_ready_market(
+        &self,
+        instrument: Instrument,
+        rule: &InstrumentRule,
+    ) -> Result<(VenueMarketKey, ExchangeSymbol), OrderCommandError> {
+        let Ok(exchange_symbol) = ExchangeSymbol::new(&rule.exchange_symbol) else {
+            return Err(OrderCommandError::InvalidExchangeSymbol {
+                instrument,
+                symbol: rule.exchange_symbol.clone(),
+            });
+        };
+        let venue_market_key = VenueMarketKey::of(instrument);
+        if !self.ready_markets.contains(&venue_market_key) {
+            return Err(OrderCommandError::NoOrderEntryConnection { instrument });
+        }
+        Ok((venue_market_key, exchange_symbol))
     }
 
     /// Amend is part of the strategy-facing interface; venue request mapping lands with response
@@ -266,10 +266,11 @@ impl OrderManager {
 
     /// Rolls back a command that Core 2 popped after its socket had already closed (zero bytes sent).
     pub(crate) fn on_command_not_sent(&mut self, request_id: RequestId) -> Option<OrderEvent> {
-        let record = self.inflight_requests.get(request_id)?.clone();
-        self.inflight_requests.abort(request_id);
+        let record = self.inflight_requests.get(request_id)?;
         let client_order_id = record.client_order_id;
-        match record.kind {
+        let kind = record.kind;
+        self.inflight_requests.abort(request_id);
+        let order = match kind {
             RequestKind::Place => {
                 let mut order = self.orders.remove(&client_order_id)?;
                 order.waiting_place = None;
@@ -277,13 +278,7 @@ impl OrderManager {
                 warn!(
                     "place command {request_id} for order {client_order_id} was not sent because the connection closed"
                 );
-                Some(OrderEvent {
-                    order,
-                    kind: OrderEventKind::CommandNotSent {
-                        request_id,
-                        kind: RequestKind::Place,
-                    },
-                })
+                order
             }
             RequestKind::Cancel => {
                 let order = self.orders.get_mut(&client_order_id)?;
@@ -293,28 +288,20 @@ impl OrderManager {
                 warn!(
                     "cancel command {request_id} for order {client_order_id} was not sent because the connection closed; cancel can be retried"
                 );
-                Some(OrderEvent {
-                    order: order.clone(),
-                    kind: OrderEventKind::CommandNotSent {
-                        request_id,
-                        kind: RequestKind::Cancel,
-                    },
-                })
+                order.clone()
             }
             RequestKind::Amend => {
                 let order = self.orders.get_mut(&client_order_id)?;
                 if order.waiting_amend == Some(request_id) {
                     order.waiting_amend = None;
                 }
-                Some(OrderEvent {
-                    order: order.clone(),
-                    kind: OrderEventKind::CommandNotSent {
-                        request_id,
-                        kind: RequestKind::Amend,
-                    },
-                })
+                order.clone()
             }
-        }
+        };
+        Some(OrderEvent {
+            order,
+            kind: OrderEventKind::CommandNotSent { request_id, kind },
+        })
     }
 
     /// Applies one normalized exchange report, cleans up completed requests and terminal orders,
@@ -348,47 +335,31 @@ impl OrderManager {
 
         order.on_exchange_report(update.exchange_report);
 
-        if let Some(place_request_id) = previous_waiting_place
-            && order.waiting_place.is_none()
-            && self.inflight_requests.status(place_request_id).is_some()
+        let is_terminal = order.status.is_terminal();
+        // Clear the requests whose waiting pointers the report cleared, and on a terminal order
+        // every remaining request too, so the request table never leaks orphaned entries.
+        let waiting_before = [
+            previous_waiting_place,
+            previous_waiting_amend,
+            previous_waiting_cancel,
+        ];
+        let waiting_after = [
+            order.waiting_place,
+            order.waiting_amend,
+            order.waiting_cancel,
+        ];
+        for (request_before_option, request_after_option) in
+            waiting_before.into_iter().zip(waiting_after)
         {
-            self.inflight_requests.complete(place_request_id);
-        }
-        if let Some(amend_request_id) = previous_waiting_amend
-            && order.waiting_amend.is_none()
-            && self.inflight_requests.status(amend_request_id).is_some()
-        {
-            self.inflight_requests.complete(amend_request_id);
-        }
-        if let Some(cancel_request_id) = previous_waiting_cancel
-            && (order.waiting_cancel.is_none()
-                || matches!(
-                    update.exchange_report,
-                    ExchangeReport::Canceled {
-                        origin: CancelOrigin::Request
-                    }
-                ))
-            && self.inflight_requests.status(cancel_request_id).is_some()
-        {
-            self.inflight_requests.complete(cancel_request_id);
+            if let Some(request_id) = request_before_option
+                && (is_terminal || request_after_option.is_none())
+                && self.inflight_requests.status(request_id).is_some()
+            {
+                self.inflight_requests.complete(request_id);
+            }
         }
 
-        let is_terminal = order.status.is_terminal();
         let snapshot = if is_terminal {
-            // If an order reached a terminal state (e.g. Filled while a cancel was in flight),
-            // clear any remaining in-flight request records belonging to the removed order so the
-            // request table never leaks orphaned entries.
-            for leftover_option in [
-                order.waiting_place,
-                order.waiting_amend,
-                order.waiting_cancel,
-            ] {
-                if let Some(leftover_request_id) = leftover_option
-                    && self.inflight_requests.status(leftover_request_id).is_some()
-                {
-                    self.inflight_requests.complete(leftover_request_id);
-                }
-            }
             self.orders
                 .remove(&client_order_id)
                 .expect("the order was borrowed above")
@@ -401,10 +372,6 @@ impl OrderManager {
             kind: OrderEventKind::Exchange(update.exchange_report),
         })
     }
-}
-
-fn next_request_id() -> RequestId {
-    get_current_timestamp_nanoseconds()
 }
 
 fn order_command_error_pre_check_place(
@@ -466,6 +433,7 @@ mod tests {
     use rust_decimal::dec;
 
     use super::*;
+    use crate::order::CancelOrigin;
     use crate::spsc::{SpscReceiver, spsc_channel};
     use layline::testing::test_instrument;
     use layline::types::{Currency, Exchange, Side, UnderlyingType};

@@ -1,3 +1,5 @@
+//! Subscription coordinator: owns the per-strategy topic sets and their leases.
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 

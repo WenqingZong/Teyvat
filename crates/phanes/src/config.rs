@@ -93,9 +93,7 @@ impl PhanesConfig {
                 .ok_or(PhanesConfigError::MissingIrminsul)?;
             irminsul.validate()?;
         }
-        config.check_addresses_are_distinct()?;
-        config.check_public_keys_are_distinct()?;
-        config.check_allowed_gnoses_exist()?;
+        config.validate_clients()?;
         // Every key, gnosis, Bark credential and password is a `secrecy` type, which `Debug`
         // redacts.
         let path = path.display();
@@ -103,7 +101,7 @@ impl PhanesConfig {
         Ok(config)
     }
 
-    fn check_addresses_are_distinct(&self) -> Result<(), PhanesConfigError> {
+    fn validate_clients(&self) -> Result<(), PhanesConfigError> {
         let mut clients_by_address = HashMap::new();
         for (name, client) in &self.clients {
             for address in client.addresses() {
@@ -116,31 +114,19 @@ impl PhanesConfig {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Across clients and services alike, so a key names one client of one service.
-    fn check_public_keys_are_distinct(&self) -> Result<(), PhanesConfigError> {
-        let mut seen_public_keys: Vec<(&StaticKey, &ClientName)> = Vec::new();
+        // Across clients and services alike, so a key names one client of one service.
+        let mut clients_by_public_key = HashMap::new();
         for (name, client) in &self.clients {
             for service in Service::iter() {
                 let public_key = client.public_key(service).expose_secret();
-                if let Some((_, first)) = seen_public_keys
-                    .iter()
-                    .find(|(seen, _)| *seen == public_key)
-                {
+                if let Some(first) = clients_by_public_key.insert(public_key, name) {
                     return Err(PhanesConfigError::DuplicatePublicKey {
-                        first: (*first).clone(),
+                        first: first.clone(),
                         second: name.clone(),
                     });
                 }
-                seen_public_keys.push((public_key, name));
             }
         }
-        Ok(())
-    }
-
-    fn check_allowed_gnoses_exist(&self) -> Result<(), PhanesConfigError> {
         for (name, client) in &self.clients {
             for &gnosis_id in &client.allowed_gnosis_ids {
                 if self.gnoses.get(gnosis_id).is_none() {
@@ -166,11 +152,11 @@ mod tests {
     use layline::testing::{test_keypair, write_secret_file};
 
     /// Arbitrary documentation addresses (RFC 5737 / RFC 3849) with no business meaning.
-    const OSAKA_IPV4: &str = "192.0.2.1";
-    const OSAKA_IPV6: &str = "2001:db8::1";
-    const TOKYO_IPV4: &str = "198.51.100.7";
-    const OSAKA: &str = "Osaka";
-    const TOKYO: &str = "Tokyo";
+    const ALPHA_IPV4: &str = "192.0.2.1";
+    const ALPHA_IPV6: &str = "2001:db8::1";
+    const BETA_IPV4: &str = "198.51.100.7";
+    const ALPHA: &str = "Alpha";
+    const BETA: &str = "Beta";
     const GNOSIS_API_KEY: &str = "天上永恒的王座到来";
     const GNOSIS_SECRET_KEY: &str = "世界为之焕然一新";
 
@@ -179,10 +165,10 @@ mod tests {
         directory: TempDir,
         gnosis_private_key: SecretBox<StaticKey>,
         celestia_private_key: SecretBox<StaticKey>,
-        osaka_gnosis_public_key: SecretBox<StaticKey>,
-        osaka_celestia_public_key: SecretBox<StaticKey>,
-        tokyo_gnosis_public_key: SecretBox<StaticKey>,
-        tokyo_celestia_public_key: SecretBox<StaticKey>,
+        alpha_gnosis_public_key: SecretBox<StaticKey>,
+        alpha_celestia_public_key: SecretBox<StaticKey>,
+        beta_gnosis_public_key: SecretBox<StaticKey>,
+        beta_celestia_public_key: SecretBox<StaticKey>,
     }
 
     impl Fixture {
@@ -191,10 +177,10 @@ mod tests {
                 directory: tempdir().expect("temporary directory is created"),
                 gnosis_private_key: test_keypair().0,
                 celestia_private_key: test_keypair().0,
-                osaka_gnosis_public_key: test_keypair().1,
-                osaka_celestia_public_key: test_keypair().1,
-                tokyo_gnosis_public_key: test_keypair().1,
-                tokyo_celestia_public_key: test_keypair().1,
+                alpha_gnosis_public_key: test_keypair().1,
+                alpha_celestia_public_key: test_keypair().1,
+                beta_gnosis_public_key: test_keypair().1,
+                beta_celestia_public_key: test_keypair().1,
             }
         }
 
@@ -202,16 +188,16 @@ mod tests {
             self.directory.path().join(name)
         }
 
-        /// Osaka may fetch binance_demo; Tokyo only uses Celestia. binance_real is held for nobody.
+        /// Alpha may fetch binance_demo; Beta only uses Celestia. binance_real is held for nobody.
         fn valid_text(&self) -> String {
             let gnosis_private_key = encode_key(self.gnosis_private_key.expose_secret());
             let celestia_private_key = encode_key(self.celestia_private_key.expose_secret());
-            let osaka_gnosis_public_key = encode_key(self.osaka_gnosis_public_key.expose_secret());
-            let osaka_celestia_public_key =
-                encode_key(self.osaka_celestia_public_key.expose_secret());
-            let tokyo_gnosis_public_key = encode_key(self.tokyo_gnosis_public_key.expose_secret());
-            let tokyo_celestia_public_key =
-                encode_key(self.tokyo_celestia_public_key.expose_secret());
+            let alpha_gnosis_public_key = encode_key(self.alpha_gnosis_public_key.expose_secret());
+            let alpha_celestia_public_key =
+                encode_key(self.alpha_celestia_public_key.expose_secret());
+            let beta_gnosis_public_key = encode_key(self.beta_gnosis_public_key.expose_secret());
+            let beta_celestia_public_key =
+                encode_key(self.beta_celestia_public_key.expose_secret());
             format!(
                 r#"
 listen_address = "127.0.0.1:8888"
@@ -225,17 +211,17 @@ database = "phanes"
 user = "phanes"
 password = "phanes-password"
 
-[clients.Osaka]
-ipv4 = "{OSAKA_IPV4}"
-ipv6 = "{OSAKA_IPV6}"
-client_gnosis_service_public_key = "{osaka_gnosis_public_key}"
-client_celestia_service_public_key = "{osaka_celestia_public_key}"
+[clients.Alpha]
+ipv4 = "{ALPHA_IPV4}"
+ipv6 = "{ALPHA_IPV6}"
+client_gnosis_service_public_key = "{alpha_gnosis_public_key}"
+client_celestia_service_public_key = "{alpha_celestia_public_key}"
 allowed_gnosis_ids = ["binance_demo"]
 
-[clients.Tokyo]
-ipv4 = "{TOKYO_IPV4}"
-client_gnosis_service_public_key = "{tokyo_gnosis_public_key}"
-client_celestia_service_public_key = "{tokyo_celestia_public_key}"
+[clients.Beta]
+ipv4 = "{BETA_IPV4}"
+client_gnosis_service_public_key = "{beta_gnosis_public_key}"
+client_celestia_service_public_key = "{beta_celestia_public_key}"
 allowed_gnosis_ids = []
 
 [gnoses.binance_demo]
@@ -310,7 +296,7 @@ secret_key = "released"
         let fixture = Fixture::new();
         let config = fixture.load_valid();
         assert_eq!(
-            vec![OSAKA, TOKYO],
+            vec![ALPHA, BETA],
             config
                 .clients
                 .keys()
@@ -348,10 +334,10 @@ secret_key = "released"
         let keys = [
             &fixture.gnosis_private_key,
             &fixture.celestia_private_key,
-            &fixture.osaka_gnosis_public_key,
-            &fixture.osaka_celestia_public_key,
-            &fixture.tokyo_gnosis_public_key,
-            &fixture.tokyo_celestia_public_key,
+            &fixture.alpha_gnosis_public_key,
+            &fixture.alpha_celestia_public_key,
+            &fixture.beta_gnosis_public_key,
+            &fixture.beta_celestia_public_key,
         ];
         for key in keys {
             let key_bytes = format!("{:?}", key.expose_secret());
@@ -374,22 +360,22 @@ secret_key = "released"
         assert!(matches!(
             fixture.load(&text),
             Err(PhanesConfigError::MissingGnosis { ref client, gnosis_id: GnosisId::BinanceSbeDemo })
-                if client == TOKYO
+                if client == BETA
         ));
     }
 
     #[test]
     fn public_key_reused_by_another_client_or_service_is_rejected() {
         let fixture = Fixture::new();
-        let osaka_celestia_public_key =
-            encode_key(fixture.osaka_celestia_public_key.expose_secret());
+        let alpha_celestia_public_key =
+            encode_key(fixture.alpha_celestia_public_key.expose_secret());
         for reused_by in [
-            &fixture.tokyo_celestia_public_key,
-            &fixture.osaka_gnosis_public_key,
+            &fixture.beta_celestia_public_key,
+            &fixture.alpha_gnosis_public_key,
         ] {
             let text = fixture.valid_text().replace(
                 &encode_key(reused_by.expose_secret()),
-                &osaka_celestia_public_key,
+                &alpha_celestia_public_key,
             );
             assert!(matches!(
                 fixture.load(&text),
@@ -402,13 +388,13 @@ secret_key = "released"
     fn address_shared_by_two_clients_is_rejected() {
         let fixture = Fixture::new();
         let text = fixture.valid_text().replace(
-            &format!("ipv4 = \"{TOKYO_IPV4}\"\n"),
-            &format!("ipv4 = \"{TOKYO_IPV4}\"\nipv6 = \"{OSAKA_IPV6}\"\n"),
+            &format!("ipv4 = \"{BETA_IPV4}\"\n"),
+            &format!("ipv4 = \"{BETA_IPV4}\"\nipv6 = \"{ALPHA_IPV6}\"\n"),
         );
         assert!(matches!(
             fixture.load(&text),
             Err(PhanesConfigError::DuplicateClientIp { address, .. })
-                if address == OSAKA_IPV6.parse::<IpAddr>().expect("test address is valid")
+                if address == ALPHA_IPV6.parse::<IpAddr>().expect("test address is valid")
         ));
     }
 
@@ -418,20 +404,20 @@ secret_key = "released"
         const INVALID_IPV4: &str = "198.51.100.300";
         let fixture = Fixture::new();
         let valid_text = fixture.valid_text();
-        let without_ipv4 = valid_text.replace(&format!("ipv4 = \"{TOKYO_IPV4}\"\n"), "");
+        let without_ipv4 = valid_text.replace(&format!("ipv4 = \"{BETA_IPV4}\"\n"), "");
         let without_allowed_gnosis_ids = valid_text.replace("allowed_gnosis_ids = []\n", "");
         let replacements = [
-            (TOKYO_IPV4.to_owned(), INVALID_IPV4.to_owned()),
+            (BETA_IPV4.to_owned(), INVALID_IPV4.to_owned()),
             (
-                format!("ipv4 = \"{OSAKA_IPV4}\""),
-                format!("ipv4 = \"{OSAKA_IPV6}\""),
+                format!("ipv4 = \"{ALPHA_IPV4}\""),
+                format!("ipv4 = \"{ALPHA_IPV6}\""),
             ),
             (
-                format!("ipv6 = \"{OSAKA_IPV6}\""),
-                format!("ipv6 = \"{OSAKA_IPV4}\""),
+                format!("ipv6 = \"{ALPHA_IPV6}\""),
+                format!("ipv6 = \"{ALPHA_IPV4}\""),
             ),
             (
-                encode_key(fixture.tokyo_gnosis_public_key.expose_secret()),
+                encode_key(fixture.beta_gnosis_public_key.expose_secret()),
                 "not a key".to_owned(),
             ),
             (
@@ -443,8 +429,8 @@ secret_key = "released"
                 "[\"binance_demo_trading\"]".to_owned(),
             ),
             (
-                "[clients.Tokyo]\n".to_owned(),
-                "[clients.Tokyo]\nname = \"Tokyo\"\n".to_owned(),
+                "[clients.Beta]\n".to_owned(),
+                "[clients.Beta]\nname = \"Beta\"\n".to_owned(),
             ),
         ];
         for (valid, invalid) in replacements {

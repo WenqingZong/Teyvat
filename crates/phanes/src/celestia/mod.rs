@@ -1,3 +1,5 @@
+//! Celestia service: receives process metrics and latency reports from clients.
+
 pub mod server;
 
 use std::time::Duration;

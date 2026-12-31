@@ -17,9 +17,9 @@ password = "<ClickHouse password>"
 
 # One table per client. Every client may call every service: Phanes knows it by the public key it
 # signs that service's handshake with, and in release builds its address must be its own.
-[clients.Osaka]
-ipv4 = "<Osaka IPv4>"                              # required: the address Cloudflare reports in CF-Connecting-IP
-ipv6 = "<Osaka IPv6>"                              # optional
+[clients.trading_host]
+ipv4 = "<trading host IPv4>"                        # required: the address Cloudflare reports in CF-Connecting-IP
+ipv6 = "<trading host IPv6>"                        # optional
 client_gnosis_service_public_key = "<base64 Gnosis public key of the client>"
 client_celestia_service_public_key = "<base64 Celestia public key of the client, printed by its market_data_provider install>"
 allowed_gnosis_ids = ["binance_demo", "binance_sbe_demo"]   # may be empty

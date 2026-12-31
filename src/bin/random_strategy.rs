@@ -1,9 +1,16 @@
+//! Development strategy that places and cancels random orders on the demo environment.
+//!
+//! It demonstrates the strategy framework's order entry path and is intended for verification
+//! against a demo account, not for live trading. Exchange responses are currently logged rather
+//! than parsed.
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use rand::seq::IteratorRandom;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
 use tracing::{error, info, warn};
@@ -12,11 +19,11 @@ use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::logging::init_tracing;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{Exchange, Instrument, InstrumentRule, MarketData, Side, UnderlyingType};
-use strategy::config::StrategyConfig;
-use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
-use strategy::order::{ClientOrderId, DesiredState, Order, OrderStatus, OrderType};
-use strategy::order_manager::OrderManager;
-use strategy::{ExecutionContext, Strategy};
+use morax::config::StrategyConfig;
+use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use morax::order::{ClientOrderId, DesiredState, Order, OrderStatus, OrderType};
+use morax::order_manager::OrderManager;
+use morax::{ExecutionContext, Strategy};
 
 const OPERATION_INTERVAL_NANOSECONDS: u64 = 2_000_000_000;
 const MAX_ORDER_NOTIONAL_SIZE: Decimal = dec!(10);
@@ -78,7 +85,7 @@ impl RandomStrategy {
             perpetual_instruments.is_empty(),
         ) {
             (false, false) => {
-                if rand::random_range(0..2) == 0 {
+                if rand::random::<bool>() {
                     &spot_instruments
                 } else {
                     &perpetual_instruments
@@ -95,7 +102,7 @@ impl RandomStrategy {
             .copied()
             .expect("the instrument came from the BBO map");
 
-        let cancel_selected = rand::random_range(0..2) == 0;
+        let cancel_selected = rand::random::<bool>();
         if cancel_selected
             && let Some(client_order_id) = random_in_flight_order_id(order_manager, instrument)
         {
@@ -118,12 +125,12 @@ impl RandomStrategy {
         let Some(rule) = order_manager.instrument_rule(instrument).cloned() else {
             return;
         };
-        let side = if rand::random_range(0..2) == 0 {
+        let side = if rand::random::<bool>() {
             Side::Buy
         } else {
             Side::Sell
         };
-        let order_type = if rand::random_range(0..2) == 0 {
+        let order_type = if rand::random::<bool>() {
             OrderType::Limit
         } else {
             OrderType::Market
@@ -210,16 +217,12 @@ fn random_in_flight_order_id(
     order_manager: &OrderManager,
     instrument: Instrument,
 ) -> Option<ClientOrderId> {
-    let candidates = order_manager
+    order_manager
         .in_flight_orders()
         .values()
         .filter(|order| order.instrument == instrument && order.waiting_cancel.is_none())
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return None;
-    }
-    let index = rand::random_range(0..candidates.len());
-    candidates.get(index).map(|order| order.client_order_id)
+        .map(|order| order.client_order_id)
+        .choose(&mut rand::rng())
 }
 
 fn random_quantity(price: Decimal, rule: &InstrumentRule) -> Option<Decimal> {
@@ -286,10 +289,10 @@ mod tests {
     use super::*;
     use layline::testing::{MockClock, test_bbo, test_instrument, test_trade};
     use layline::types::{Currency, InstrumentRules};
-    use strategy::poller_hot_core::{MarketDataSource, TradingCore};
-    use strategy::position_manager::PositionManager;
-    use strategy::protocol::{ExecutionEvent, VenueMarketKey};
-    use strategy::spsc::spsc_channel;
+    use morax::poller_hot_core::{MarketDataSource, TradingCore};
+    use morax::position_manager::PositionManager;
+    use morax::protocol::{ExecutionEvent, VenueMarketKey};
+    use morax::spsc::spsc_channel;
 
     fn rule() -> InstrumentRule {
         InstrumentRule {
