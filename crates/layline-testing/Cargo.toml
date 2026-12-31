@@ -4,6 +4,7 @@ description = "Source checks shared by the tests of every Teyvat crate; never a 
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license-file.workspace = true
 
 [dependencies]
 proc-macro2.workspace = true

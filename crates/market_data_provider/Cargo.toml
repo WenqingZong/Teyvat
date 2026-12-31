@@ -4,6 +4,7 @@ description = "Connect to exchanges, get market data, publish it to strategies o
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license-file.workspace = true
 
 [dependencies]
 layline.workspace = true

@@ -10,6 +10,7 @@ description = "A quant trading system"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license-file.workspace = true
 publish = false
 
 [dependencies]
@@ -77,6 +78,7 @@ workspace = true
 version = "0.1.0"
 edition = "2024"
 authors = ["Wenqing Zong"]
+license-file = "LICENSE"
 
 [workspace.dependencies]
 irminsul = { path = "crates/irminsul" }

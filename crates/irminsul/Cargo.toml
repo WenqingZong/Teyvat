@@ -4,6 +4,7 @@ description = "Common code for communicating with database (The Irminsul)"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license-file.workspace = true
 
 [dependencies]
 clickhouse.workspace = true

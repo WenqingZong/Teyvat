@@ -101,7 +101,7 @@ The project is under active development. Binance market data and order entry are
 
 ## License
 
-[GPL-3.0](LICENSE)
+[MITNC-1.0](LICENSE)
 
 ## Naming
 

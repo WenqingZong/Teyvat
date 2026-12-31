@@ -4,6 +4,7 @@ description = "Control center of the trading system: releases API keys (Gnosis) 
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license-file.workspace = true
 
 [dependencies]
 clickhouse.workspace = true

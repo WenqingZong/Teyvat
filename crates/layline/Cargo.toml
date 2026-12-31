@@ -4,6 +4,7 @@ description = "Code shared by every Teyvat crate: domain types, wire protocols, 
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license-file.workspace = true
 
 [features]
 testing = []
