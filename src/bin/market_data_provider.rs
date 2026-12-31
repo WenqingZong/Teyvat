@@ -1,3 +1,9 @@
+//! Market data provider service entry point.
+//!
+//! Loads `market_data_provider.toml`, starts the HTTP API and subscription coordinator, and
+//! publishes exchange market data through shared-memory rings. See the `market_data_provider`
+//! crate documentation and `deploy/market_data_provider/` for configuration.
+
 use std::panic::{panic_any, set_hook};
 use std::path::PathBuf;
 use std::process::{ExitCode, exit};

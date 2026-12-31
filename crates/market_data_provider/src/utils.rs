@@ -1,3 +1,5 @@
+//! Small helpers shared by the provider's modules.
+
 use serde::Serialize;
 use serde_json::ser::{PrettyFormatter, Serializer};
 

@@ -1,5 +1,9 @@
 //! Checks that the CPU affinity configured for the market data provider and its strategies fits
 //! the machine this binary runs on.
+//!
+//! Pass the provider's TOML file with `--market-data-provider` and every strategy's TOML file
+//! with `--strategy`. The validator reads the real configuration files, so it needs the same
+//! permissions as the services, but it only inspects them and never changes thread affinity.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,7 +15,7 @@ use tracing::{error, info, warn};
 use layline::affinity::{Topology, validate_layouts};
 use layline::logging::init_tracing;
 use market_data_provider::config::MarketDataProviderConfig;
-use strategy::config::StrategyConfig;
+use morax::config::StrategyConfig;
 
 #[derive(Parser)]
 #[command(about = "Checks provider and strategy CPU affinity against this machine")]

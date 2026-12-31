@@ -1,11 +1,11 @@
 # 订单状态机 order
 
-单订单状态机和在途请求表在 `crates/strategy`：
+单订单状态机和在途请求表在 `crates/morax`：
 
-- `crates/strategy/src/order.rs`：订单字段、状态转移、预检查拒绝和交易所回报处理。
-- `crates/strategy/src/order_request.rs`：在途交易所请求的 `InflightRequestManager`。
+- `crates/morax/src/order.rs`：订单字段、状态转移、预检查拒绝和交易所回报处理。
+- `crates/morax/src/order_request.rs`：在途交易所请求的 `InflightRequestManager`。
 
-这两部分都是纯内存结构，不做网络 I/O，也不持有订单集合。`OrderManager` 已经实现策略的直接 place/cancel 命令、时间戳编号、主线程下单连接和只读订单表，并在发送时写入 `Order.waiting_*`、驱动在途请求到 `PendingAck`；见 [`architecture/strategy_framework.md`](strategy_framework.md)。下单应答和订单回报还没有解析，所以请求不会由网络事件完成；完成这两步的计划见 [`plan/order_manager.md`](../plan/order_manager.md)。
+这两部分都是纯内存结构，不做网络 I/O，也不持有订单集合。`OrderManager` 已经实现策略的直接 place/cancel 命令、时间戳编号、热核心 2 下单连接和只读订单表，并在发送时写入 `Order.waiting_*`、驱动在途请求到 `PendingAck`；见 [`architecture/strategy_framework.md`](strategy_framework.md)。下单应答和订单回报还没有解析，所以请求不会由网络事件完成；完成这两步的计划见 [`plan/order_manager.md`](../plan/order_manager.md)。
 
 ## 标识
 
@@ -48,8 +48,8 @@
 
 等待指针只表示 Order 当前期待结果的请求：
 
-- `amend(request_id)` 和 `cancel(request_id)` 由 OrderManager 在预检查通过、准备把请求交给发送侧时调用，写入对应的等待指针；`cancel` 同时把 `desired_state` 改为 `Canceled`。
-- pre-check 阶段的请求不写入等待指针，因此 `on_pre_check_rejection` 要求相关指针已经是 `None`；发送前撤回的 `cancel_before_place_sent` 也要求 `waiting_place` 已经是 `None`。
+- `cancel(request_id)` 由 OrderManager 在预检查通过、准备把请求交给发送侧时调用，写入 `waiting_cancel` 并把 `desired_state` 改为 `Canceled`；`amend(request_id)` 的状态机方法已经存在，但 `OrderManager::amend` 目前仍返回 `AmendNotImplemented`，尚未接入。
+- pre-check 阶段的请求不写入等待指针，因此 `on_pre_check_rejection` 要求相关指针已经是 `None`；发送前撤回的 `cancel_before_place_sent` 也要求 `waiting_place` 已经是 `None`。这两个方法目前只有单元测试，OrderManager 尚未调用它们（见 `plan/order_manager.md`）。
 - 交易所最终结果由 Order 处理后清除对应指针；终态不会自动清除无关的 amend/cancel 请求。
 - ack 不改变 Order 的任何字段，也不改变等待指针。
 
@@ -72,9 +72,9 @@ Order 只记录请求指针和订单状态，不检查预检查条件：
 
 - `amend(request_id)`：非终态下把 `waiting_amend` 设为 `Some(request_id)`。
 - `cancel(request_id)`：非终态下把 `desired_state` 设为 `Canceled`，并把 `waiting_cancel` 设为 `Some(request_id)`。
-- `cancel_before_place_sent()`：只在 `New` 且 `waiting_place` 已经是 `None` 时成立；把 `desired_state` 设为 `Canceled`、状态设为 `Canceled`。调用前由 OrderManager 确认 place request 仍在 `PendingSent`、未交给发送侧，并且没有其他未结束请求。
+- `cancel_before_place_sent()`：只在 `New` 且 `waiting_place` 已经是 `None` 时成立；把 `desired_state` 设为 `Canceled`、状态设为 `Canceled`。调用方需要确认 place request 仍在 `PendingSent`、未交给发送侧，并且没有其他未结束请求；当前 OrderManager 尚未调用它。
 
-终态下调用 `amend` 或 `cancel` 直接 panic；这是计划中的无效事件，不是本地拒绝。
+终态下调用 `amend` 或 `cancel` 直接 panic；这是设计上视为无效的事件，不是本地拒绝。
 
 ## 预检查拒绝
 
@@ -100,11 +100,11 @@ CancelRejected { request_id, reason: PreCheckCancelRejectionReason }
 | `Live` | `P` | `—`（要求 `waiting_amend` 为 `None`） | `—`（要求 `waiting_cancel` 为 `None`） |
 | `Rejected`、`Canceled`、`Filled` | `P` | `P` | `P` |
 
-所有变体在进入匹配前统一检查订单是否终态；place 分支还要求状态为 `New`。拒绝原因不参与 Order 的状态判断。OrderManager 负责在请求仍为 `PendingSent` 时构造拒绝、清除对应请求记录，并在调用 Order 前保证相关等待指针已经是 `None`。
+所有变体在进入匹配前统一检查订单是否终态；place 分支还要求状态为 `New`。拒绝原因不参与 Order 的状态判断。当前 OrderManager 在本地直接构造 `OrderCommandError::PreCheckRejection`，尚未调用 `Order::on_pre_check_rejection`；接入计划见 `plan/order_manager.md`。
 
 ## 交易所报告
 
-交易所报告由 OrderManager 归一化成 `ExchangeReport` 后交给 `Order::on_exchange(report)`。报告不携带 request id 或订单号，Order 只按当前 status 处理并清除相应的等待指针；请求身份、请求阶段以及迟到/重复结果的归属由 OrderManager 在调用前检查。
+交易所报告由 OrderManager 归一化成 `ExchangeReport` 后交给 `Order::on_exchange_report(report)`。报告不携带 request id 或订单号，Order 只按当前 status 处理并清除相应的等待指针；请求身份、请求阶段以及迟到/重复结果的归属尚未在 OrderManager 中校验，见 `plan/order_manager.md`。
 
 ### ack
 
@@ -114,7 +114,7 @@ CancelRejected { request_id, reason: PreCheckCancelRejectionReason }
 - `PendingAck`：请求已交给发送侧，等待 ack 或最终结果。
 - `AckReceived`：收到了交易所 ack；有些交易所不会发送这一层，因此最终结果仍可以直接到达。
 
-ack 和请求历史由 OrderManager 处理，Order 完全不参与。
+ack 由 OrderManager 的请求表处理；完成历史尚未保存，Order 完全不参与。
 
 ### 最终结果和订单事实
 
@@ -163,11 +163,11 @@ Order 的无效组合（命令在终态到达、终态后被 Filled/Rejected、�
 unexpected order state: ...; input=...; order=Order { ... }
 ```
 
-迟到的订单报告只打印 warn，不改 status。所有 ack 在 Order 中都是 no-op；请求级的迟到 ack 和已结束请求的重复最终结果，需要 OrderManager 保存历史后按请求身份处理。当前 Order 不会检查一个 `ExchangeReport` 是否对应某个已经结束或仍在途的 request。
+迟到的订单报告只打印 warn，不改 status。所有 ack 在 Order 中都是 no-op；当前 OrderManager 不保存完成历史，无法按请求身份识别请求级的迟到 ack 或已结束请求的重复最终结果。Order 不会检查一个 `ExchangeReport` 是否对应某个已经结束或仍在途的 request。
 
 ## InflightRequestManager
 
-`InflightRequestManager` 是一个以 `RequestId` 为键的 newtype，内部只保留仍在途的请求；收到最终结果后请求立刻被移除。它不保留结束历史，OrderManager 也不保存完成历史：请求结束后再来的应答只打印 warn。
+`InflightRequestManager` 是一个以 `RequestId` 为键的 newtype，内部只保留仍在途的请求；收到最终结果后请求立刻被移除。它不保留结束历史，OrderManager 也不保存完成历史，因此无法识别请求级的迟到应答；`on_order_update` 对未知订单打印 warn。
 
 `RequestRecord` 保存：
 
@@ -179,6 +179,7 @@ unexpected order state: ...; input=...; order=Order { ... }
 
 - `start(request_id, client_order_id, kind)`：插入 `PendingSent`；同一个 id 已存在时 panic。
 - `status(request_id)`：返回在途状态；不存在或已经结束都返回 `None`。
+- `get(request_id)`：返回仍在途的请求记录；不存在或已经结束返回 `None`。
 - `mark_sent(request_id)`：只允许 `PendingSent → PendingAck`。
 - `acknowledge(request_id)`：只允许 `PendingAck → AckReceived`。
 - `complete(request_id)`：删除一条在途请求；不存在时 panic。
@@ -190,17 +191,5 @@ unexpected order state: ...; input=...; order=Order { ... }
 
 - `order.rs` 的单元测试覆盖策略命令、终态拒绝、本地撤回、预检查拒绝、交易所报告、成交和所有 `L`/`P` 分支。
 - `order_request.rs` 的单元测试覆盖请求创建、状态推进、完成/作废和重复/缺失 id 的 panic。
-- 因为应答和回报解析尚未接入，以下场景暂不在代码中有测试，测试模块顶部留有说明，等 OrderManager 接入后补回：
-  - 请求仍在 `PendingSent` 时收到交易所报告；
-  - 回报/应答到达时清除等待指针和请求表；
-  - 迟到 ack、重复最终结果的处理（没有完成历史，只打印 warn）；
-  - amend 准入拒绝（已有 amend 或订单正在撤单）。
 
-## 未实现
-
-以下都是 OrderManager 或交易所接入层的工作，不在当前代码中：
-
-- 解析下单应答和订单回报，完成请求、清除 `waiting_*`，并处理迟到应答；不保存完成历史。
-- amend 准入、`desired_state` 驱动的撤单协调和重试。
-- 用交易所的 update id 或订单版本合并订单快照，更新价格、数量、成交量和状态；以及把交易所订单号写入 `order_id`。
-- 同一订单上的事件串行化和不同订单的并发调度。
+尚未接入网络解析时需要的测试场景和后续实现见 [`plan/order_manager.md`](../plan/order_manager.md)。

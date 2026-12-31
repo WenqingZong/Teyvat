@@ -1,3 +1,5 @@
+//! Traits and execution context implemented by strategy and consumer processes.
+
 use std::num::NonZeroU64;
 
 use crate::order_manager::{OrderEvent, OrderManager};
@@ -34,8 +36,10 @@ pub struct ExecutionContext<'a> {
 /// [`Self::on_order_event`] or [`Self::on_position_update`]; those callbacks have empty default
 /// implementations and serve purely to let latency-sensitive strategies react immediately.
 pub trait Strategy {
+    /// Called once before the polling loop starts.
     fn on_start(&mut self, _context: &mut ExecutionContext<'_>) {}
 
+    /// Called for every market data message read from the shared-memory rings.
     fn on_market_data(
         &mut self,
         data: &MarketData,
@@ -43,8 +47,10 @@ pub trait Strategy {
         context: &mut ExecutionContext<'_>,
     );
 
+    /// Called after the framework has applied one order event.
     fn on_order_event(&mut self, _event: &OrderEvent, _context: &mut ExecutionContext<'_>) {}
 
+    /// Called after the framework has applied one position or balance update.
     fn on_position_update(
         &mut self,
         _update: &PositionUpdate,
@@ -52,6 +58,7 @@ pub trait Strategy {
     ) {
     }
 
+    /// Called periodically so timers and background channel checks advance when rings are quiet.
     fn on_idle(&mut self, _now_nanoseconds: NonZeroU64, _context: &mut ExecutionContext<'_>) {}
 }
 

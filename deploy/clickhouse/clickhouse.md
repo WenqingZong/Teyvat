@@ -1,4 +1,4 @@
-# ClickHouse（RedmiBook）手动安装记录
+# ClickHouse 手动安装记录
 
 安装仍是手动步骤；库结构已经放进 [`schema.sql`](schema.sql)，建表和开发期间清库都用它。开发期间的数据都可以丢。
 
@@ -7,7 +7,7 @@
 - 版本：26.11，官方 apt 源。
 - systemd：`clickhouse-server.service`（包自带），已 enable。
 - 只监听 `127.0.0.1:8123`（HTTP）和 `127.0.0.1:9000`（原生协议）。
-- 库：`Celestia`。账号：`kali`（管理员）、`Phanes`（只能 `SELECT`/`INSERT` `Celestia.*`，Phanes 用）、`readonly`（只读，`readonly=2`；日常查询和 Grafana 用）。
+- 库：`Celestia`。账号：`admin`（管理员）、`Phanes`（只能 `SELECT`/`INSERT` `Celestia.*`，Phanes 用）、`readonly`（只读，`readonly=2`；日常查询和 Grafana 用）。
 - 表：`process_samples`、`thread_samples`、`latency_reports`，由 `schema.sql` 创建，按月分区，不设 TTL，`fsync_after_insert = 1`。
 
 ## 安装步骤
@@ -24,12 +24,12 @@ sudo apt-mark hold clickhouse-server clickhouse-client clickhouse-common-static
 sudo systemctl stop clickhouse-server   # 写好配置前不要启动，否则会建出系统日志表
 ```
 
-然后写下面的配置文件（属主 `clickhouse:clickhouse`，权限 400），再 `sudo systemctl start clickhouse-server`，最后 `clickhouse-client -q "CREATE DATABASE IF NOT EXISTS phanes"`。
+然后写下面的配置文件（属主 `clickhouse:clickhouse`，权限 400），再 `sudo systemctl start clickhouse-server`，最后 `clickhouse-client -q "CREATE DATABASE IF NOT EXISTS Celestia"`。
 
 ## 建表 / 更新表结构
 
 ```bash
-cd ~/Projects/Teyvat
+cd <repository root>
 clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 ```
 
@@ -59,7 +59,7 @@ Grafana 用 `readonly` 用户，在 Grafana 的 ClickHouse 数据源里手动填
 
 ```xml
 <clickhouse>
-    <!-- ~3 GB of 7.6 GB; the laptop also runs Phanes, Grafana, backtests and a desktop. -->
+    <!-- ~3 GB of 7.6 GB; the host also runs Phanes, Grafana and other services. -->
     <max_server_memory_usage_to_ram_ratio>0.4</max_server_memory_usage_to_ram_ratio>
     <mark_cache_size>268435456</mark_cache_size>
     <uncompressed_cache_size>134217728</uncompressed_cache_size>
@@ -89,7 +89,7 @@ Grafana 用 `readonly` 用户，在 Grafana 的 ClickHouse 数据源里手动填
 
 账号用 SQL 手动创建，`users.d/` 里不再写密码。当前三个账号：
 
-- `kali`：管理员，拥有 `ACCESS MANAGEMENT`；
+- `admin`：管理员，拥有 `ACCESS MANAGEMENT`；
 - `Phanes`：`GRANT SELECT, INSERT ON Celestia.*`，Phanes 写库用；
 - `readonly`：`GRANT SELECT ON Celestia.*`，`readonly = 2`，Grafana 和日常查询用。
 
@@ -113,7 +113,7 @@ sudo systemctl stop clickhouse-server
 sudo find /var/lib/clickhouse -mindepth 1 -delete
 sudo find /var/log/clickhouse-server -type f -delete
 sudo systemctl start clickhouse-server
-clickhouse-client -q "CREATE DATABASE IF NOT EXISTS phanes"
+clickhouse-client -q "CREATE DATABASE IF NOT EXISTS Celestia"
 clickhouse-client --multiquery < deploy/clickhouse/schema.sql
 ```
 

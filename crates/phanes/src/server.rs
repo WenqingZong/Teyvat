@@ -104,8 +104,8 @@ mod tests {
     use layline::testing::test_keypair;
 
     /// Arbitrary documentation addresses (RFC 5737) with no business meaning.
-    const OSAKA_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
-    const TOKYO_IPV4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+    const ALPHA_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const BETA_IPV4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
     const STRANGER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
 
     async fn phanes_router(
@@ -146,8 +146,8 @@ mod tests {
 
     fn client_filter(notification_sender: &UnboundedSender<Notification>) -> Arc<ClientFilter> {
         let clients = Clients::from([
-            (ClientName::from("Osaka"), test_client(OSAKA_IPV4)),
-            (ClientName::from("Tokyo"), test_client(TOKYO_IPV4)),
+            (ClientName::from("Alpha"), test_client(ALPHA_IPV4)),
+            (ClientName::from("Beta"), test_client(BETA_IPV4)),
         ]);
         Arc::new(ClientFilter::new(
             Arc::new(clients),
@@ -202,7 +202,7 @@ mod tests {
         )
         .await;
         // Past the filter, GET /gnosis is 405 and a plain GET /celestia is not 404.
-        for client_ip in [IpAddr::V4(OSAKA_IPV4), IpAddr::V4(TOKYO_IPV4)] {
+        for client_ip in [IpAddr::V4(ALPHA_IPV4), IpAddr::V4(BETA_IPV4)] {
             assert_eq!(
                 status(&router, get(GNOSIS_PATH, Some(client_ip))).await,
                 StatusCode::METHOD_NOT_ALLOWED

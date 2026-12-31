@@ -1,6 +1,6 @@
 [package]
-name = "strategy"
-description = "Code shared by every strategy: config, provider session, kline history, order state machine, in-flight request manager and the market data callback"
+name = "morax"
+description = "Strategy framework: config, provider session, kline history, order state machine, in-flight request manager and execution scaffold"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

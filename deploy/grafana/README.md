@@ -1,6 +1,6 @@
-# Grafana（RedmiBook）
+# Grafana
 
-Grafana 运行在 RedmiBook 的 `127.0.0.1:3000`，由 systemd 的 `grafana-server` 管理。
+Grafana 运行在控制主机的 `127.0.0.1:3000`，由 systemd 的 `grafana-server` 管理。
 
 已配置为**无需登录的只读访问**：打开看板不需要登录，也不能修改。数据源和看板都在 Grafana 里手动维护；仓库不保存部署脚本、数据源或看板文件。
 
@@ -51,7 +51,7 @@ Grafana 运行在 RedmiBook 的 `127.0.0.1:3000`，由 systemd 的 `grafana-serv
 
 - **Network**（BBO，可选）：`Latency network percentiles` 查询，只有 BBO 的 ring 有数据。可以做成一张 Time series，p50..max 五条线，单位 µs，建议 Y 轴对数刻度。
 - **Samples per window**（Time series）：所选 ring 每个窗口的消息数，用来看分位数对应的速率。
-- **CPU steal**（Time series，单位 percent，0–100）：每个窗口宿主机的 `%st`（和 `top` 同源，见 [`architecture/latency_analyzer.md`](../../architecture/latency_analyzer.md)）。Osaka 常年 27–46% 是免费实例的宿主机调度；延迟高时先看它，再判断是不是代码。
+- **CPU steal**（Time series，单位 percent，0–100）：每个窗口宿主机的 `%st`（和 `top` 同源，见 [`architecture/latency_analyzer.md`](../../architecture/latency_analyzer.md)）。steal 高说明宿主机调度挤占了实例；延迟高时先看它，再判断是不是代码。
 - **Network negative samples**（Time series，可选的诊断面板）：BBO 窗口里 `kernel_receive_wall_time_nanoseconds - exchange_time` 为负的样本数，通常全是 0；负样本不进入 network 直方图，但同窗口的正样本分位数仍会保留，只有没有正样本时该窗口的 network 才为 `NULL`。
 
 数据量很小：一个策略每个报告窗口每个 ring 一行，所以看板直接查 `FINAL` 去重即可。Grafana 的 ClickHouse 插件把非时间、非数值列当标签，所以每个查询只返回一个数值列（`microseconds`/`percent`/`sample_count`/`steal_percent`/`negative_network_sample_count`）和若干标签列。

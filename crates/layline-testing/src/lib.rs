@@ -1,5 +1,7 @@
-//! Source checks for the tests of every crate. This crate is a dev-dependency only,
-//! so production binaries never contain it.
+//! Source checks shared by the tests of every Teyvat crate.
+//!
+//! The crate is a dev-dependency only, so production binaries never contain it. It provides
+//! checks for module cycles, import grouping and consistent format strings.
 //!
 //! The source checks parse Rust with `syn` and manifests with `toml`; nothing here re-implements
 //! either format.
@@ -185,7 +187,7 @@ const STANDARD_LIBRARY_CRATES: [&str; 3] = ["alloc", "core", "std"];
 /// Manifest tables whose keys name the crates a package depends on.
 const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 /// Directories of a package whose sources `assert_grouped_imports` checks.
-const SOURCE_DIRECTORIES: [&str; 4] = ["src", "tests", "benches", "examples"];
+const SOURCE_DIRECTORIES: [&str; 3] = ["src", "tests", "benches"];
 
 /// The three import groups, in the order they must appear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -208,8 +210,8 @@ struct Import {
 /// separated groups, in this order: the standard library (`std`, `core`, `alloc`), third-party
 /// crates (dependencies in its `Cargo.toml` that are not workspace members), and code in this
 /// repository (`crate`, `self`, `super`, workspace crates, child modules). Each group appears at
-/// most once per run of `use` items; rustfmt sorts within each group. Checks `src`, `tests`,
-/// `benches` and `examples`.
+/// most once per run of `use` items; rustfmt sorts within each group. Checks `src`, `tests` and
+/// `benches`.
 pub fn assert_grouped_imports(manifest_directory: &Path) {
     let manifest_text = read_to_string(manifest_directory.join("Cargo.toml"))
         .expect("the package manifest is expected to be readable");
@@ -440,7 +442,7 @@ fn collect_dependency_names(value: &TomlValue, names: &mut BTreeSet<String>) {
 /// Panics if a string literal of the package at `manifest_directory` mixes positional placeholders
 /// (`{}`, `{:?}`, `{0}`) with named ones (`{name}`): a format string uses one style, and an
 /// expression such as `path.display()` is bound to a local first. Checks `build.rs`, `src`,
-/// `tests`, `benches` and `examples`, skipping comments.
+/// `tests` and `benches`, skipping comments.
 pub fn assert_consistent_format_strings(manifest_directory: &Path) {
     let mut files = Vec::new();
     let build_script = manifest_directory.join("build.rs");

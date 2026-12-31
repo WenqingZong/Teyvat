@@ -795,7 +795,7 @@ mod tests {
     /// Longer than the Noise tag, so the server attempts decryption.
     const FORGED_FRAME_LENGTH: usize = 64;
     const PING_PAYLOAD: &[u8] = b"heartbeat";
-    const CLIENT_NAME: &str = "Osaka";
+    const CLIENT_NAME: &str = "Alpha";
     const PROCESS_NAME: &str = "market_data_provider";
     /// Arbitrary documentation address (RFC 5737) with no business meaning.
     const CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -1469,7 +1469,7 @@ mod tests {
             client: ClientName::from(CLIENT_NAME),
             process_name: PROCESS_NAME.to_owned(),
         };
-        assert_eq!(reporter.to_string(), "Osaka/market_data_provider");
+        assert_eq!(reporter.to_string(), "Alpha/market_data_provider");
     }
 
     /// A known client whose first message carries no `Hello` is a bug on its side, not an attack.

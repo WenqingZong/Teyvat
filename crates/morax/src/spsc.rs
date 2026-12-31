@@ -71,6 +71,7 @@ pub fn spsc_channel_with_wakeup<T>(capacity: usize) -> (SpscSender<T>, SpscRecei
 }
 
 impl<T> SpscSender<T> {
+    /// The actual ring capacity after rounding up to a power of two.
     pub fn capacity(&self) -> usize {
         self.producer.buffer().capacity()
     }

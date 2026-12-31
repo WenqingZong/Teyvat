@@ -249,8 +249,8 @@ mod tests {
     use layline::testing::test_keypair;
     use layline::time::get_current_timestamp_nanoseconds;
 
-    const CLIENT_NAME: &str = "Osaka";
-    const OTHER_CLIENT_NAME: &str = "Tokyo";
+    const CLIENT_NAME: &str = "Alpha";
+    const OTHER_CLIENT_NAME: &str = "Beta";
     /// The one gnosis the client may fetch.
     const ALLOWED_GNOSIS_ID: GnosisId = GnosisId::BinanceDemo;
     /// Not in the client's `allowed_gnosis_ids`.

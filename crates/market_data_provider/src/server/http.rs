@@ -1,3 +1,5 @@
+//! The provider's HTTP handlers and request validation.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};

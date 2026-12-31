@@ -1962,6 +1962,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "morax"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "hex",
+ "hmac",
+ "layline",
+ "layline-testing",
+ "reqwest",
+ "rtrb",
+ "rust_decimal",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "url",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3008,31 +3033,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "strategy"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "hex",
- "hmac",
- "layline",
- "layline-testing",
- "reqwest",
- "rtrb",
- "rust_decimal",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-appender",
- "url",
-]
-
-[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3160,13 +3160,13 @@ dependencies = [
  "layline",
  "layline-testing",
  "market_data_provider",
+ "morax",
  "phanes",
  "rand 0.10.4",
  "rust_decimal",
  "secrecy",
  "serde",
  "serde_json",
- "strategy",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",

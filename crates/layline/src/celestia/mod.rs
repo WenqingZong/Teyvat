@@ -1,4 +1,4 @@
-//! Celestia wire protocol, shared by Phanes (RedmiBook) and its client (Osaka).
+//! Celestia wire protocol, shared by Phanes and its clients.
 //!
 //! One WebSocket per reporting process. Binary frames 1 and 2 are the `Noise_IK` handshake:
 //! frame 1 carries the client's public key and a postcard-encoded [`Hello`] naming the process,

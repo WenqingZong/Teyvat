@@ -133,7 +133,7 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
     /// Reconnection belongs to the venue connector: this type has no stream names, credentials or
     /// restore plan to reconnect with. A read failure disconnects it and returns the error; the
     /// Binance connector's user data streams reconnect in
-    /// `crates/strategy/src/exchanges/binance/user_data.rs`.
+    /// `crates/morax/src/exchanges/binance/user_data.rs`.
     async fn receive(&mut self, clock: &impl Clock) -> Result<ReceivedMessage> {
         if !self.connected {
             bail!("not connected");

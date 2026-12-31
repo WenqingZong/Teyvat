@@ -40,8 +40,8 @@ struct State {
 }
 
 impl FixedWindow {
-    /// `capacity` is the number the venue documents; the limiter keeps
-    /// [`CAPACITY_SAFETY_PERCENT`](super::CAPACITY_SAFETY_PERCENT) of it.
+    /// `capacity` is the number the venue documents; the limiter keeps 95% of it as a safety
+    /// margin.
     pub fn new(capacity: RequestWeight, window: Duration) -> Self {
         validate_window(window);
         let until_next = offset_to_next_boundary(since_unix_epoch(), window);

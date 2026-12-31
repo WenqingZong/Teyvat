@@ -1,3 +1,12 @@
+//! Phanes control plane service entry point.
+//!
+//! Subcommands:
+//!
+//! - `serve --config <phanes.toml>` starts the Gnosis and Celestia services.
+//! - `keygen` prints a new base64 X25519 key pair for a client or service.
+//!
+//! The server exposes `/gnosis`, `/celestia` and `/info`; see the `phanes` crate documentation.
+
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::io::{Write, stdout};

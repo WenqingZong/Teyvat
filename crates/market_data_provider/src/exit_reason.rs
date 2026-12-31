@@ -1,3 +1,5 @@
+//! Process exit reasons used by the provider binary's panic hook.
+
 /// Why the provider exited, as its process exit code; 0 is success. Add a variant per new kind of fatal failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExitReason {

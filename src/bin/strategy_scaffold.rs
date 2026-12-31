@@ -1,3 +1,9 @@
+//! Development scaffold for the strategy execution framework.
+//!
+//! It subscribes to configured market data, connects the private user-data streams through the
+//! framework's execution core, exposes the local control API and runs a placeholder position
+//! manager. It is a starting point for new strategies.
+
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -9,9 +15,9 @@ use tracing::{error, info};
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::logging::init_tracing;
 use layline::types::{MarketData, Topic};
-use strategy::config::StrategyConfig;
-use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
-use strategy::{ExecutionContext, Strategy};
+use morax::config::StrategyConfig;
+use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use morax::{ExecutionContext, Strategy};
 
 #[derive(Parser)]
 #[command(about = "Development scaffold for the strategy execution framework")]
@@ -74,8 +80,8 @@ mod tests {
     use super::*;
     use layline::testing::{test_bbo, test_instrument};
     use layline::types::{Currency, Exchange, UnderlyingType};
-    use strategy::order_manager::OrderManager;
-    use strategy::position_manager::PositionManager;
+    use morax::order_manager::OrderManager;
+    use morax::position_manager::PositionManager;
 
     #[test]
     fn scaffold_records_each_topic_once_and_parses_default_arguments() {

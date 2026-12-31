@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy / redeploy / remove Phanes (the Control Center for Quant Trading Bot) on RedmiBook.
+# Deploy / redeploy / remove Phanes (the Control Center) on the control host.
 #
 #   deploy/phanes/phanes.sh install      build and (re)deploy; keeps existing keys and config
 #   deploy/phanes/phanes.sh uninstall    remove everything phanes put on this machine
@@ -22,7 +22,7 @@ install_service() {
     install_unit
 
     local missing=() address
-    grep -q '<Osaka IP' "$CONFIG_FILE" && missing+=("Osaka's IPv4 in [clients.Osaka] of $CONFIG_FILE, and its IPv6 (or delete that optional line)")
+    grep -q '<trading host IP' "$CONFIG_FILE" && missing+=("the client's IPv4/IPv6 in [clients.*] of $CONFIG_FILE")
     grep -q '<base64' "$CONFIG_FILE" && missing+=("each client's client_gnosis_service_public_key / client_celestia_service_public_key in $CONFIG_FILE")
     grep -q '<API ' "$CONFIG_FILE" && missing+=("the keys in the [gnoses.<gnosis_id>] tables of $CONFIG_FILE")
     grep -q '<fill me' "$CONFIG_FILE" && missing+=("[bark] credentials in $CONFIG_FILE")

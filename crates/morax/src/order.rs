@@ -500,7 +500,7 @@ mod tests {
     use layline::testing::test_instrument;
     use layline::types::{Currency, Exchange, UnderlyingType};
 
-    // Deferred until the OrderManager exists:
+    // Not yet covered (the corresponding OrderManager integration is still pending):
     // - rejecting an exchange report for a request that is still PendingSent;
     // - attributing late acks and duplicate final reports to a completed request attempt;
     // - keeping these waiting pointers and the in-flight request records in sync;

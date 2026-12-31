@@ -1,3 +1,5 @@
+//! The provider's local HTTP server: the control API and the subscription coordinator behind it.
+
 mod coordinator;
 mod http;
 mod registry;

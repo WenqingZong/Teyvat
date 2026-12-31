@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 # Every binary of the system, production services and test tools alike, is defined here, so one
-# command builds them all: `cargo build --release --bins --examples`.
+# command builds them all: `cargo build --release --bins`.
 [package]
 name = "teyvat"
 description = "A quant trading system"
@@ -18,7 +18,7 @@ irminsul.workspace = true
 layline.workspace = true
 market_data_provider.workspace = true
 phanes.workspace = true
-strategy.workspace = true
+morax.workspace = true
 
 anyhow.workspace = true
 clap.workspace = true
@@ -71,16 +71,6 @@ path = "src/bin/market_data_provider.rs"
 name = "phanes"
 path = "src/bin/phanes.rs"
 
-# Sends one Bark push with the credentials of a phanes.toml.
-[[example]]
-name = "bark_push"
-path = "examples/bark_push.rs"
-
-# Celestia smoke test: monitors itself and reports to Phanes, as the services do.
-[[example]]
-name = "celestia"
-path = "examples/celestia.rs"
-
 [lints]
 workspace = true
 
@@ -94,8 +84,8 @@ irminsul = { path = "crates/irminsul" }
 layline = { path = "crates/layline" }
 layline-testing = { path = "crates/layline-testing" }
 market_data_provider = { path = "crates/market_data_provider" }
+morax = { path = "crates/morax" }
 phanes = { path = "crates/phanes" }
-strategy = { path = "crates/strategy" }
 
 aes = "0.9.3"
 anyhow = "1.0.104"

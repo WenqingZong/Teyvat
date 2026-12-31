@@ -118,14 +118,14 @@ mod tests {
 
     const PATH: &str = "/whoami";
     /// Arbitrary documentation addresses (RFC 5737 / RFC 3849) with no business meaning.
-    const OSAKA_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
-    const OSAKA_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    const ALPHA_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const ALPHA_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     const STRANGER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 
     #[test]
     fn ip_client_name_says_it_is_not_verified_by_key() {
-        let osaka = IpClientName(Some("Osaka".into()));
-        assert_eq!(osaka.to_string(), "Osaka (not verified by key)");
+        let alpha = IpClientName(Some("Alpha".into()));
+        assert_eq!(alpha.to_string(), "Alpha (not verified by key)");
         assert_eq!(
             IpClientName(None).to_string(),
             "none (no IP allow list in debug builds)"
@@ -139,11 +139,11 @@ mod tests {
 
     fn filtered_router() -> (Router, UnboundedReceiver<Notification>) {
         let (notification_sender, notification_receiver) = unbounded_channel();
-        let osaka = ClientConfig {
-            ipv6: Some(OSAKA_IPV6),
-            ..test_client(OSAKA_IPV4)
+        let alpha = ClientConfig {
+            ipv6: Some(ALPHA_IPV6),
+            ..test_client(ALPHA_IPV4)
         };
-        let clients = Clients::from([(ClientName::from("Osaka"), osaka)]);
+        let clients = Clients::from([(ClientName::from("Alpha"), alpha)]);
         let filter = Arc::new(ClientFilter::new(Arc::new(clients), notification_sender));
         let router = Router::new()
             .route(PATH, get(whoami))
@@ -195,9 +195,9 @@ mod tests {
     #[tokio::test]
     async fn allowed_ipv4_and_ipv6_reach_the_handler_with_their_name() {
         let (router, mut notification_receiver) = filtered_router();
-        for address in [IpAddr::V4(OSAKA_IPV4), IpAddr::V6(OSAKA_IPV6)] {
+        for address in [IpAddr::V4(ALPHA_IPV4), IpAddr::V6(ALPHA_IPV6)] {
             let response = call(&router, Some(&address.to_string())).await;
-            assert_eq!(response, (StatusCode::OK, "Osaka".to_owned()));
+            assert_eq!(response, (StatusCode::OK, "Alpha".to_owned()));
         }
         assert!(notification_receiver.try_recv().is_err());
     }

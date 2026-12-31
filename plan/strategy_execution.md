@@ -10,12 +10,6 @@
 4. **Amend。** Binance 现货需要 `order.cancelReplace`，永续需要 `order.modify`；当前接口保留但返回未实现。订单不直接改价格和数量，等交易所确认后再更新本地状态。
 5. **PositionManager 初始同步与双流竞态防护。** Binance 仓位回报流连接时和重连后都没有初始快照，仓位不变时也不周期推送；启动和重连需主动查询快照，并确认订单成交回报早于账户仓位回报到达时的净敞口口径。
 
-## 线程和连接边界（已实现）
-
-- 热核心 1（`poller` 主线程，无 Tokio）：运行 `Strategy`、`OrderManager` 和 `PositionManager`，忙轮询共享内存行情 ring 与 SPSC 事件队列，稳态零系统调用。
-- 热核心 2（`execution` 线程，`current_thread` runtime）：统一通过 `layline::websocket` 持有各 `(Exchange, UnderlyingType)` 的下单连接与私有流，绑核时忙轮询 SPSC 命令队列与 socket，未绑核时按需唤醒。
-- 慢速后台（`non-hot-path` housekeeping runtime）：承担 DNS 解析、Phanes Gnosis 取密钥、HTTP `listenKey` 创建/续期、行情订阅租约、控制 API、进程监控和 Celestia 上报。
-
 ## Binance 的已知约束
 
 - 下单 WS API：现货 `order.place` / `order.cancel`，永续 `order.place` / `order.cancel`；现货改价用 `order.cancelReplace`，永续用 `order.modify`。

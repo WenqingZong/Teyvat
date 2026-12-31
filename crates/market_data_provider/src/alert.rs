@@ -1,3 +1,5 @@
+//! Alerts for repeated venue or connection failures.
+
 use std::convert::Infallible;
 use std::future::Future;
 use std::panic::panic_any;

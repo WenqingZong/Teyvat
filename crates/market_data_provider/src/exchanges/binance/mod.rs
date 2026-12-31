@@ -1433,6 +1433,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use strum::IntoEnumIterator;
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -1480,6 +1481,8 @@ mod tests {
     struct MockDepthSnapshots {
         responses: Arc<Mutex<VecDeque<Result<OrderBookSnapshot>>>>,
         requested: Arc<Mutex<Vec<Instrument>>>,
+        /// Holds the next fetched snapshot until the test releases it.
+        gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     }
 
     impl MockDepthSnapshots {
@@ -1495,6 +1498,16 @@ mod tests {
                 .lock()
                 .expect("the mock request list is not poisoned")
                 .clone()
+        }
+
+        /// Makes the next snapshot wait until the returned sender is used.
+        fn hold_next(&self) -> oneshot::Sender<()> {
+            let (sender, receiver) = oneshot::channel();
+            *self
+                .gate
+                .lock()
+                .expect("the mock snapshot gate is not poisoned") = Some(receiver);
+            sender
         }
     }
 
@@ -1513,7 +1526,17 @@ mod tests {
                 .expect("the mock snapshot queue is not poisoned")
                 .pop_front()
                 .unwrap_or_else(|| Err(anyhow!("no mock snapshot")));
-            async move { snapshot_result }
+            let gate_option = self
+                .gate
+                .lock()
+                .expect("the mock snapshot gate is not poisoned")
+                .take();
+            async move {
+                if let Some(gate) = gate_option {
+                    let _ = gate.await;
+                }
+                snapshot_result
+            }
         }
     }
 
@@ -2059,6 +2082,7 @@ mod tests {
         let mut drifted = depth_snapshot(4);
         drifted.asks[0].price = fixed("102");
         fixture.snapshots.push(Ok(drifted));
+        let release_snapshot = fixture.snapshots.hold_next();
         fixture
             .connector
             .spot_books
@@ -2066,7 +2090,18 @@ mod tests {
             .expect("spot book exists")
             .next_reconcile_at = Instant::now();
         fixture.connector.arm_housekeeping_timer();
+        // Let the timer start reconciliation while the snapshot is held, so the next diff is
+        // buffered for reconciliation before the snapshot arrives.
+        assert!(fixture.run_for(Duration::from_millis(1)).await.is_empty());
+        assert_eq!(
+            Some(spot_order_book().instrument),
+            fixture.connector.reconciling_instrument
+        );
         spot.send(depth_diff(4, 4));
+        fixture.run_for(Duration::from_millis(1)).await;
+        release_snapshot
+            .send(())
+            .expect("the reconciliation task waits for the snapshot gate");
         let healed = fixture.run_for(Duration::from_millis(50)).await;
         assert!(
             healed

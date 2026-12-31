@@ -1,3 +1,9 @@
+//! Development strategy that places and cancels random orders on the demo environment.
+//!
+//! It demonstrates the strategy framework's order entry path and is intended for verification
+//! against a demo account, not for live trading. Exchange responses are currently logged rather
+//! than parsed.
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -13,11 +19,11 @@ use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::logging::init_tracing;
 use layline::time::get_current_timestamp_nanoseconds;
 use layline::types::{Exchange, Instrument, InstrumentRule, MarketData, Side, UnderlyingType};
-use strategy::config::StrategyConfig;
-use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
-use strategy::order::{ClientOrderId, DesiredState, Order, OrderStatus, OrderType};
-use strategy::order_manager::OrderManager;
-use strategy::{ExecutionContext, Strategy};
+use morax::config::StrategyConfig;
+use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use morax::order::{ClientOrderId, DesiredState, Order, OrderStatus, OrderType};
+use morax::order_manager::OrderManager;
+use morax::{ExecutionContext, Strategy};
 
 const OPERATION_INTERVAL_NANOSECONDS: u64 = 2_000_000_000;
 const MAX_ORDER_NOTIONAL_SIZE: Decimal = dec!(10);
@@ -283,10 +289,10 @@ mod tests {
     use super::*;
     use layline::testing::{MockClock, test_bbo, test_instrument, test_trade};
     use layline::types::{Currency, InstrumentRules};
-    use strategy::poller_hot_core::{MarketDataSource, TradingCore};
-    use strategy::position_manager::PositionManager;
-    use strategy::protocol::{ExecutionEvent, VenueMarketKey};
-    use strategy::spsc::spsc_channel;
+    use morax::poller_hot_core::{MarketDataSource, TradingCore};
+    use morax::position_manager::PositionManager;
+    use morax::protocol::{ExecutionEvent, VenueMarketKey};
+    use morax::spsc::spsc_channel;
 
     fn rule() -> InstrumentRule {
         InstrumentRule {

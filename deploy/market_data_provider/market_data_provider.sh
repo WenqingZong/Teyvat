@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy / redeploy / remove the Market Data Provider on the trading host (Osaka).
+# Deploy / redeploy / remove the Market Data Provider on a trading host.
 #
 #   deploy/market_data_provider/market_data_provider.sh install      build and (re)deploy; keeps the existing keys and config
 #   deploy/market_data_provider/market_data_provider.sh uninstall    remove everything the provider put on this machine

@@ -1,3 +1,9 @@
+//! Records completed K lines and order books after each K-line close into ClickHouse.
+//!
+//! It is a read-only market data consumer: it subscribes to `K_LINE` and `ORDER_BOOK` topics on
+//! the provider, reads them from shared memory, and writes the selected rows to ClickHouse. It
+//! does not hold trading credentials or open private exchange connections.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::take;
 use std::num::NonZeroU64;
@@ -24,10 +30,10 @@ use layline::types::{
     FIXED_DECIMAL_SCALE_EXPONENT, FixedDecimal, Instrument, Kline, MarketData, MarketDataType,
     OrderBook,
 };
-use strategy::MarketDataConsumer;
-use strategy::config::StrategyConfig;
-use strategy::kline_history::{KlineHistories, KlineHistoryClient};
-use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use morax::MarketDataConsumer;
+use morax::config::StrategyConfig;
+use morax::kline_history::{KlineHistories, KlineHistoryClient};
+use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 
 /// Every completed live k line opens an order book window of this many seconds after its close.
 const ORDER_BOOK_WINDOW_NANOSECONDS: u64 = 10 * NANOSECONDS_PER_SECOND;

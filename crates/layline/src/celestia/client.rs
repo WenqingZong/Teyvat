@@ -878,8 +878,8 @@ mod tests {
     fn builds_celestia_url() {
         let cases = [
             (
-                "https://phanes.wenqing.dev/",
-                "wss://phanes.wenqing.dev/celestia",
+                "https://phanes.example.com/",
+                "wss://phanes.example.com/celestia",
             ),
             ("http://127.0.0.1:8888", "ws://127.0.0.1:8888/celestia"),
             ("ws://127.0.0.1:8888", "ws://127.0.0.1:8888/celestia"),

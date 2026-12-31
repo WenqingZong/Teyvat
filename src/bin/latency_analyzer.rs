@@ -1,3 +1,11 @@
+//! Read-only market data consumer that measures the latency of every stage from the exchange's
+//! network receive to the strategy callback.
+//!
+//! It reads the provider's shared-memory rings, records per-ring histograms and closes a window
+//! every `celestia_report_interval_seconds`. Release builds report each window's percentiles to
+//! Phanes; debug builds print them locally and can also sample market data to stdout. The
+//! configuration is a `strategy.toml`.
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -16,9 +24,9 @@ use crate::latency_bench::LatencyBench;
 use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
 use layline::logging::init_tracing;
 use layline::types::{MarketData, Topic};
-use strategy::MarketDataConsumer;
-use strategy::config::StrategyConfig;
-use strategy::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
+use morax::MarketDataConsumer;
+use morax::config::StrategyConfig;
+use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 
 /// How many market data snapshots may wait for the printer; a burst beyond that is dropped and
 /// counted, so a slow printer can never slow the polling thread.
@@ -444,7 +452,7 @@ mod latency_bench {
     /// One nanosecond, because provider latencies are often below a microsecond and rounding them up to
     /// one would distort the percentiles the report exists to show.
     const HISTOGRAM_LOWEST_DISCERNIBLE_NANOSECONDS: u64 = 1;
-    /// Ten seconds, comfortably above the worst sample seen on either host (1.09 s on oversold Osaka).
+    /// Ten seconds, comfortably above the worst sample observed (over a second on a heavily oversubscribed VM).
     /// A bounded histogram never resizes, so its count array keeps its size no matter what arrives: a
     /// stalled host cannot make the bench allocate more than that. Samples above the bound are clamped,
     /// so a reported max of exactly 10.00 s means "at least 10 s".

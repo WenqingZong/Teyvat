@@ -277,14 +277,14 @@ mod tests {
     #[test]
     fn denied_message_contains_all_fields() {
         let message = Notification::Denied {
-            client: "osaka".into(),
+            client: "alpha".into(),
             gnosis_id: Some(GnosisId::BinanceDemo),
             reason: "gnosis not allowed".into(),
         }
         .to_bark_message();
         assert_eq!(message.title, "神之心请求被驳回");
         assert_eq!(message.sound, ALARM_SOUND);
-        assert!(message.body.contains("osaka"));
+        assert!(message.body.contains("alpha"));
         assert!(message.body.contains("binance_demo"));
         assert!(message.body.contains("gnosis not allowed"));
     }
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn denied_message_without_gnosis_id() {
         let message = Notification::Denied {
-            client: "osaka".into(),
+            client: "alpha".into(),
             gnosis_id: None,
             reason: "malformed request".into(),
         }
@@ -303,13 +303,13 @@ mod tests {
     #[test]
     fn granted_message_contains_client_and_gnosis() {
         let message = Notification::Granted {
-            client: "osaka".into(),
+            client: "alpha".into(),
             gnosis_id: GnosisId::BinanceDemo,
         }
         .to_bark_message();
         assert_eq!(message.title, "神之心已发放");
         assert_eq!(message.group, GROUP);
-        assert!(message.body.contains("osaka"));
+        assert!(message.body.contains("alpha"));
         assert!(message.body.contains("binance_demo"));
     }
 
@@ -319,14 +319,14 @@ mod tests {
         let message = Notification::Unauthenticated {
             service: Service::Celestia,
             reason: "noise: decrypt error".into(),
-            ip_client_name_option: Some("osaka".into()),
+            ip_client_name_option: Some("alpha".into()),
             request: request.clone(),
             suppressed: SUPPRESSED,
         }
         .to_bark_message();
         assert!(message.body.contains(&request.summarize()));
         assert!(message.body.contains("原因: noise: decrypt error"));
-        assert!(message.body.contains("osaka (仅凭 IP，未经密钥验证)"));
+        assert!(message.body.contains("alpha (仅凭 IP，未经密钥验证)"));
         assert!(message.body.contains(Service::Celestia.chinese_name()));
         assert!(message.body.contains(&SUPPRESSED.to_string()));
     }
@@ -374,13 +374,13 @@ mod tests {
     fn celestia_connected_message_names_client_and_process() {
         let message = Notification::CelestiaConnected {
             reporter: Reporter {
-                client: "Osaka".into(),
+                client: "Alpha".into(),
                 process_name: "market_data_provider".to_owned(),
             },
         }
         .to_bark_message();
         assert_eq!(message.title, "已连接至天空岛");
-        assert_eq!(message.body, "魔神: Osaka\n服务: market_data_provider");
+        assert_eq!(message.body, "魔神: Alpha\n服务: market_data_provider");
         assert_eq!(message.sound, DEFAULT_SOUND);
         assert_eq!(message.group, GROUP);
     }
@@ -389,7 +389,7 @@ mod tests {
     fn celestia_disconnected_message_names_client_process_and_reason() {
         let message = Notification::CelestiaDisconnected {
             reporter: Reporter {
-                client: "Osaka".into(),
+                client: "Alpha".into(),
                 process_name: "market_data_provider".to_owned(),
             },
             reason: "no message within 90s".to_owned(),
@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(message.title, "天空岛监控丢失");
         assert_eq!(
             message.body,
-            "魔神: Osaka\n服务: market_data_provider\n原因: no message within 90s"
+            "魔神: Alpha\n服务: market_data_provider\n原因: no message within 90s"
         );
         assert_eq!(message.sound, DEFAULT_SOUND);
         assert_eq!(message.group, GROUP);
@@ -408,7 +408,7 @@ mod tests {
     fn celestia_closed_message_names_client_process_and_reason() {
         let message = Notification::CelestiaClosed {
             reporter: Reporter {
-                client: "Osaka".into(),
+                client: "Alpha".into(),
                 process_name: "market_data_provider".to_owned(),
             },
             reason: "SIGINT".to_owned(),
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(message.title, "魔神断绝了与天空岛的连接");
         assert_eq!(
             message.body,
-            "魔神: Osaka\n服务: market_data_provider\n原因: SIGINT"
+            "魔神: Alpha\n服务: market_data_provider\n原因: SIGINT"
         );
     }
 
@@ -425,7 +425,7 @@ mod tests {
     fn celestia_reconnected_message_names_client_process_and_silence() {
         let message = Notification::CelestiaReconnected {
             reporter: Reporter {
-                client: "Osaka".into(),
+                client: "Alpha".into(),
                 process_name: "market_data_provider".to_owned(),
             },
             silence: Duration::from_secs(42),
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(message.title, "已重新连接至天空岛");
         assert_eq!(
             message.body,
-            "魔神: Osaka\n服务: market_data_provider\n旧连接最后一条消息: 42 秒前"
+            "魔神: Alpha\n服务: market_data_provider\n旧连接最后一条消息: 42 秒前"
         );
     }
 

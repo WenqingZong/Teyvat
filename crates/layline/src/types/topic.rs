@@ -7,7 +7,9 @@ use crate::types::{Instrument, MarketDataType, RingKey};
 /// Unit of subscription and deduplication; a strategy's topics of one `RingKey` share a ring.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Topic {
+    /// The subscribed instrument.
     pub instrument: Instrument,
+    /// The subscribed market data type.
     pub market_data_type: MarketDataType,
 }
 
