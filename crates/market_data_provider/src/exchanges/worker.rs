@@ -172,7 +172,7 @@ struct ExchangeWorker<Connector> {
     /// NOTE: One global ring is shared by every instrument of its `(Exchange, UnderlyingType,
     /// MarketDataType)`: a burst in one instrument consumes the shared 8 MiB capacity, and an
     /// overrun skips unrelated instruments for every reader. Per-instrument rings or larger rings
-    /// are an option if benchmarks show this matters; not changed here.
+    /// are an option if measurements show this matters; not changed here.
     writers: [Option<MarketDataWriter>; RING_SLOT_COUNT],
 }
 

@@ -6,7 +6,7 @@
 
 ## 代码分布
 
-- **本 crate**：`server`（HTTP、coordinator、registry、`run`/`serve`）、`exchanges`（connector、worker、router、`websocket`，以及 Binance 专属的 `binance/instrument_rules`）、`gnosis_client`（API Key 客户端）、`alert`、`config`、`exit_reason`、`utils`（`Clock` 重导出、`to_pretty_json`）。只有根目录的二进制、集成测试和 benches 使用它；策略从不依赖它。
+- **本 crate**：`server`（HTTP、coordinator、registry、`run`/`serve`）、`exchanges`（connector、worker、router、`websocket`，以及 Binance 专属的 `binance/instrument_rules`）、`gnosis_client`（API Key 客户端）、`alert`、`config`、`exit_reason`、`utils`（`Clock` 重导出、`to_pretty_json`）。只有根目录的二进制和集成测试使用它；策略从不依赖它。
 - **layline** 存放和策略之间的契约：`layline::types`、`layline::shared_memory`（`MarketDataReader`、`MarketDataWriter`、ring 格式）和 `layline::provider_api`（HTTP 契约），以及和 Phanes 共用的 Gnosis 协议、Bark、密钥文件、日志。
 - **单位**：交易所时间戳的单位换算在 `layline::time`。
 
@@ -76,16 +76,12 @@ Binance 的永续 `@markPrice@1s` 一条事件同时带 `p`（mark price）和 `
 - **读取与合并**：所有 ring 的 reader 都从当前生产者位置开始读；`/subscribe` 不再重置 K 线 ring。需要历史 K 线的策略先 `/subscribe` 让实时流运行，打开 reader 后再在后台调用 `/k_line_history`，主循环继续 poll ring；历史到达后按 `open_time_nanoseconds` 和已收到的实时 K 线合并去重。这样关闭的 K 线要么在历史 REST 应答里，要么在 reader 的实时流里，不会在两者之间漏掉。历史条目不打开实时 orderbook 窗口，也不进入延迟统计。策略侧共用 `KlineHistoryClient`（`crates/morax`），它按小批量 instrument 发请求，失败按指数退避重试（4xx 不重试），结果交给各策略自己的合并逻辑。
 - **`/subscribe` 与 `/resubscribe`**：`/subscribe` 只安装 topic、打开实时流并续租，不拉历史、不重置 K 线 ring；`/resubscribe` 语义不变，只续租和替换集合，不拉历史、不重置 ring。provider 重启后策略继续用原来的映射和位置读，需要历史时由策略自己重新调用 `/k_line_history`。
 
-## 运行与基准测试
+## 运行与测试
 
 ```bash
 cargo run --bin market_data_provider -- --config market_data_provider.toml   # 复制 deploy/market_data_provider/market_data_provider.example.toml，chmod 600
 cargo test -p market_data_provider            # 单元测试 + tests/subscription.rs 端到端测试
-cargo bench -p market_data_provider                                     # criterion 延迟基准
-cargo bench -p market_data_provider -- --save-baseline before           # 之后用 --baseline before 对比
-cargo test -p market_data_provider --bench latency                      # 每个 bench 只跑一次，做冒烟测试
 ```
 
 启动 `market_data_provider --config <文件>`（默认 `market_data_provider.toml`）后，它创建 `/dev/shm/market_data_provider/`（`DEFAULT_ROOT_DIRECTORY`；非 Linux 的本地开发机没有 tmpfs，这个常量指向仓库内被 git 忽略的 `tmp/market_data_provider/`，生产永远是 Linux），在配置的 `127.0.0.1:<port>` 上提供 HTTP；策略在自己的 `strategy.toml` 里写 `provider_address`。地址被占用或配置无效时拒绝启动。在有策略订阅之前，不会启动任何交易所 worker。`curl localhost:6666/subscribed` 列出行情服务当前发布的 topic。
 
-`crates/market_data_provider/benches/latency.rs`（criterion）自底向上测量数据路径：`publish`（`MarketDataWriter::publish` 写入 `/dev/shm` 里的 ring）、`poll_fan_out`（`MarketDataReader::poll` 读 1/8/64 个 topic，分别落在 1/4/4 个 ring 上，空闲和其中一个活跃两种情况）、`cross_thread_latency`（两个线程之间单向写到读的延迟，ping-pong 方式避免排队，按 `LatencyMetric` 的口径测量）。不对交易所 worker 做基准，因为合成行情每 10 ms 才一条。WSL2 上不绑核得到的数字只用于版本之间对比，不代表生产环境的绝对延迟；criterion 报告的是均值，不是尾部分位数。

@@ -12,7 +12,7 @@
 
 - `crates/layline/src/time.rs`：给毫秒、微秒、纳秒各自独立的时间戳类型，让类型系统拒绝混用单位；在此之前，裸整数时间戳在名字里带单位。
 - `crates/market_data_provider/src/exchanges/mod.rs`：`ExchangeConnector::next_event` 的接口形状是临时的（同时还有 `try_next_event`），需要详细讨论。
-- `crates/layline/src/types/market_data.rs`：`OrderBook` 变体让 `MarketData` 明显大于 BBO/trade 的 move。当前按“先正确、后优化”保留内联、不加堆分配；以后用 latency bench 决定是否装箱或拆分传输。
+- `crates/layline/src/types/market_data.rs`：`OrderBook` 变体让 `MarketData` 明显大于 BBO/trade 的 move。当前按“先正确、后优化”保留内联、不加堆分配；以后用性能测量决定是否装箱或拆分传输。
 
 ## 代码里的 TODO / FIXME
 

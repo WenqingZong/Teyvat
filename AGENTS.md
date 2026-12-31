@@ -79,7 +79,6 @@ cargo test -p <crate> <name> -- --nocapture   # one test
 cargo shear                                   # unused and misplaced dependencies; CI fails if any
 cargo test --workspace --test module_dependencies --test import_groups --test format_strings
 cargo llvm-cov --workspace --summary-only     # line coverage; CI requires 90%
-cargo bench -p market_data_provider           # criterion latency benches
 deploy/phanes/phanes.sh install               # deploy; see deploy/README.md
 ```
 

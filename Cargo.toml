@@ -95,7 +95,6 @@ clickhouse = "0.15.3"
 core_affinity = "0.8.3"
 chrono = "0.4.42"
 clap = { version = "4.6.7", features = ["derive"] }
-criterion = { version = "0.8.2", features = ["html_reports"] }
 futures = "0.3.32"
 hex = "0.4.3"
 hdrhistogram = "7.5.4"
