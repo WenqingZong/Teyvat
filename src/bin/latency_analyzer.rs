@@ -498,6 +498,27 @@ mod latency_bench {
     }
 
     impl LatencySamples {
+        /// Clears every histogram in place so a finished window's samples can be reused without
+        /// allocating eight new histograms on the polling thread.
+        fn reset(&mut self) {
+            self.provider_nanoseconds.reset();
+            self.provider_wait_nanoseconds.reset();
+            self.provider_decode_nanoseconds.reset();
+            self.provider_parse_nanoseconds.reset();
+            self.provider_queue_nanoseconds.reset();
+            self.transport_nanoseconds.reset();
+            self.strategy_parse_nanoseconds.reset();
+            self.internal_nanoseconds.reset();
+            if let Some(network_latency_nanoseconds) = &mut self.network_latency_nanoseconds {
+                network_latency_nanoseconds.negative_count = 0;
+                network_latency_nanoseconds.positive_nanoseconds.reset();
+            }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.provider_nanoseconds.is_empty()
+        }
+
         fn record(
             &mut self,
             provider: ProviderLatencies,
@@ -598,6 +619,7 @@ mod latency_bench {
     pub struct LatencyBench {
         window_start_nanoseconds: NonZeroU64,
         samples: HashMap<RingKey, LatencySamples>,
+        recycled_samples: UnboundedReceiver<HashMap<RingKey, LatencySamples>>,
         steal: StealTime,
         records: UnboundedSender<Record>,
         flush_requested: Arc<AtomicBool>,
@@ -615,7 +637,12 @@ mod latency_bench {
                 "the latency report interval must be greater than zero"
             );
             let (records, receiver) = unbounded_channel();
-            runtime.spawn(run_reporter(receiver, sample_sender_option));
+            let (recycled_sender, recycled_samples) = unbounded_channel();
+            runtime.spawn(run_reporter(
+                receiver,
+                recycled_sender,
+                sample_sender_option,
+            ));
             let flush_requested = Arc::new(AtomicBool::new(false));
             let window_timer = runtime.spawn(run_window_timer(
                 report_interval,
@@ -624,6 +651,7 @@ mod latency_bench {
             Self {
                 window_start_nanoseconds: get_current_timestamp_nanoseconds(),
                 samples: HashMap::new(),
+                recycled_samples,
                 steal: StealTime::new(),
                 records,
                 flush_requested,
@@ -656,6 +684,12 @@ mod latency_bench {
             };
             if self.records.send(record).is_err() {
                 warn!("the latency reporter stopped; the window was dropped");
+            }
+            // The reporter clears completed histograms and hands the map back. Reuse it in the
+            // next window instead of allocating eight new histograms on the polling thread for
+            // every ring that receives its first message after the window boundary.
+            while let Ok(samples) = self.recycled_samples.try_recv() {
+                self.samples = samples;
             }
         }
 
@@ -730,6 +764,7 @@ mod latency_bench {
             Self {
                 window_start_nanoseconds: get_current_timestamp_nanoseconds(),
                 samples: HashMap::new(),
+                recycled_samples: unbounded_channel().1,
                 steal: StealTime::new(),
                 records,
                 flush_requested: Arc::new(AtomicBool::new(false)),
@@ -770,10 +805,16 @@ mod latency_bench {
 
     async fn run_reporter(
         mut records: UnboundedReceiver<Record>,
+        recycled_sender: UnboundedSender<HashMap<RingKey, LatencySamples>>,
         sample_sender_option: Option<Sender<Sample>>,
     ) {
         while let Some(record) = records.recv().await {
-            let report = build_report(record);
+            let report = build_report(&record);
+            let mut samples = record.samples;
+            for samples in samples.values_mut() {
+                samples.reset();
+            }
+            let _ = recycled_sender.send(samples);
             for line in report.format_lines() {
                 info!("{line}");
             }
@@ -785,15 +826,11 @@ mod latency_bench {
         }
     }
 
-    fn build_report(record: Record) -> LatencyReport {
-        let Record {
-            window_start_nanoseconds,
-            window_end_nanoseconds,
-            steal_percent,
-            samples,
-        } = record;
-        let latencies = samples
-            .into_iter()
+    fn build_report(record: &Record) -> LatencyReport {
+        let latencies = record
+            .samples
+            .iter()
+            .filter(|(_, samples)| !samples.is_empty())
             .map(|(ring_key, samples)| {
                 let sample_count = samples.provider_nanoseconds.len();
                 let negative_network_sample_count = samples
@@ -805,7 +842,7 @@ mod latency_bench {
                     .as_ref()
                     .and_then(NetworkLatencySamples::percentiles);
                 (
-                    ring_key,
+                    *ring_key,
                     LatencyPercentiles {
                         sample_count,
                         provider: latency_percentiles(&samples.provider_nanoseconds),
@@ -823,9 +860,9 @@ mod latency_bench {
             })
             .collect();
         LatencyReport::new(
-            window_start_nanoseconds,
-            window_end_nanoseconds,
-            steal_percent,
+            record.window_start_nanoseconds,
+            record.window_end_nanoseconds,
+            record.steal_percent,
             latencies,
         )
     }
@@ -954,7 +991,7 @@ mod latency_bench {
         ) -> LatencyReport {
             bench.close_window();
             let record = receiver.try_recv().expect("a record is expected");
-            build_report(record)
+            build_report(&record)
         }
 
         #[test]

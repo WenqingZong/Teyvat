@@ -2,4 +2,6 @@
 
 mod endpoint_set;
 
-pub(super) use endpoint_set::{EndpointId, EndpointSet, EndpointState, TopicsByKey};
+#[cfg(test)]
+pub(super) use endpoint_set::EndpointState;
+pub(super) use endpoint_set::{EndpointId, EndpointSet, TopicsByKey};

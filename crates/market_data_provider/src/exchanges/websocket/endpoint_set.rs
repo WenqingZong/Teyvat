@@ -1,8 +1,5 @@
-//! Venue-neutral state for a connector that owns one or more sharded WebSocket connections per
-//! endpoint.
-//!
-//! Each endpoint starts with a single shard (zero-overhead common path) and automatically opens
-//! additional shards when a connection reaches the venue's per-connection stream limit.
+//! Venue-neutral state for a connector's WebSocket connection per endpoint: the topics it feeds,
+//! its restore schedule, and its outbound request pacing timestamp.
 
 use std::array::from_fn;
 use std::collections::HashMap;
@@ -32,7 +29,11 @@ pub(crate) struct EndpointState<Client> {
     pub(crate) topics_by_key: TopicsByKey,
     /// Set while the venue may lack some of `topics_by_key`: after a lost connection or failed request.
     pub(crate) restore_plan: Option<RestorePlan>,
-    /// When the last outbound control frame was sent on this shard, for per-connection pacing.
+    /// True while an async TCP/TLS/WS reconnect is running for this endpoint.
+    pub(crate) restoring: bool,
+    /// In-flight non-blocking `SUBSCRIBE` sent after a reconnect: `(request_id, deadline)`.
+    pub(crate) pending_restore_request: Option<(u64, Instant)>,
+    /// When the last outbound control frame was sent on this connection, for pacing.
     pub(crate) last_request_sent_at: Option<Instant>,
 }
 
@@ -42,12 +43,11 @@ pub(crate) struct RestorePlan {
     pub(crate) consecutive_failures: u32,
 }
 
-/// One or more sharded websocket connections per endpoint, with each shard's topics, restore
-/// schedule, and outbound request pacing timestamp.
+/// One websocket connection per endpoint, with its topics, restore schedule, and outbound request
+/// pacing timestamp.
 pub(crate) struct EndpointSet<const COUNT: usize, Endpoint: EndpointId, Client> {
-    endpoints: [Vec<EndpointState<Client>>; COUNT],
+    endpoints: [EndpointState<Client>; COUNT],
     create_websocket: Box<dyn FnMut(Endpoint) -> Client>,
-    heartbeat: Heartbeat,
     _endpoint: PhantomData<Endpoint>,
 }
 
@@ -60,83 +60,59 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     ) -> Self {
         let endpoints = from_fn(|index| {
             let endpoint = Endpoint::from_index(index);
-            vec![Self::new_shard(create_websocket(endpoint), heartbeat)]
+            Self::new_state(create_websocket(endpoint), heartbeat)
         });
         Self {
             endpoints,
             create_websocket: Box::new(create_websocket),
-            heartbeat,
             _endpoint: PhantomData,
         }
     }
 
-    fn new_shard(client: Client, heartbeat: Heartbeat) -> EndpointState<Client> {
+    fn new_state(client: Client, heartbeat: Heartbeat) -> EndpointState<Client> {
         EndpointState {
             connection: WebSocketConnection::new(client, heartbeat),
             topics_by_key: HashMap::new(),
             restore_plan: None,
+            restoring: false,
+            pending_restore_request: None,
             last_request_sent_at: None,
         }
     }
 
-    pub(crate) fn any_sharded(&self) -> bool {
-        self.endpoints.iter().any(|shards| shards.len() > 1)
-    }
-
-    /// Disjoint mutable borrows of shard 0 of every endpoint when `!self.any_sharded()`, allowing
-    /// a fixed zero-allocation `select!` in the common single-shard hot path.
-    pub(crate) fn primary_states_mut(&mut self) -> [&mut EndpointState<Client>; COUNT] {
-        self.endpoints.each_mut().map(|shards| &mut shards[0])
-    }
-
-    pub(crate) fn all_shards_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (Endpoint, usize, &mut EndpointState<Client>)> {
-        self.endpoints
-            .iter_mut()
-            .enumerate()
-            .flat_map(|(endpoint_index, shards)| {
-                let endpoint = Endpoint::from_index(endpoint_index);
-                shards
-                    .iter_mut()
-                    .enumerate()
-                    .map(move |(shard_index, state)| (endpoint, shard_index, state))
-            })
-    }
-
-    pub(crate) fn shards(&self, endpoint: Endpoint) -> &[EndpointState<Client>] {
-        &self.endpoints[endpoint.index()]
-    }
-
-    pub(crate) fn shard(&self, endpoint: Endpoint, shard_index: usize) -> &EndpointState<Client> {
-        &self.endpoints[endpoint.index()][shard_index]
-    }
-
-    pub(crate) fn shard_mut(
-        &mut self,
-        endpoint: Endpoint,
-        shard_index: usize,
-    ) -> &mut EndpointState<Client> {
-        &mut self.endpoints[endpoint.index()][shard_index]
-    }
-
-    pub(crate) fn topics_for_key(&self, endpoint: Endpoint, key: &str) -> Option<&[Topic]> {
-        self.endpoints[endpoint.index()]
-            .iter()
-            .find_map(|shard| shard.topics_by_key.get(key).map(Vec::as_slice))
+    pub(crate) fn new_client(&mut self, endpoint: Endpoint) -> Client {
+        (self.create_websocket)(endpoint)
     }
 
     #[cfg(test)]
     pub(crate) fn is_connected(&self, endpoint: Endpoint) -> bool {
+        self.state(endpoint).connection.is_connected()
+    }
+
+    pub(crate) fn state(&self, endpoint: Endpoint) -> &EndpointState<Client> {
+        &self.endpoints[endpoint.index()]
+    }
+
+    pub(crate) fn state_mut(&mut self, endpoint: Endpoint) -> &mut EndpointState<Client> {
+        &mut self.endpoints[endpoint.index()]
+    }
+
+    pub(crate) fn states_mut(&mut self) -> &mut [EndpointState<Client>; COUNT] {
+        &mut self.endpoints
+    }
+
+    #[inline]
+    pub(crate) fn topics_for_key(&self, endpoint: Endpoint, key: &str) -> Option<&[Topic]> {
         self.endpoints[endpoint.index()]
-            .iter()
-            .any(|shard| shard.connection.is_connected())
+            .topics_by_key
+            .get(key)
+            .map(Vec::as_slice)
     }
 
     pub(crate) fn next_restore_at(&self) -> Option<Instant> {
         self.endpoints
             .iter()
-            .flat_map(|shards| shards.iter())
+            .filter(|state| !state.restoring && state.pending_restore_request.is_none())
             .filter_map(|state| {
                 state
                     .restore_plan
@@ -145,53 +121,55 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
             .min()
     }
 
-    pub(crate) fn due_shards(&self, now: Instant) -> Vec<(Endpoint, usize)> {
+    pub(crate) fn next_restore_timeout(&self) -> Option<Instant> {
         self.endpoints
             .iter()
-            .enumerate()
-            .flat_map(|(endpoint_index, shards)| {
-                let endpoint = Endpoint::from_index(endpoint_index);
-                shards
-                    .iter()
-                    .enumerate()
-                    .filter(move |(_, state)| {
-                        state
-                            .restore_plan
-                            .is_some_and(|restore_plan| restore_plan.scheduled_at <= now)
-                    })
-                    .map(move |(shard_index, _)| (endpoint, shard_index))
-            })
-            .collect()
+            .filter_map(|state| state.pending_restore_request.map(|(_, deadline)| deadline))
+            .min()
     }
 
-    /// Records topics by venue key across shards, opening new shards whenever existing ones reach
-    /// `max_streams_per_connection`. Returns `(shard_index, added_keys)` for each shard that
-    /// received new keys.
+    pub(crate) fn expired_restore_requests(&self, now: Instant) -> Vec<Endpoint> {
+        let mut endpoints = Vec::new();
+        for (endpoint_index, state) in self.endpoints.iter().enumerate() {
+            if state
+                .pending_restore_request
+                .is_some_and(|(_, deadline)| deadline <= now)
+            {
+                endpoints.push(Endpoint::from_index(endpoint_index));
+            }
+        }
+        endpoints
+    }
+
+    pub(crate) fn due_endpoints(&self, now: Instant) -> Vec<Endpoint> {
+        let mut endpoints = Vec::new();
+        for (endpoint_index, state) in self.endpoints.iter().enumerate() {
+            if !state.restoring
+                && state.pending_restore_request.is_none()
+                && state
+                    .restore_plan
+                    .is_some_and(|restore_plan| restore_plan.scheduled_at <= now)
+            {
+                endpoints.push(Endpoint::from_index(endpoint_index));
+            }
+        }
+        endpoints
+    }
+
+    /// Records topics by venue key and returns the sorted keys this connection had not seen yet.
     pub(crate) fn record_topics(
         &mut self,
         endpoint: Endpoint,
         topics_by_key: &TopicsByKey,
-        max_streams_per_connection: usize,
-    ) -> Vec<(usize, Vec<String>)> {
-        assert!(
-            max_streams_per_connection > 0,
-            "max_streams_per_connection must be positive"
-        );
-        let shards = &mut self.endpoints[endpoint.index()];
-        let mut added_by_shard: HashMap<usize, Vec<String>> = HashMap::new();
+    ) -> Vec<String> {
+        let state = self.state_mut(endpoint);
+        let mut added_keys = Vec::new();
         let mut ordered_keys: Vec<&String> = topics_by_key.keys().collect();
         ordered_keys.sort();
 
         for key in ordered_keys {
             let topics = &topics_by_key[key];
-            if let Some(existing_shard) = shards
-                .iter_mut()
-                .find(|shard| shard.topics_by_key.contains_key(key))
-            {
-                let recorded = existing_shard
-                    .topics_by_key
-                    .get_mut(key)
-                    .expect("key exists");
+            if let Some(recorded) = state.topics_by_key.get_mut(key) {
                 for topic in topics {
                     if !recorded.contains(topic) {
                         recorded.push(*topic);
@@ -199,78 +177,43 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
                 }
                 continue;
             }
-            let shard_index = match shards
-                .iter()
-                .position(|shard| shard.topics_by_key.len() < max_streams_per_connection)
-            {
-                Some(index) => index,
-                None => {
-                    let client = (self.create_websocket)(endpoint);
-                    shards.push(Self::new_shard(client, self.heartbeat));
-                    shards.len() - 1
-                }
-            };
-            shards[shard_index]
-                .topics_by_key
-                .insert(key.clone(), topics.clone());
-            added_by_shard
-                .entry(shard_index)
-                .or_default()
-                .push(key.clone());
+            state.topics_by_key.insert(key.clone(), topics.clone());
+            added_keys.push(key.clone());
         }
-
-        let mut changes: Vec<(usize, Vec<String>)> = added_by_shard.into_iter().collect();
-        changes.sort_by_key(|(shard_index, _)| *shard_index);
-        changes
+        added_keys
     }
 
-    /// Forgets topics from whichever shard owns each key; returns `(shard_index, emptied_keys)`.
+    /// Forgets topics by venue key; returns the sorted keys that no longer feed any topic.
     pub(crate) fn forget_topics(
         &mut self,
         endpoint: Endpoint,
         topics_by_key: &TopicsByKey,
-    ) -> Vec<(usize, Vec<String>)> {
-        let shards = &mut self.endpoints[endpoint.index()];
-        let mut removed_by_shard = Vec::new();
-        for (shard_index, state) in shards.iter_mut().enumerate() {
-            let mut emptied_keys = Vec::new();
-            for (key, topics) in topics_by_key {
-                let Some(recorded) = state.topics_by_key.get_mut(key) else {
-                    continue;
-                };
-                recorded.retain(|topic| !topics.contains(topic));
-                if recorded.is_empty() {
-                    state.topics_by_key.remove(key);
-                    emptied_keys.push(key.clone());
-                }
-            }
-            if !emptied_keys.is_empty() {
-                emptied_keys.sort();
-                removed_by_shard.push((shard_index, emptied_keys));
+    ) -> Vec<String> {
+        let state = self.state_mut(endpoint);
+        let mut emptied_keys = Vec::new();
+        for (key, topics) in topics_by_key {
+            let Some(recorded) = state.topics_by_key.get_mut(key) else {
+                continue;
+            };
+            recorded.retain(|topic| !topics.contains(topic));
+            if recorded.is_empty() {
+                state.topics_by_key.remove(key);
+                emptied_keys.push(key.clone());
             }
         }
-        removed_by_shard
+        emptied_keys.sort();
+        emptied_keys
     }
 
-    /// Drops empty disconnected trailing shards beyond shard 0 so sharded endpoints return to the
-    /// single-shard fast path after unsubscribing.
-    pub(crate) fn prune_empty_shards(&mut self, endpoint: Endpoint) {
-        let shards = &mut self.endpoints[endpoint.index()];
-        while shards.len() > 1
-            && shards.last().is_some_and(|shard| {
-                shard.topics_by_key.is_empty() && !shard.connection.is_connected()
-            })
-        {
-            shards.pop();
-        }
+    pub(crate) fn clear_restore(&mut self, endpoint: Endpoint) {
+        let state = self.state_mut(endpoint);
+        state.restore_plan = None;
+        state.restoring = false;
+        state.pending_restore_request = None;
     }
 
-    pub(crate) fn clear_restore(&mut self, endpoint: Endpoint, shard_index: usize) {
-        self.shard_mut(endpoint, shard_index).restore_plan = None;
-    }
-
-    pub(crate) fn restore_failures(&self, endpoint: Endpoint, shard_index: usize) -> u32 {
-        self.shard(endpoint, shard_index)
+    pub(crate) fn restore_failures(&self, endpoint: Endpoint) -> u32 {
+        self.state(endpoint)
             .restore_plan
             .map_or(0, |restore_plan| restore_plan.consecutive_failures)
     }
@@ -279,11 +222,10 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     pub(crate) fn schedule_restore(
         &mut self,
         endpoint: Endpoint,
-        shard_index: usize,
         initial: Duration,
         maximum: Duration,
     ) -> u32 {
-        let state = self.shard_mut(endpoint, shard_index);
+        let state = self.state_mut(endpoint);
         let consecutive_failures = state
             .restore_plan
             .map_or(0, |restore_plan| restore_plan.consecutive_failures)
@@ -301,8 +243,8 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     }
 
     /// Schedules an immediate restore without counting a failure.
-    pub(crate) fn schedule_immediate_restore(&mut self, endpoint: Endpoint, shard_index: usize) {
-        let state = self.shard_mut(endpoint, shard_index);
+    pub(crate) fn schedule_immediate_restore(&mut self, endpoint: Endpoint) {
+        let state = self.state_mut(endpoint);
         state.restore_plan = if state.topics_by_key.is_empty() {
             None
         } else {
@@ -314,15 +256,14 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     }
 
     pub(crate) async fn disconnect_all(&mut self) {
-        for shards in &mut self.endpoints {
-            for state in shards.iter_mut() {
-                state.topics_by_key.clear();
-                state.restore_plan = None;
-                if state.connection.is_connected() {
-                    state.connection.close().await;
-                }
+        for state in &mut self.endpoints {
+            state.topics_by_key.clear();
+            state.restore_plan = None;
+            state.restoring = false;
+            state.pending_restore_request = None;
+            if state.connection.is_connected() {
+                state.connection.close().await;
             }
-            shards.truncate(1);
         }
     }
 }
@@ -369,7 +310,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn exceeds_per_connection_limit_opens_additional_shards() {
+    async fn records_topics_by_key_and_forgets_emptied_keys() {
         let venue = MockVenue::new();
         let clock = MockClock::new(NonZeroU64::new(1).expect("not zero"));
         let mut set = EndpointSet::<1, DummyEndpoint, _>::new(
@@ -385,21 +326,24 @@ mod tests {
             ),
             MarketDataType::Bbo,
         );
-        let topics_by_key: TopicsByKey = (0..205)
-            .map(|index| (format!("sym{index}@bookTicker"), vec![dummy_topic]))
+        let topics_by_key: TopicsByKey = ["zeta", "alpha"]
+            .into_iter()
+            .map(|key| (key.to_owned(), vec![dummy_topic]))
             .collect();
 
-        let changes = set.record_topics(DummyEndpoint::Main, &topics_by_key, 200);
-        assert!(set.any_sharded());
-        assert_eq!(2, set.shards(DummyEndpoint::Main).len());
-        assert_eq!(2, changes.len());
-        assert_eq!(200, changes[0].1.len());
-        assert_eq!(5, changes[1].1.len());
+        let added = set.record_topics(DummyEndpoint::Main, &topics_by_key);
+        assert_eq!(vec!["alpha".to_owned(), "zeta".to_owned()], added);
+        assert!(
+            set.record_topics(DummyEndpoint::Main, &topics_by_key)
+                .is_empty()
+        );
+        assert_eq!(
+            Some([dummy_topic].as_slice()),
+            set.topics_for_key(DummyEndpoint::Main, "alpha")
+        );
 
         let removed = set.forget_topics(DummyEndpoint::Main, &topics_by_key);
-        assert_eq!(2, removed.len());
-        set.prune_empty_shards(DummyEndpoint::Main);
-        assert!(!set.any_sharded());
-        assert_eq!(1, set.shards(DummyEndpoint::Main).len());
+        assert_eq!(vec!["alpha".to_owned(), "zeta".to_owned()], removed);
+        assert!(set.state(DummyEndpoint::Main).topics_by_key.is_empty());
     }
 }

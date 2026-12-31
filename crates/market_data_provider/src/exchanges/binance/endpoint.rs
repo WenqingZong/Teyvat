@@ -74,13 +74,13 @@ pub(super) const SPOT_EXCHANGE_INFO_DEMO: RestEndpoint = RestEndpoint {
 };
 pub(super) const SPOT_DEPTH_LIVE: RestEndpoint = RestEndpoint {
     host: SPOT_HOST_LIVE,
-    // 250 at the 5000 levels this connector asks for.
-    weight: weight(250),
+    // 50 at the 1000 levels this connector asks for, keeping 100+ symbols under 6000/min at startup.
+    weight: weight(50),
     url: "https://api.binance.com/api/v3/depth",
 };
 pub(super) const SPOT_DEPTH_DEMO: RestEndpoint = RestEndpoint {
     host: SPOT_HOST_DEMO,
-    weight: weight(250),
+    weight: weight(50),
     url: "https://demo-api.binance.com/api/v3/depth",
 };
 pub(super) const FUTURES_EXCHANGE_INFO_LIVE: RestEndpoint = RestEndpoint {
@@ -199,14 +199,6 @@ impl BinanceEndpoint {
             (Self::FuturesPublic, true) => FUTURES_PUBLIC_DEMO,
             (Self::FuturesMarket, false) => FUTURES_MARKET_LIVE,
             (Self::FuturesMarket, true) => FUTURES_MARKET_DEMO,
-        }
-    }
-
-    /// Maximum streams Binance allows on a single WebSocket connection for this endpoint.
-    pub(super) fn max_streams_per_connection(self) -> usize {
-        match self {
-            Self::SpotSbe | Self::SpotJson => 1024,
-            Self::FuturesPublic | Self::FuturesMarket => 200,
         }
     }
 

@@ -19,8 +19,13 @@ use layline::types::{
 
 /// A snapshot normally takes a few hundred milliseconds; this many updates means something is wrong.
 const MAX_BUFFERED_UPDATES: usize = 1024;
-/// Pre-allocated per-side capacity matching Binance's 5000-level initial snapshot.
-const INITIAL_SIDE_CAPACITY: usize = 5000;
+/// Maximum price levels retained per side (`1000` levels = `16 KiB` per side, fitting in L1/L2
+/// cache and matching Binance's 1000-level initial snapshot). Updates deeper than the 1000th level
+/// are skipped in O(1) without binary search or `memmove`.
+const MAX_TRACKED_LEVELS: usize = 1000;
+/// Extra slack before batch-pruning far-from-mid levels, amortizing front-drain shifts.
+const PRUNE_SLACK: usize = 64;
+const INITIAL_SIDE_CAPACITY: usize = MAX_TRACKED_LEVELS + PRUNE_SLACK;
 
 /// A full book from the venue. Applying it resets the local book to these levels.
 #[derive(Clone, Debug)]
@@ -335,11 +340,25 @@ fn fill_levels(
 
 fn load_snapshot_side(destination: &mut Vec<PriceLevel>, source: &[PriceLevel], ascending: bool) {
     destination.clear();
-    destination.extend(source.iter().copied().filter(|level| !level.size.is_zero()));
+    // Venue REST snapshots arrive best-first (`bids` descending, `asks` ascending), so reversing
+    // puts them directly into our best-last order without an O(N log N) sort in the normal case.
+    destination.extend(
+        source
+            .iter()
+            .rev()
+            .copied()
+            .filter(|level| !level.size.is_zero()),
+    );
     if ascending {
-        destination.sort_unstable_by_key(|level| level.price);
-    } else {
+        if !destination.is_sorted_by(|left, right| left.price < right.price) {
+            destination.sort_unstable_by_key(|level| level.price);
+        }
+    } else if !destination.is_sorted_by(|left, right| left.price > right.price) {
         destination.sort_unstable_by_key(|level| Reverse(level.price));
+    }
+    if destination.len() > MAX_TRACKED_LEVELS {
+        let excess = destination.len() - MAX_TRACKED_LEVELS;
+        destination.drain(0..excess);
     }
 }
 
@@ -349,6 +368,17 @@ fn apply_side_levels(
     ascending: bool,
 ) {
     for level in levels {
+        if side.len() >= MAX_TRACKED_LEVELS {
+            let worst_tracked = side[0].price;
+            let worse_than_tracked = if ascending {
+                level.price < worst_tracked
+            } else {
+                level.price > worst_tracked
+            };
+            if worse_than_tracked {
+                continue;
+            }
+        }
         let position = if ascending {
             side.binary_search_by(|existing| existing.price.cmp(&level.price))
         } else {
@@ -366,6 +396,10 @@ fn apply_side_levels(
                 side.insert(index, level);
             }
         }
+    }
+    if side.len() > MAX_TRACKED_LEVELS + PRUNE_SLACK {
+        let excess = side.len() - MAX_TRACKED_LEVELS;
+        side.drain(0..excess);
     }
 }
 

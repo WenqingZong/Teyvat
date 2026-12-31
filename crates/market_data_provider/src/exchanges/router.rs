@@ -7,19 +7,21 @@ use strum::IntoEnumIterator;
 use super::binance::HttpDepthSnapshots;
 use super::worker::{WorkerHandle, failed_reply, spawn_worker};
 use super::{BinanceConnector, ConnectorContext, OkxConnector};
+use crate::config::MAX_WORKERS_PER_EXCHANGE;
 use crate::utils::RealClock;
 use layline::affinity::CoreId;
-use layline::types::{Exchange, StrategyName, Topic};
+use layline::types::{Exchange, MarketDataType, StrategyName, Topic};
 use layline::websocket::TungsteniteClient;
 
-/// Routes each topic to the worker of its exchange. A worker starts with its first topic and stops with its last.
+/// Routes each topic to the worker shard of its exchange and market data type. A worker starts with
+/// its first topic and stops with its last.
 pub(crate) struct ExchangeRouter {
     root_directory: PathBuf,
     demo: bool,
     context: ConnectorContext,
-    /// Exchange -> the CPU its worker is pinned to; workers without an entry are not pinned.
-    worker_cpus: BTreeMap<Exchange, CoreId>,
-    workers: HashMap<Exchange, WorkerHandle>,
+    /// Exchange -> one CPU per worker shard; an exchange without an entry has one unpinned worker.
+    worker_cpus: BTreeMap<Exchange, Vec<CoreId>>,
+    workers: HashMap<(Exchange, usize), WorkerHandle>,
 }
 
 impl ExchangeRouter {
@@ -28,7 +30,7 @@ impl ExchangeRouter {
         root_directory: &Path,
         demo: bool,
         context: ConnectorContext,
-        worker_cpus: BTreeMap<Exchange, CoreId>,
+        worker_cpus: BTreeMap<Exchange, Vec<CoreId>>,
     ) -> Self {
         Self {
             root_directory: root_directory.to_owned(),
@@ -57,52 +59,110 @@ impl ExchangeRouter {
         for exchange in Exchange::iter() {
             let held = held_by_exchange.remove(&exchange).unwrap_or_default();
             let target = target_by_exchange.remove(&exchange).unwrap_or_default();
-            let running = self
-                .workers
-                .get(&exchange)
-                .is_some_and(|worker| !worker.has_stopped());
-            // A stopped worker took the strategy's rings with it, so a new one is sent the whole
-            // target.
-            if (running && held == target) || (!running && target.is_empty()) {
-                continue;
-            }
-            let worker = match self.ensure_worker(exchange) {
-                Ok(worker) => worker,
-                Err(reason) => {
-                    failures.extend(failed_reply(&target, &reason));
+            let shard_count = self.shard_count(exchange);
+            let held_by_shard = group_by_shard(&held, shard_count);
+            let target_by_shard = group_by_shard(&target, shard_count);
+            for shard_index in 0..shard_count {
+                let held_shard = &held_by_shard[shard_index];
+                let target_shard = &target_by_shard[shard_index];
+                let running = self
+                    .workers
+                    .get(&(exchange, shard_index))
+                    .is_some_and(|worker| !worker.has_stopped());
+                // A stopped worker took the strategy's rings with it, so a new one is sent the
+                // whole target for its shard.
+                if (running && held_shard == target_shard) || (!running && target_shard.is_empty())
+                {
                     continue;
                 }
-            };
-            failures.extend(worker.set_topics(strategy_name, &target).await);
+                let worker = match self.ensure_worker(exchange, shard_index) {
+                    Ok(worker) => worker,
+                    Err(reason) => {
+                        failures.extend(failed_reply(target_shard, &reason));
+                        continue;
+                    }
+                };
+                failures.extend(worker.set_topics(strategy_name, target_shard).await);
+            }
         }
         failures
     }
 
-    /// Returns the exchange's running worker, starting one if it is not running.
-    pub(crate) fn ensure_worker(&mut self, exchange: Exchange) -> Result<&WorkerHandle, String> {
+    fn shard_count(&self, exchange: Exchange) -> usize {
+        self.worker_cpus
+            .get(&exchange)
+            .map_or(1, |cpus| cpus.len().max(1))
+    }
+
+    /// Returns one exchange worker shard, starting it if it is not running.
+    pub(crate) fn ensure_worker(
+        &mut self,
+        exchange: Exchange,
+        shard_index: usize,
+    ) -> Result<&WorkerHandle, String> {
+        let key = (exchange, shard_index);
         let running = self
             .workers
-            .get(&exchange)
+            .get(&key)
             .is_some_and(|worker| !worker.has_stopped());
         if !running {
-            let pinned_cpu = self.worker_cpus.get(&exchange).copied();
+            let pinned_cpu = self
+                .worker_cpus
+                .get(&exchange)
+                .and_then(|cpus| cpus.get(shard_index))
+                .copied();
+            let worker_label = if self.shard_count(exchange) > 1 {
+                format!("{exchange}-w{shard_index}")
+            } else {
+                format!("{exchange}-worker")
+            };
             match spawn_exchange_worker(
                 exchange,
                 &self.root_directory,
                 self.demo,
                 &self.context,
                 pinned_cpu,
+                worker_label,
             ) {
                 Ok(worker) => {
-                    self.workers.insert(exchange, worker);
+                    self.workers.insert(key, worker);
                 }
                 Err(error) => {
-                    self.workers.remove(&exchange);
+                    self.workers.remove(&key);
                     return Err(format!("failed to start {exchange} worker: {error:#}"));
                 }
             }
         }
-        Ok(&self.workers[&exchange])
+        Ok(&self.workers[&key])
+    }
+}
+
+/// Moves a topic to the hot worker group that owns its market data type, so every ring has one
+/// writer. With two or three workers the groups are:
+///
+/// - 2: BBO, then everything else.
+/// - 3: BBO; trades and the order book; prices and k lines.
+///
+/// A single worker keeps all types.
+fn group_by_shard(topics: &HashSet<Topic>, shard_count: usize) -> Vec<HashSet<Topic>> {
+    let shard_count = shard_count.clamp(1, MAX_WORKERS_PER_EXCHANGE);
+    let mut groups: Vec<HashSet<Topic>> = (0..shard_count).map(|_| HashSet::new()).collect();
+    for topic in topics {
+        let shard_index = worker_shard(topic.market_data_type, shard_count);
+        groups[shard_index].insert(*topic);
+    }
+    groups
+}
+
+fn worker_shard(market_data_type: MarketDataType, shard_count: usize) -> usize {
+    match shard_count {
+        2 => usize::from(market_data_type != MarketDataType::Bbo),
+        3 => match market_data_type {
+            MarketDataType::Bbo => 0,
+            MarketDataType::Trade | MarketDataType::AggregateTrade | MarketDataType::OrderBook => 1,
+            MarketDataType::MarkPrice | MarketDataType::IndexPrice | MarketDataType::Kline => 2,
+        },
+        _ => 0,
     }
 }
 
@@ -113,11 +173,12 @@ fn spawn_exchange_worker(
     demo: bool,
     context: &ConnectorContext,
     pinned_cpu: Option<CoreId>,
+    worker_label: String,
 ) -> Result<WorkerHandle> {
     match exchange {
         Exchange::Binance => {
             let context = context.clone();
-            spawn_worker(root_directory, demo, pinned_cpu, move || {
+            spawn_worker(root_directory, demo, pinned_cpu, worker_label, move || {
                 let background_runtime = context.background_runtime.clone();
                 let ws_runtime = context.background_runtime;
                 BinanceConnector::new(
@@ -131,7 +192,13 @@ fn spawn_exchange_worker(
                 )
             })
         }
-        Exchange::Okx => spawn_worker(root_directory, demo, pinned_cpu, OkxConnector::new),
+        Exchange::Okx => spawn_worker(
+            root_directory,
+            demo,
+            pinned_cpu,
+            worker_label,
+            OkxConnector::new,
+        ),
     }
 }
 
@@ -176,7 +243,7 @@ mod tests {
             .workers
             .iter()
             .filter(|(_, worker)| !worker.has_stopped())
-            .map(|(exchange, _)| *exchange)
+            .map(|((exchange, _), _)| *exchange)
             .collect()
     }
 
@@ -209,6 +276,34 @@ mod tests {
             ]),
             group_by_exchange(&topics)
         );
+    }
+
+    #[test]
+    fn market_data_types_partition_into_worker_shards() {
+        assert_eq!(0, worker_shard(MarketDataType::Bbo, 2));
+        assert_eq!(1, worker_shard(MarketDataType::Trade, 2));
+        assert_eq!(1, worker_shard(MarketDataType::OrderBook, 2));
+        assert_eq!(1, worker_shard(MarketDataType::MarkPrice, 2));
+        assert_eq!(1, worker_shard(MarketDataType::Kline, 2));
+
+        assert_eq!(0, worker_shard(MarketDataType::Bbo, 3));
+        assert_eq!(1, worker_shard(MarketDataType::Trade, 3));
+        assert_eq!(1, worker_shard(MarketDataType::AggregateTrade, 3));
+        assert_eq!(1, worker_shard(MarketDataType::OrderBook, 3));
+        assert_eq!(2, worker_shard(MarketDataType::MarkPrice, 3));
+        assert_eq!(2, worker_shard(MarketDataType::IndexPrice, 3));
+        assert_eq!(2, worker_shard(MarketDataType::Kline, 3));
+
+        let topics = HashSet::from([
+            topic(Exchange::Binance, MarketDataType::Bbo),
+            topic(Exchange::Binance, MarketDataType::Trade),
+            topic(Exchange::Binance, MarketDataType::MarkPrice),
+        ]);
+        let groups = group_by_shard(&topics, 3);
+        assert_eq!(1, groups[0].len());
+        assert_eq!(1, groups[1].len());
+        assert_eq!(1, groups[2].len());
+        assert!(groups.iter().flatten().all(|topic| topics.contains(topic)));
     }
 
     /// OKX only: starting Binance's worker would reach the venue.
@@ -304,7 +399,7 @@ mod tests {
         );
         router
             .workers
-            .insert(Exchange::Okx, stopped_worker(Exchange::Okx));
+            .insert((Exchange::Okx, 0), stopped_worker(Exchange::Okx));
 
         // The strategy already held the topic, so only the stopped worker makes the router send it.
         let okx_trade = HashSet::from([topic(Exchange::Okx, MarketDataType::Trade)]);
@@ -317,7 +412,7 @@ mod tests {
         assert!(
             router
                 .workers
-                .get(&Exchange::Okx)
+                .get(&(Exchange::Okx, 0))
                 .is_some_and(|worker| !worker.has_stopped())
         );
     }

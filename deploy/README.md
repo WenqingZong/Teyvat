@@ -217,7 +217,7 @@ deploy/market_data_recorder/market_data_recorder.sh install
 
 ## 7. 裸机 CPU 亲和性（可选）
 
-只在裸机上开启；VPS 不写 `[affinity]`，保持默认的睡眠 worker。每台机器上 provider、latency_analyzer 和 market_data_recorder 的 TOML 各自写 `[affinity]`，但要用同一个 `numa_node` 和同一份 `housekeeping`；每个热线程（provider 的交易所 worker、每个策略的 ring poller）各占一个不同的物理核，不能和 SMT 兄弟或 housekeeping 重叠。模板里已有注释掉的示例。
+只在裸机上开启；VPS 不写 `[affinity]`，保持默认的睡眠 worker。每台机器上 provider、latency_analyzer 和 market_data_recorder 的 TOML 各自写 `[affinity]`，但要用同一个 `numa_node` 和同一份 `housekeeping`；每个热线程（provider 的每个 worker、每个策略的 ring poller）各占一个不同的物理核，不能和 SMT 兄弟或 housekeeping 重叠。`exchange_workers` 可以写单个 CPU，也可以写最多 3 个 CPU 的列表，把交易所的 topic 按行情类型拆成 BBO、成交/盘口、价格/K 线三组 worker。模板里已有注释掉的示例。
 
 改完配置后先在同一台机器上运行检查，成功再重启服务：
 
@@ -228,4 +228,4 @@ cargo run --release --bin affinity_validator -- \
   --strategy /etc/market_data_recorder/strategy.toml
 ```
 
-检查器读的是实际的服务配置（权限 600，含 key），校验单个服务以及组合后的 node、SMT 兄弟和热核冲突，不会改线程亲和性。配置没有 `[affinity]` 的服务只打印一条 warn。服务的启动日志会再校验一次，配置不合法时拒绝启动。provider 的每个被绑定的交易所 worker 会在存在期间忙轮询并占用一个核；没有策略订阅该交易所、worker 退出后这个占用随之消失。规则见 [`architecture/affinity.md`](../architecture/affinity.md)。
+检查器读的是实际的服务配置（权限 600，含 key），校验单个服务以及组合后的 node、SMT 兄弟和热核冲突，不会改线程亲和性。配置没有 `[affinity]` 的服务只打印一条 warn。服务的启动日志会再校验一次，配置不合法时拒绝启动。provider 的每个被绑定的 worker 会在存在期间忙轮询并占用一个核；某个 worker 组没有策略订阅、worker 退出后这个占用随之消失。规则见 [`architecture/affinity.md`](../architecture/affinity.md)。

@@ -151,6 +151,7 @@ impl<Client: WebSocketClient> WebSocketConnection<Client> {
             // the queue rather than in decode.
             let receive_call_start_time_nanoseconds = clock.monotonic_now();
             select! {
+                biased;
                 frame_option = self.client.next() => {
                     self.last_received = Instant::now();
                     let ReceivedFrame {

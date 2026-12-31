@@ -15,9 +15,11 @@ use super::ring_format::{
 use crate::time::get_monotonic_timestamp_nanoseconds;
 use crate::types::{Instrument, MarketData, MarketDataType, Subscription};
 
-/// Maximum messages drained from one ring in a single `poll` call so a burst on a high-volume
-/// ring (e.g. `TRADE`) cannot starve a higher-priority ring (e.g. `BBO`).
+/// Maximum subscribed messages dispatched from one ring in a single `poll` call so a burst on a
+/// high-volume ring (e.g. `TRADE`) cannot starve a higher-priority ring (e.g. `BBO`).
 const MAX_MESSAGES_PER_RING_POLL: usize = 64;
+/// Upper bound on total slots inspected (including unsubscribed instruments) in one `poll` call.
+const MAX_SLOTS_SCANNED_PER_RING_POLL: usize = 256;
 
 /// Fast O(1) instrument filter on a global SPMC ring: single-instrument rings compare one packed
 /// `u64` in registers without touching a hash map.
@@ -129,11 +131,10 @@ impl RingReader {
         }
 
         let mut handled = 0;
-        let mut words = [0_u64; MAX_PAYLOAD_WORDS];
         let payload_words = self.spec.payload_words;
         let slot_mask = self.spec.slot_mask();
 
-        for _ in 0..MAX_MESSAGES_PER_RING_POLL {
+        for _ in 0..MAX_SLOTS_SCANNED_PER_RING_POLL {
             let sequence = self.next_sequence.get();
             let expected_even = sequence * 2;
             let slot_index = ((sequence - 1) as usize) & slot_mask;
@@ -151,14 +152,27 @@ impl RingReader {
                 break;
             }
 
-            // Copy payload words via relaxed atomics into a stack buffer before validating the
-            // seqlock version, so a concurrent overrun never materializes invalid Rust values.
-            // FIXME: The whole payload is copied before the instrument filter, so an unsubscribed
-            // instrument still pays the full word copy. If fan-out benchmarks show this matters,
-            // read the version and instrument word first, filter, then copy the rest and validate
-            // the version again.
             let payload_ptr = unsafe { slot_ptr.add(SLOT_VERSION_BYTES).cast::<AtomicU64>() };
-            for (index, word) in words.iter_mut().take(payload_words).enumerate() {
+            let word0 = unsafe { (*payload_ptr).load(Ordering::Relaxed) };
+            let Some(instrument) = self.filter.match_packed(word0) else {
+                fence(Ordering::Acquire);
+                let version_after = unsafe { (*version_ptr).load(Ordering::Relaxed) };
+                if version_after != version_before {
+                    let path = self.path.display();
+                    warn!("{path} torn read at sequence {sequence}; resetting reader");
+                    self.reset_to_latest();
+                    break;
+                }
+                self.next_sequence.set(sequence + 1);
+                continue;
+            };
+
+            // Copy remaining payload words via relaxed atomics into a stack buffer before
+            // validating the seqlock version, so a concurrent overrun never materializes invalid
+            // Rust values.
+            let mut words = [0_u64; MAX_PAYLOAD_WORDS];
+            words[0] = word0;
+            for (index, word) in words.iter_mut().enumerate().take(payload_words).skip(1) {
                 *word = unsafe { (*payload_ptr.add(index)).load(Ordering::Relaxed) };
             }
             fence(Ordering::Acquire);
@@ -173,12 +187,12 @@ impl RingReader {
             let received_at_nanoseconds = get_monotonic_timestamp_nanoseconds();
             self.next_sequence.set(sequence + 1);
 
-            let Some(instrument) = self.filter.match_packed(words[0]) else {
-                continue;
-            };
             let data = decode_market_data(self.market_data_type, instrument, &words)?;
             on_data(&data, received_at_nanoseconds);
             handled += 1;
+            if handled >= MAX_MESSAGES_PER_RING_POLL {
+                break;
+            }
         }
         Ok(handled)
     }

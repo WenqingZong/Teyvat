@@ -10,29 +10,29 @@
 # market_data_provider.toml
 [affinity]
 numa_node = 0
-housekeeping = "0,4-13,28,32-41"
+housekeeping = "0,5-13,28,33-41"
 
 [affinity.exchange_workers]
-Binance = 1
+Binance = [1, 4]   # two worker groups: BBO, and all other market data
 ```
 
 ```toml
 # strategy.toml（交易策略；只读消费者仅配置 poller，不配置 execution）
 [affinity]
 numa_node = 0
-housekeeping = "0,4-13,28,32-41"
+housekeeping = "0,5-13,28,33-41"
 poller = 2
 execution = 3
 ```
 
 - `numa_node` 必填；配置里的全部 CPU（housekeeping 和热线程）必须在这个 node 上。
 - `housekeeping` 必填，语法和 `taskset` 的 CPU 列表相同（`0-3,8,10-12`），不能为空。它是本进程普通线程（tokio 线程、日志线程和 tokio 按需创建的 blocking 线程）的默认集合；配置的 worker、poller 和 execution 会在启动后再收窄到自己的 CPU。首次订阅 SBE 时由 worker 发起的 key HTTP 请求是例外，见下文。
-- provider 的 `exchange_workers` 把交易所名映射到一个逻辑 CPU。出现这一项表示该 worker 绑到这个 CPU，并且在 worker 线程存在期间忙轮询。没有“只绑不忙”的模式；需要正常睡眠的交易所 worker 不写进 `exchange_workers`，让它留在 housekeeping 里。
+- provider 的 `exchange_workers` 把交易所名映射到一个逻辑 CPU，或一个 CPU 列表。出现这一项表示这些 worker 绑到各自的 CPU，并且在 worker 线程存在期间忙轮询。单个 CPU 写法和 `[1, 4]` 这样的列表都接受；列表最多 3 个 worker。router 按 `MarketDataType` 把 topic 分到互斥的 worker 组：2 个 worker 是 BBO 一组、其余行情一组；3 个 worker 再拆成 BBO、成交与盘口、价格与 K 线三组，因此每个 ring 仍只有一个写者。没有“只绑不忙”的模式；需要正常睡眠的交易所 worker 不写进 `exchange_workers`，让它留在 housekeeping 里。
 - 策略或消费者的 `poller` 是热核心 1（忙轮询共享内存行情 ring 并运行策略状态机的主线程）独占的逻辑 CPU；交易策略另可配置 `execution` 为热核心 2（运行下单连接与私有回报流并忙轮询 SPSC 命令队列的执行网关线程）独占的逻辑 CPU。只读消费者（`latency_analyzer`、`market_data_recorder`）没有执行网关线程，配置 `execution` 会在启动时被拒绝。未配置 `execution` 时，交易策略的执行线程留在 housekeeping 中并在空闲时挂起等待通知。
 - 一个热 CPU 不能出现在 `housekeeping` 里，它的 SMT 兄弟也不能；两个热角色不能共享一个物理核；配置的 CPU 必须是该 node 上的在线 CPU，并且在该进程当前允许的 CPU 集合（`sched_getaffinity`）里（例如服务被 systemd 的 `CPUAffinity` 或 `taskset` 收窄后，把热核排除在外就会在这里拒绝启动）。校验在每次服务启动时做，失败时服务拒绝启动。
 - 同一台机器上 provider 和所有策略必须使用同一个 `numa_node`，各自的热 CPU 不能重叠，任何服务的 `housekeeping` 不能包含其它服务热 CPU 的兄弟核。这些跨进程规则单份配置校验不了，由 `affinity_validator` 检查。
 
-开发机（双路 E5-2680 v4，node 0 的物理核对应逻辑 CPU `0-13`、兄弟 `28-41`）上验证过的布局是：CPU 1 给 `Binance-worker`，CPU 2 给 `latency_analyzer` 的 poller，CPU 3 给 `market_data_recorder` 的 poller（如果跑），三个进程的 `housekeeping` 都是 `"0,4-13,28,32-41"`，`numa_node = 0`；CPU 0 留给 housekeeping，node 1 留给开发机的其它工作负载。对应热核的 SMT 兄弟 29、30、31 由内核隔离参数一起隔离，不能出现在 housekeeping 里。每个服务进程的所有线程都限制在 node 0，所以 ring 页（由 provider worker 在打开 ring 时通过 `posix_fallocate` 预分配）、策略的直方图和进程堆都在 node 0。不需要 `numactl --membind`。换 node 或换机器时，`/dev/shm` 里已有的 ring 页仍在旧 node；必须先停两端、清掉对应 ring 文件再启动，页才会在新 node 上分配。
+开发机（双路 E5-2680 v4，node 0 的物理核对应逻辑 CPU `0-13`、兄弟 `28-41`）上验证过的 4 核布局是：`Binance = [1, 3, 4]` 的三个 worker（BBO / 成交与盘口 / 价格与 K 线）加 `latency_analyzer` 的 `poller = 2`，provider 与 analyzer 的 `housekeeping` 都是 `"0,5-13,28,33-41"`，`numa_node = 0`；CPU 0 与 28 留给 housekeeping，node 1 留给开发机的其它工作负载。也可以把 worker 列表缩短为一个或两个，把腾出的 CPU 给策略的 `poller` / `execution`。对应热核的 SMT 兄弟 29-32 由内核隔离参数一起隔离，不能出现在 housekeeping 里。每个服务进程的所有线程都限制在 node 0，所以 ring 页（由 provider worker 在打开 ring 时通过 `posix_fallocate` 预分配）、策略的直方图和进程堆都在 node 0。不需要 `numactl --membind`。换 node 或换机器时，`/dev/shm` 里已有的 ring 页仍在旧 node；必须先停两端、清掉对应 ring 文件再启动，页才会在新 node 上分配。
 
 ## 应用
 
@@ -58,4 +58,4 @@ cargo run --release --bin affinity_validator -- \
 
 ## 宿主机层面
 
-`isolcpus`、`nohz_full`、`rcu_nocbs` 和 IRQ 亲和性是裸机上的独立一层，需要改内核启动参数并重启，不在服务的 TOML 里。开发机上已经启用并验证过：`isolcpus=1-3,29-31 nohz_full=1-3,29-31 rcu_nocbs=1-3,29-31 irqaffinity=0,4-28,32-55`，详细结果见 [`latency_progress.md`](latency_progress.md)。这要求在支持的机器上确认 `CONFIG_NO_HZ_FULL=y` 和 `CONFIG_RCU_NOCB_CPU=y`，并确认没有 `irqbalance` 覆盖 IRQ 亲和性；生产裸机需要按自己的 CPU 拓扑重新选热核，VPS 不启用。只做服务的绑核和忙轮询、不做内核隔离时，热核仍会收到定时器中断和每 CPU 内核线程，开发机上空闲的后台进程也可能显式绑上去。
+`isolcpus`、`nohz_full`、`rcu_nocbs` 和 IRQ 亲和性是裸机上的独立一层，需要改内核启动参数并重启，不在服务的 TOML 里。当前开发机已经启用并验证过：`isolcpus=1-4,29-32 nohz_full=1-4,29-32 rcu_nocbs=1-4,29-32 irqaffinity=0,5-28,33-55`，详细结果见 [`latency_progress.md`](latency_progress.md)。这要求在支持的机器上确认 `CONFIG_NO_HZ_FULL=y` 和 `CONFIG_RCU_NOCB_CPU=y`，并确认没有 `irqbalance` 覆盖 IRQ 亲和性；生产裸机需要按自己的 CPU 拓扑重新选热核，VPS 不启用。只做服务的绑核和忙轮询、不做内核隔离时，热核仍会收到定时器中断和每 CPU 内核线程，开发机上空闲的后台进程也可能显式绑上去。

@@ -68,13 +68,15 @@ pub(super) fn failed_reply(topics: &HashSet<Topic>, reason: &str) -> WorkerReply
 }
 
 const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum consecutive already-buffered events drained directly to shared memory before returning
+/// to `select!`, bounding latency for both SBE multi-trade bursts and incoming `SetTopics` commands.
+const MAX_EVENTS_PER_BATCH: usize = 32;
 /// A pinned worker must not park its runtime: the I/O driver is polled after every yielded task,
-/// so an always-ready task keeps the worker's socket reads off the idle-CPU wake path.
+/// so an always-ready task keeps socket reads off the kernel sleep/C-state wake path.
 const BUSY_POLL_EVENT_INTERVAL: u32 = 1;
 
-/// Keeps a pinned worker's current-thread runtime from parking. The task is always ready, so the
-/// runtime continuously polls its I/O driver and the worker thread stays at 100% CPU while the
-/// worker exists.
+/// Keeps a pinned worker's current-thread runtime from parking so the core stays in C0 at full
+/// frequency and polls `epoll_wait` with zero timeout, including over local relay/loopback sockets.
 async fn keep_worker_awake() {
     loop {
         yield_now().await;
@@ -134,6 +136,7 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     root_directory: &Path,
     demo: bool,
     pinned_cpu: Option<CoreId>,
+    worker_label: String,
     new_connector: impl FnOnce() -> Connector + Send + 'static,
 ) -> Result<WorkerHandle> {
     let busy_poll = pinned_cpu.is_some();
@@ -145,8 +148,9 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     let runtime = runtime_builder.build()?;
     let (commands, receiver) = unbounded_channel();
     let root_directory = root_directory.to_owned();
+    let thread_label = worker_label.clone();
     thread::Builder::new()
-        .name(format!("{}-worker", Connector::EXCHANGE))
+        .name(thread_label.clone())
         .spawn(move || {
             if let Some(cpu) = pinned_cpu {
                 pin_current_thread(cpu).expect("the affinity config was validated at startup");
@@ -157,10 +161,9 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
                 }
                 run_worker(root_directory, new_connector, receiver).await;
             });
-            info!("{} worker stopped", Connector::EXCHANGE);
+            info!("{thread_label} stopped");
         })?;
-    let exchange = Connector::EXCHANGE;
-    info!("{exchange} worker started, demo: {demo}");
+    info!("{worker_label} started, demo: {demo}");
     Ok(WorkerHandle {
         exchange: Connector::EXCHANGE,
         commands,
@@ -200,6 +203,7 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
     async fn run(mut self, mut commands: UnboundedReceiver<WorkerCommand>) {
         loop {
             select! {
+                biased;
                 command_option = commands.recv() => {
                     let Some(command) = command_option else {
                         break;
@@ -216,7 +220,15 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
                         break;
                     }
                 }
-                data = self.connector.next_event() => self.publish(&data),
+                data = self.connector.next_event() => {
+                    self.publish(&data);
+                    for _ in 1..MAX_EVENTS_PER_BATCH {
+                        let Some(next) = self.connector.try_next_event() else {
+                            break;
+                        };
+                        self.publish(&next);
+                    }
+                }
             }
         }
         // Close the command channel before `disconnect().await` so `has_stopped()` becomes true
@@ -456,8 +468,14 @@ pub(super) mod tests {
         root_directory: &Path,
         new_connector: impl FnOnce() -> Connector + Send + 'static,
     ) -> WorkerHandle {
-        spawn_worker(root_directory, false, None, new_connector)
-            .expect("spawning a worker is expected to not fail")
+        spawn_worker(
+            root_directory,
+            false,
+            None,
+            format!("{}-worker", Connector::EXCHANGE),
+            new_connector,
+        )
+        .expect("spawning a worker is expected to not fail")
     }
 
     /// The distinct topics observed by a reader subscribed to `subscriptions`.

@@ -118,7 +118,7 @@ Phanes、market_data_provider 和所有通过 framework 运行的策略都在加
 
 ## 线程模型
 
-每个进程只为两类工作单独开线程：**热路径**（只读消费者与交易策略的主线程 `poller` 忙轮询共享内存 ring；交易策略另有一个 `execution` 执行线程承载下单与私有流 WebSocket；market_data_provider 每个交易所一个 worker 线程，`MarketDataWriter` 是独占裸映射的 `!Send` 写端），以及 `tracing-appender` 的日志写线程。其余工作都是 tokio 任务，放在进程已有的、不在热路径上的 runtime 上：
+每个进程只为两类工作单独开线程：**热路径**（只读消费者与交易策略的主线程 `poller` 忙轮询共享内存 ring；交易策略另有一个 `execution` 执行线程承载下单与私有流 WebSocket；market_data_provider 每个交易所的每个 worker 组一个 worker 线程，组数由配置的 CPU 列表决定，未配置时一组；`MarketDataWriter` 是独占裸映射的 `!Send` 写端），以及 `tracing-appender` 的日志写线程。其余工作都是 tokio 任务，放在进程已有的、不在热路径上的 runtime 上：
 
 | 进程 | 承载其余工作的 runtime | 上面的任务 |
 |---|---|---|
@@ -130,7 +130,7 @@ Phanes、market_data_provider 和所有通过 framework 运行的策略都在加
 
 layline 里的组件（如 `run_process_monitor`）只提供 async 任务，不自己开线程或 runtime，由进程决定放在哪里。加功能时加任务，不加线程。
 
-配置 `[affinity]` 时，每个进程的 `housekeeping` 集合承载上表这些线程和 runtime 的全部线程，只有两类例外：provider 的每个交易所 worker 线程和策略的 ring 轮询主线程各自绑到一个独占 CPU；provider 的绑定 worker 还会忙轮询（runtime 不 park），策略主线程本来就在忙轮询。VPS 不配置亲和性，保持上面的默认行为。配置、校验、忙轮询的实现和 NUMA 规则见 [`affinity.md`](affinity.md)。
+配置 `[affinity]` 时，每个进程的 `housekeeping` 集合承载上表这些线程和 runtime 的全部线程，只有两类例外：provider 的每个 worker 线程和策略的 ring 轮询主线程各自绑到一个独占 CPU；provider 的绑定 worker 还会忙轮询（runtime 不 park），策略主线程本来就在忙轮询。VPS 不配置亲和性，保持上面的默认行为。配置、校验、忙轮询的实现和 NUMA 规则见 [`affinity.md`](affinity.md)。
 
 ## 质量检查
 

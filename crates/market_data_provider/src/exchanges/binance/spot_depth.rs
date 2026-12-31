@@ -15,7 +15,7 @@ use layline::rest::RestClient;
 use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
 use layline::types::{FixedDecimal, Instrument, LatencyMetric, PriceLevel};
 
-const SNAPSHOT_LIMIT: u16 = 5000;
+const SNAPSHOT_LIMIT: u16 = 1000;
 
 pub(crate) trait DepthSnapshotSource: Clone + Send + 'static {
     fn fetch(
