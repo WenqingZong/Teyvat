@@ -32,7 +32,11 @@ execution = 3
 - 一个热 CPU 不能出现在 `housekeeping` 里，它的 SMT 兄弟也不能；两个热角色不能共享一个物理核；配置的 CPU 必须是该 node 上的在线 CPU，并且在该进程当前允许的 CPU 集合（`sched_getaffinity`）里（例如服务被 systemd 的 `CPUAffinity` 或 `taskset` 收窄后，把热核排除在外就会在这里拒绝启动）。校验在每次服务启动时做，失败时服务拒绝启动。
 - 同一台机器上 provider 和所有策略必须使用同一个 `numa_node`，各自的热 CPU 不能重叠，任何服务的 `housekeeping` 不能包含其它服务热 CPU 的兄弟核。这些跨进程规则单份配置校验不了，由 `affinity_validator` 检查。
 
-例如，在一个有 4 个可用 CPU 的 NUMA node 上，可以把 provider 的三个 worker 放在 CPU 1、3、4，把 `latency_analyzer` 的 `poller` 放在 CPU 2，provider 与 analyzer 共用 node 0 的 `housekeeping = "0,5-13,..."` 和 `numa_node = 0`，并确保热核的 SMT 兄弟不在 housekeeping 里；也可以把 worker 列表缩短为一个或两个，把腾出的 CPU 给策略的 `poller` / `execution`。每个服务进程的所有线程都限制在声明的 NUMA node 上，所以 ring 页（由 provider worker 在打开 ring 时通过 `posix_fallocate` 预分配）、策略的直方图和进程堆都在该 node 上。不需要 `numactl --membind`。换 node 或换机器时，`/dev/shm` 里已有的 ring 页仍在旧 node；必须先停两端、清掉对应 ring 文件再启动，页才会在新 node 上分配。
+例如，在一个有 4 个可用 CPU 的 NUMA node（通常就是一颗 CPU socket）上，可以把 provider 的三个 worker 放在 CPU 1、3、4，把 `latency_analyzer` 的 `poller` 放在 CPU 2；provider 与 analyzer 使用同一个 `numa_node = 0` 和同一份 `housekeeping = "0,5-13,..."`，并确保热核的 SMT 兄弟不在 housekeeping 里。也可以把 worker 列表缩短为一个或两个，把腾出的 CPU 给策略的 `poller` / `execution`。
+
+**同一台机器上的 provider 和所有策略必须落在同一个 NUMA node 上**，这也是 `affinity_validator` 检查的跨进程规则。不能把 provider 和策略分到不同 node：共享内存 ring 和策略堆会变成跨 node 访问，内存延迟会明显变差。每个服务进程的所有线程都限制在声明的 NUMA node 上，所以 ring 页（由 provider worker 在打开 ring 时通过 `posix_fallocate` 预分配）、策略的直方图和进程堆都在该 node 上；不需要 `numactl --membind`。
+
+如果在同一台机器上整体修改 `numa_node`（例如把所有服务迁到另一颗 CPU socket），`/dev/shm` 里已有的 ring 页不会自动迁到新 node；必须先停掉 provider 和所有策略，删除对应 ring 文件再启动，让页面在新 node 上重新分配。这不是允许跨 node 运行，只是迁移时的清理步骤。
 
 ## 应用
 
