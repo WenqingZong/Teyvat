@@ -4,17 +4,25 @@ Teyvat is a Rust workspace for low-latency market data distribution, strategy ex
 
 ## Overview
 
-```text
-Exchanges
-   │ WebSocket / REST
-   ▼
-market_data_provider ── shared-memory rings ──▶ strategies (morax)
-   │                                              │
-   │ exchange credentials ── phanes               │ process metrics and latency reports
-   ▼                                              ▼
-phanes (control plane) ───────────────────────▶ ClickHouse
+```mermaid
+flowchart LR
+    Exchanges["Exchanges"]
+    MDP["market_data_provider"]
+    Strategies["strategies (morax)"]
+    Phanes["phanes (control plane)"]
+    ClickHouse["ClickHouse"]
+
+    Exchanges -- "market data (WebSocket / REST)" --> MDP
+    MDP -- "shared-memory rings" --> Strategies
+    Strategies -- "order entry / private streams" --> Exchanges
+    MDP -- "API key requests (Gnosis), process metrics (Celestia)" --> Phanes
+    Strategies -- "API key requests (Gnosis), process metrics / latency reports (Celestia)" --> Phanes
+    Phanes -- "writes" --> ClickHouse
 ```
 
+- **Market data:** exchanges → `market_data_provider` → shared-memory rings → strategies.
+- **Trading:** strategies connect directly to exchanges for order entry and private user-data streams; the provider does not send orders.
+- **Control plane:** both the provider and strategies request API keys from Phanes (Gnosis) and send process metrics — and, for latency-measuring strategies, latency reports — to Phanes (Celestia). Phanes writes the received data to ClickHouse.
 - **market_data_provider** connects to exchanges, normalizes its data and publishes it into shared-memory rings. Strategies subscribe through a local HTTP API with leases, and can fetch K-line history from the same service.
 - **morax** is the strategy framework: shared configuration, provider subscription and K-line history clients, the order state machine and in-flight request tracking, lock-free cross-core SPSC queues, hot-path polling engines, the shared WebSocket execution scaffold and Binance private streams.
 - **phanes** is the control plane. Gnosis releases exchange API keys to authenticated clients; Celestia receives process metrics and latency reports over an encrypted WebSocket and stores them in ClickHouse. It also provides `/info`, an IP allow list and optional push notifications.
