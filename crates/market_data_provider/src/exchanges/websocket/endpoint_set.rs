@@ -165,14 +165,14 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
     }
 
     /// Records topics by venue key across shards, opening new shards whenever existing ones reach
-    /// `max_streams_per_connection`. Returns `(shard_index, added_keys, resubscribe_all)` for each
-    /// shard that received new keys.
+    /// `max_streams_per_connection`. Returns `(shard_index, added_keys)` for each shard that
+    /// received new keys.
     pub(crate) fn record_topics(
         &mut self,
         endpoint: Endpoint,
         topics_by_key: &TopicsByKey,
         max_streams_per_connection: usize,
-    ) -> Vec<(usize, Vec<String>, bool)> {
+    ) -> Vec<(usize, Vec<String>)> {
         assert!(
             max_streams_per_connection > 0,
             "max_streams_per_connection must be positive"
@@ -219,16 +219,8 @@ impl<const COUNT: usize, Endpoint: EndpointId, Client: WebSocketClient>
                 .push(key.clone());
         }
 
-        let mut changes: Vec<(usize, Vec<String>, bool)> = added_by_shard
-            .into_iter()
-            .map(|(shard_index, added_keys)| {
-                let state = &shards[shard_index];
-                let resubscribe_all =
-                    !state.connection.is_connected() || state.restore_plan.is_some();
-                (shard_index, added_keys, resubscribe_all)
-            })
-            .collect();
-        changes.sort_by_key(|(shard_index, _, _)| *shard_index);
+        let mut changes: Vec<(usize, Vec<String>)> = added_by_shard.into_iter().collect();
+        changes.sort_by_key(|(shard_index, _)| *shard_index);
         changes
     }
 

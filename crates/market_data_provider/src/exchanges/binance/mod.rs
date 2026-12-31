@@ -634,23 +634,18 @@ where
         endpoint: BinanceEndpoint,
         streams: &TopicsByKey,
     ) -> Result<()> {
-        let changes = self.endpoint_set.record_topics(
+        for (shard_index, added_keys) in self.endpoint_set.record_topics(
             endpoint,
             streams,
             endpoint.max_streams_per_connection(),
-        );
-        if changes.is_empty() {
-            return Ok(());
-        }
-        for (shard_index, added_keys, resubscribe_all) in changes {
-            let keys = if resubscribe_all {
-                self.shard_mut(endpoint, shard_index)
-                    .topics_by_key
-                    .keys()
-                    .cloned()
-                    .collect()
-            } else {
-                added_keys
+        ) {
+            let keys: Vec<String> = {
+                let state = self.shard_mut(endpoint, shard_index);
+                if state.restore_plan.is_some() || !state.connection.is_connected() {
+                    state.topics_by_key.keys().cloned().collect()
+                } else {
+                    added_keys
+                }
             };
             if !self
                 .shard_mut(endpoint, shard_index)
@@ -662,9 +657,11 @@ where
             match self.request(endpoint, shard_index, SUBSCRIBE, &keys).await {
                 Ok(()) => self.endpoint_set.clear_restore(endpoint, shard_index),
                 Err(error) => {
-                    self.endpoint_set.forget_topics(endpoint, streams);
+                    // Fail the shard that rejected the batch, then roll back every shard it touched.
                     self.fail(endpoint, shard_index).await;
-                    self.endpoint_set.prune_empty_shards(endpoint);
+                    if let Err(rollback_error) = self.unsubscribe_streams(endpoint, streams).await {
+                        warn!("failed to roll back {endpoint}: {rollback_error:#}");
+                    }
                     return Err(error);
                 }
             }
