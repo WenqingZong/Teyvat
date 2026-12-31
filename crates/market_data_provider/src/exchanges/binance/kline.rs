@@ -125,12 +125,8 @@ impl KlinePayload {
         let close_time_nanoseconds = self
             .close_time_milliseconds
             .checked_add(1)
-            .map(milliseconds_to_nanoseconds);
-        let Some(close_time_nanoseconds) = close_time_nanoseconds else {
-            let close_ms = self.close_time_milliseconds;
-            warn!("skipping {instrument} kline with overflowing close time {close_ms} ms");
-            return None;
-        };
+            .map(milliseconds_to_nanoseconds)
+            .expect("a kline close time plus one millisecond does not overflow");
         if !open_time_nanoseconds
             .get()
             .is_multiple_of(KLINE_INTERVAL_NANOSECONDS)

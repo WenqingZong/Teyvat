@@ -121,6 +121,10 @@ impl OrderBookState {
         self.synced
     }
 
+    pub(crate) fn has_buffered_updates(&self) -> bool {
+        !self.buffered.is_empty()
+    }
+
     pub(crate) fn last_sequence(&self) -> u64 {
         self.last_sequence
     }

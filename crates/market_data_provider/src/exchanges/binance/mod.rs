@@ -69,8 +69,6 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A lost endpoint is restored at once, then retried after 1 s, doubling up to a minute.
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
-/// Short wait when an initial snapshot arrives before the first WS diff overlaps it.
-const INITIAL_SYNC_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Periodic background snapshot reconciliation interval per synced spot book (staggered, 1 in flight).
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(600);
 const MAX_RECONCILE_BUFFER: usize = 1024;
@@ -378,14 +376,15 @@ where
         }
         self.spot_books
             .insert(instrument, SpotBook::new(instrument));
-        self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
     }
 
     fn request_snapshot(&mut self, instrument: Instrument, delay: Duration, kind: SnapshotKind) {
         let Some(book) = self.spot_books.get_mut(&instrument) else {
             return;
         };
-        if book.snapshot_task.is_some() {
+        if book.snapshot_task.is_some()
+            || (kind == SnapshotKind::InitialSync && !book.state.has_buffered_updates())
+        {
             return;
         }
         let generation = book.sync_generation;
@@ -457,8 +456,15 @@ where
             if self.reconciling_instrument == Some(instrument) {
                 self.reconciling_instrument = None;
             }
+            // FIXME: when no WS diff arrives during the snapshot fetch, reconcile_buffer is empty
+            // and shadow.apply_snapshot returns NoBufferedUpdates, so drift is silently skipped
+            // until the next 10-minute cycle.
             let buffered = std::mem::take(&mut book.reconcile_buffer);
             if !book.state.is_synced() {
+                // FIXME: a depth gap during reconciliation resets the book and requests an
+                // InitialSync snapshot, but that request is dropped while the reconcile task
+                // occupies snapshot_task. This early return leaves the book unsynced until its
+                // update buffer overflows.
                 return;
             }
             let mut shadow = OrderBookState::new(instrument);
@@ -493,11 +499,7 @@ where
             Err(
                 OrderBookError::NoBufferedUpdates { .. } | OrderBookError::SnapshotAhead { .. },
             ) => {
-                self.request_snapshot(
-                    instrument,
-                    INITIAL_SYNC_RETRY_DELAY,
-                    SnapshotKind::InitialSync,
-                );
+                debug!("waiting for another {instrument} spot depth diff before the next snapshot");
             }
             Err(error) => {
                 book.sync_failures += 1;
@@ -579,7 +581,10 @@ where
                     ));
                 }
             }
-            OrderBookUpdateOutcome::Buffered | OrderBookUpdateOutcome::Ignored => {}
+            OrderBookUpdateOutcome::Buffered => {
+                self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
+            }
+            OrderBookUpdateOutcome::Ignored => {}
             OrderBookUpdateOutcome::NeedsSnapshot => {
                 self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
             }
@@ -599,7 +604,6 @@ where
         if let Some(book) = self.spot_books.get_mut(&instrument) {
             book.reset();
         }
-        self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
     }
 
     fn resync_spot_books(&mut self) {
@@ -609,7 +613,6 @@ where
             if let Some(book) = self.spot_books.get_mut(&instrument) {
                 book.reset();
             }
-            self.request_snapshot(instrument, Duration::ZERO, SnapshotKind::InitialSync);
         }
     }
 
@@ -1821,6 +1824,26 @@ mod tests {
         let mut connection = fixture.expect_futures();
         expect_request(&mut connection, SUBSCRIBE, &["btcusdt@depth10@100ms"]);
         fixture.expect_phanes_asked_for(&[]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spot_snapshot_waits_for_the_first_depth_diff() {
+        let mut fixture = BinanceFixture::new(false);
+        fixture.snapshots.push(Ok(depth_snapshot(1)));
+        fixture.subscribe(&[spot_order_book()]).await;
+        let mut spot = fixture.expect_spot();
+        expect_request(&mut spot, SUBSCRIBE, &["btcusdt@depth"]);
+
+        assert!(fixture.run_for(MILLISECOND).await.is_empty());
+        assert!(fixture.snapshots.requested().is_empty());
+
+        spot.send(depth_diff(1, 2));
+        let produced = fixture.run_for(MILLISECOND).await;
+        assert_eq!(vec![spot_order_book()], topics_of(&produced));
+        assert_eq!(
+            vec![spot_order_book().instrument],
+            fixture.snapshots.requested()
+        );
     }
 
     #[tokio::test(start_paused = true)]

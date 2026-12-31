@@ -20,6 +20,8 @@ const TRADING_STATUS: &str = "TRADING";
 /// Temporary halts/breaks: subscribing now means the first event arrives when trading resumes.
 const HALT_STATUS: &str = "HALT";
 const BREAK_STATUS: &str = "BREAK";
+/// USDⓈ-M futures use TRADING_HALT for a temporary halt.
+const TRADING_HALT_STATUS: &str = "TRADING_HALT";
 /// Fetches the rules of `instruments`, which must all be Binance instruments. A requested
 /// instrument the response does not list, or lists as not trading, is a configuration error and
 /// panics; a failed HTTP request is returned to the caller, which decides whether the request
@@ -157,7 +159,10 @@ fn build_rules(
         let status = symbol["status"]
             .as_str()
             .expect("an exchange info symbol has a status");
-        if !matches!(status, TRADING_STATUS | HALT_STATUS | BREAK_STATUS) {
+        if !matches!(
+            status,
+            TRADING_STATUS | HALT_STATUS | BREAK_STATUS | TRADING_HALT_STATUS
+        ) {
             panic!("{exchange_symbol} is not tradable: status {status}");
         }
         let filters = symbol["filters"]
@@ -375,8 +380,8 @@ mod tests {
     }
 
     #[test]
-    fn halt_and_break_statuses_are_accepted() {
-        for status in ["HALT", "BREAK"] {
+    fn halt_statuses_are_accepted() {
+        for status in ["HALT", "BREAK", "TRADING_HALT"] {
             let exchange_info = json!({
                 "symbols": [{
                     "symbol": "AAPLBUSDT",
