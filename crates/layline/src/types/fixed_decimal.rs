@@ -60,7 +60,6 @@ pub struct FixedDecimal(i64);
 impl FixedDecimal {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(FIXED_DECIMAL_SCALE);
-    pub const MIN: Self = Self(i64::MIN);
     pub const MAX: Self = Self(i64::MAX);
 
     pub const fn from_raw(raw: i64) -> Self {
@@ -73,14 +72,6 @@ impl FixedDecimal {
 
     pub const fn is_zero(self) -> bool {
         self.0 == 0
-    }
-
-    pub const fn is_positive(self) -> bool {
-        self.0 > 0
-    }
-
-    pub const fn is_negative(self) -> bool {
-        self.0 < 0
     }
 
     pub const fn from_i64(integer: i64) -> Result<Self, FixedDecimalError> {
@@ -99,13 +90,6 @@ impl FixedDecimal {
 
     pub const fn checked_sub(self, other: Self) -> Option<Self> {
         match self.0.checked_sub(other.0) {
-            Some(raw) => Some(Self(raw)),
-            None => None,
-        }
-    }
-
-    pub const fn checked_neg(self) -> Option<Self> {
-        match self.0.checked_neg() {
             Some(raw) => Some(Self(raw)),
             None => None,
         }

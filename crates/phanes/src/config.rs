@@ -93,9 +93,7 @@ impl PhanesConfig {
                 .ok_or(PhanesConfigError::MissingIrminsul)?;
             irminsul.validate()?;
         }
-        config.check_addresses_are_distinct()?;
-        config.check_public_keys_are_distinct()?;
-        config.check_allowed_gnoses_exist()?;
+        config.validate_clients()?;
         // Every key, gnosis, Bark credential and password is a `secrecy` type, which `Debug`
         // redacts.
         let path = path.display();
@@ -103,7 +101,7 @@ impl PhanesConfig {
         Ok(config)
     }
 
-    fn check_addresses_are_distinct(&self) -> Result<(), PhanesConfigError> {
+    fn validate_clients(&self) -> Result<(), PhanesConfigError> {
         let mut clients_by_address = HashMap::new();
         for (name, client) in &self.clients {
             for address in client.addresses() {
@@ -116,31 +114,19 @@ impl PhanesConfig {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Across clients and services alike, so a key names one client of one service.
-    fn check_public_keys_are_distinct(&self) -> Result<(), PhanesConfigError> {
-        let mut seen_public_keys: Vec<(&StaticKey, &ClientName)> = Vec::new();
+        // Across clients and services alike, so a key names one client of one service.
+        let mut clients_by_public_key = HashMap::new();
         for (name, client) in &self.clients {
             for service in Service::iter() {
                 let public_key = client.public_key(service).expose_secret();
-                if let Some((_, first)) = seen_public_keys
-                    .iter()
-                    .find(|(seen, _)| *seen == public_key)
-                {
+                if let Some(first) = clients_by_public_key.insert(public_key, name) {
                     return Err(PhanesConfigError::DuplicatePublicKey {
-                        first: (*first).clone(),
+                        first: first.clone(),
                         second: name.clone(),
                     });
                 }
-                seen_public_keys.push((public_key, name));
             }
         }
-        Ok(())
-    }
-
-    fn check_allowed_gnoses_exist(&self) -> Result<(), PhanesConfigError> {
         for (name, client) in &self.clients {
             for &gnosis_id in &client.allowed_gnosis_ids {
                 if self.gnoses.get(gnosis_id).is_none() {

@@ -36,7 +36,7 @@ use layline::celestia::{
     Accepted, Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Responder, Sample, Session,
 };
 use layline::noise::{MAX_NOISE_MESSAGE_LENGTH, StaticKey};
-use layline::process_metrics::{ProcessMetrics, THREAD_METRICS_LEGEND};
+use layline::process_metrics::THREAD_METRICS_LEGEND;
 use layline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,14 +64,20 @@ pub struct CelestiaState {
     clients: Arc<Clients>,
     notification_sender: UnboundedSender<Notification>,
     unauthenticated_notification_sender: ThrottledNotificationSender,
-    /// The open connection of each reporter. A reporter that connects again while Phanes still
-    /// holds its old connection, one whose link died unnoticed, replaces it: dropping the old
-    /// connection's sender ends it.
-    connections: Mutex<HashMap<Reporter, OneshotSender<()>>>,
-    /// Lost connections waiting out `DISCONNECT_NOTIFY_DELAY`. A reconnection drops the sender and
-    /// cancels the push.
-    pending_disconnections: Mutex<HashMap<Reporter, OneshotSender<()>>>,
+    /// Each reporter's state: its open connection, or its lost connection waiting out
+    /// `DISCONNECT_NOTIFY_DELAY` for a reconnection. One map makes the transition between the two
+    /// atomic.
+    reporters: Mutex<HashMap<Reporter, ReporterState>>,
 }
+
+/// A reporter has at most one connection at a time: either one still open, or one that was lost
+/// and is waiting for its loss to be pushed. The sender is the one paired with that connection's
+/// receiver.
+enum ReporterState {
+    Connected(OneshotSender<()>),
+    PendingDisconnection(OneshotSender<()>),
+}
+
 impl CelestiaState {
     pub fn new(
         celestia_private_key: SecretBox<StaticKey>,
@@ -87,19 +93,20 @@ impl CelestiaState {
                 notification_sender.clone(),
             ),
             notification_sender,
-            connections: Mutex::default(),
-            pending_disconnections: Mutex::default(),
+            reporters: Mutex::default(),
         }
     }
 
-    /// Registers the connection whose receiver `new_sender` pairs with. Returns the sender of the
-    /// reporter's previous connection, which this one replaces; dropping it tells that connection.
+    /// Registers the connection whose receiver `new_sender` pairs with and returns the reporter's
+    /// previous state: dropping a connected sender ends that connection, and dropping a pending
+    /// sender cancels the loss push.
     fn register(
         &self,
         reporter: &Reporter,
         new_sender: OneshotSender<()>,
-    ) -> Option<OneshotSender<()>> {
-        self.lock_connections().insert(reporter.clone(), new_sender)
+    ) -> Option<ReporterState> {
+        self.lock_reporters()
+            .insert(reporter.clone(), ReporterState::Connected(new_sender))
     }
 
     /// Forgets the connection whose sender `new_receiver` pairs with and returns that sender;
@@ -109,26 +116,17 @@ impl CelestiaState {
         reporter: &Reporter,
         new_receiver: &mut OneshotReceiver<()>,
     ) -> Option<OneshotSender<()>> {
-        let mut connections = self.lock_connections();
+        let mut reporters = self.lock_reporters();
         // Only a replacement drops this connection's sender while it is registered.
-        if matches!(new_receiver.try_recv(), Err(TryRecvError::Closed)) {
+        if matches!(new_receiver.try_recv(), Err(TryRecvError::Closed))
+            || !matches!(reporters.get(reporter), Some(ReporterState::Connected(_)))
+        {
             return None;
         }
-        connections.remove(reporter)
-    }
-
-    fn lock_connections(&self) -> MutexGuard<'_, HashMap<Reporter, OneshotSender<()>>> {
-        self.connections
-            .lock()
-            .expect("nothing panics while holding the connections")
-    }
-
-    /// Returns whether a lost connection of `reporter` was still waiting to be pushed and cancels
-    /// that push.
-    fn cancel_pending_disconnection(&self, reporter: &Reporter) -> bool {
-        self.lock_pending_disconnections()
-            .remove(reporter)
-            .is_some()
+        match reporters.remove(reporter) {
+            Some(ReporterState::Connected(sender)) => Some(sender),
+            _ => None,
+        }
     }
 
     /// Removes the pending disconnect whose sender `receiver` pairs with; `false` if a
@@ -138,17 +136,20 @@ impl CelestiaState {
         reporter: &Reporter,
         receiver: &mut OneshotReceiver<()>,
     ) -> bool {
-        let mut pending = self.lock_pending_disconnections();
+        let mut reporters = self.lock_reporters();
         if matches!(receiver.try_recv(), Err(TryRecvError::Closed)) {
             return false;
         }
-        pending.remove(reporter).is_some()
+        matches!(
+            reporters.remove(reporter),
+            Some(ReporterState::PendingDisconnection(_))
+        )
     }
 
-    fn lock_pending_disconnections(&self) -> MutexGuard<'_, HashMap<Reporter, OneshotSender<()>>> {
-        self.pending_disconnections
+    fn lock_reporters(&self) -> MutexGuard<'_, HashMap<Reporter, ReporterState>> {
+        self.reporters
             .lock()
-            .expect("nothing panics while holding pending disconnections")
+            .expect("nothing panics while holding the reporters")
     }
 }
 
@@ -187,24 +188,27 @@ async fn upgrade(
                         );
                     }
                 };
-            let reconnected_within_delay = state.cancel_pending_disconnection(&reporter);
             let (new_sender, mut new_receiver) = channel();
-            if let Some(previous_sender) = state.register(&reporter, new_sender) {
-                // Dropping it tells the previous connection that it was replaced; that connection
-                // pushes the reconnect once it has ended, so the phone never reads a loss after
-                // the reconnect.
-                drop(previous_sender);
-                info!("Celestia reporter {reporter} reconnected, replacing its old connection");
-            } else if reconnected_within_delay {
-                info!("Celestia reporter {reporter} reconnected before its loss was pushed");
-            } else {
-                info!("Celestia reporter {reporter} connected");
-                enqueue(
-                    &state.notification_sender,
-                    Notification::CelestiaConnected {
-                        reporter: reporter.clone(),
-                    },
-                );
+            match state.register(&reporter, new_sender) {
+                Some(ReporterState::Connected(previous_sender)) => {
+                    // Dropping it tells the previous connection that it was replaced; that
+                    // connection pushes the reconnect once it has ended, so the phone never reads
+                    // a loss after the reconnect.
+                    drop(previous_sender);
+                    info!("Celestia reporter {reporter} reconnected, replacing its old connection");
+                }
+                Some(ReporterState::PendingDisconnection(_cancel_sender)) => {
+                    info!("Celestia reporter {reporter} reconnected before its loss was pushed");
+                }
+                None => {
+                    info!("Celestia reporter {reporter} connected");
+                    enqueue(
+                        &state.notification_sender,
+                        Notification::CelestiaConnected {
+                            reporter: reporter.clone(),
+                        },
+                    );
+                }
             }
             let mut last_message_at = Instant::now();
             let exchange = exchange_batches(
@@ -259,16 +263,25 @@ async fn upgrade(
 }
 
 /// Pushes the loss of `reporter` after `DISCONNECT_NOTIFY_DELAY`, unless a reconnection cancels it
-/// first.
+/// first or a newer connection has already arrived.
 fn schedule_disconnection_notification(
     state: Arc<CelestiaState>,
     reporter: Reporter,
     reason: String,
 ) {
     let (cancel_sender, mut cancel_receiver) = channel();
-    state
-        .lock_pending_disconnections()
-        .insert(reporter.clone(), cancel_sender);
+    {
+        let mut reporters = state.lock_reporters();
+        // A newer connection may have arrived after the old one unregistered; its state must not
+        // be overwritten by this connection's pending loss.
+        if reporters.contains_key(&reporter) {
+            return;
+        }
+        reporters.insert(
+            reporter.clone(),
+            ReporterState::PendingDisconnection(cancel_sender),
+        );
+    }
     spawn(async move {
         select! {
             _ = &mut cancel_receiver => return,
@@ -465,10 +478,6 @@ fn timestamp_seconds(nanoseconds: NonZeroU64) -> u32 {
         .expect("the clock reads a time after 1970-01-01 00:00:01 and before 2106")
 }
 
-fn current_timestamp_seconds() -> u32 {
-    timestamp_seconds(get_current_timestamp_nanoseconds())
-}
-
 async fn receive(socket: &mut WebSocket, limit: Duration) -> Result<Message, ConnectionError> {
     match timeout(limit, socket.recv()).await {
         Ok(Some(Ok(message))) => Ok(message),
@@ -488,43 +497,43 @@ const LATENCY_REPORTS_TABLE: &str = "latency_reports";
 
 #[derive(Debug, Serialize, Deserialize, Row)]
 struct ProcessSampleRow {
-    pub timestamp: u32,
-    pub received_at: u32,
+    timestamp: u32,
+    received_at: u32,
     /// The column is `server` in ClickHouse: to a reader of the samples the machine is a server,
     /// though Phanes still knows it as the client that reported them.
     #[serde(rename = "server")]
-    pub client: String,
-    pub process: String,
-    pub sequence: u64,
-    pub sample_index: u32,
-    pub cpu_percent: f32,
-    pub anonymous_memory_bytes: u64,
-    pub file_memory_bytes: u64,
-    pub shared_memory_bytes: u64,
-    pub open_file_descriptors: u32,
-    pub voluntary_context_switches_per_second: f32,
-    pub involuntary_context_switches_per_second: f32,
-    pub tcp_received_bytes_per_second: f32,
-    pub tcp_sent_bytes_per_second: f32,
-    pub thread_count: u32,
-    pub sampling_duration_microseconds: u32,
+    client: String,
+    process: String,
+    sequence: u64,
+    sample_index: u32,
+    cpu_percent: f32,
+    anonymous_memory_bytes: u64,
+    file_memory_bytes: u64,
+    shared_memory_bytes: u64,
+    open_file_descriptors: u32,
+    voluntary_context_switches_per_second: f32,
+    involuntary_context_switches_per_second: f32,
+    tcp_received_bytes_per_second: f32,
+    tcp_sent_bytes_per_second: f32,
+    thread_count: u32,
+    sampling_duration_microseconds: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize, Row)]
 struct ThreadSampleRow {
-    pub timestamp: u32,
-    pub received_at: u32,
+    timestamp: u32,
+    received_at: u32,
     /// The column is `server` in ClickHouse; see `ProcessSampleRow`.
     #[serde(rename = "server")]
-    pub client: String,
-    pub process: String,
-    pub sequence: u64,
-    pub sample_index: u32,
-    pub thread_id: u32,
-    pub thread_name: String,
-    pub cpu_percent: f32,
-    pub voluntary_context_switches_per_second: f32,
-    pub involuntary_context_switches_per_second: f32,
+    client: String,
+    process: String,
+    sequence: u64,
+    sample_index: u32,
+    thread_id: u32,
+    thread_name: String,
+    cpu_percent: f32,
+    voluntary_context_switches_per_second: f32,
+    involuntary_context_switches_per_second: f32,
 }
 
 /// One window's latency percentiles for one ring, as stored in `latency_reports`; see
@@ -532,65 +541,65 @@ struct ThreadSampleRow {
 /// window that had negative network samples.
 #[derive(Debug, Serialize, Deserialize, Row)]
 struct LatencyReportRow {
-    pub window_start: u32,
-    pub window_end: u32,
-    pub received_at: u32,
+    window_start: u32,
+    window_end: u32,
+    received_at: u32,
     /// The column is `server` in ClickHouse; see `ProcessSampleRow`.
     #[serde(rename = "server")]
-    pub client: String,
-    pub process: String,
-    pub commit_hash: String,
-    pub exchange: String,
-    pub underlying_type: String,
-    pub market_data_type: String,
-    pub sample_count: u32,
-    pub provider_p50_nanoseconds: u64,
-    pub provider_p90_nanoseconds: u64,
-    pub provider_p99_nanoseconds: u64,
-    pub provider_p999_nanoseconds: u64,
-    pub provider_max_nanoseconds: u64,
-    pub provider_wait_p50_nanoseconds: u64,
-    pub provider_wait_p90_nanoseconds: u64,
-    pub provider_wait_p99_nanoseconds: u64,
-    pub provider_wait_p999_nanoseconds: u64,
-    pub provider_wait_max_nanoseconds: u64,
-    pub provider_decode_p50_nanoseconds: u64,
-    pub provider_decode_p90_nanoseconds: u64,
-    pub provider_decode_p99_nanoseconds: u64,
-    pub provider_decode_p999_nanoseconds: u64,
-    pub provider_decode_max_nanoseconds: u64,
-    pub provider_parse_p50_nanoseconds: u64,
-    pub provider_parse_p90_nanoseconds: u64,
-    pub provider_parse_p99_nanoseconds: u64,
-    pub provider_parse_p999_nanoseconds: u64,
-    pub provider_parse_max_nanoseconds: u64,
-    pub provider_queue_p50_nanoseconds: u64,
-    pub provider_queue_p90_nanoseconds: u64,
-    pub provider_queue_p99_nanoseconds: u64,
-    pub provider_queue_p999_nanoseconds: u64,
-    pub provider_queue_max_nanoseconds: u64,
-    pub transport_p50_nanoseconds: u64,
-    pub transport_p90_nanoseconds: u64,
-    pub transport_p99_nanoseconds: u64,
-    pub transport_p999_nanoseconds: u64,
-    pub transport_max_nanoseconds: u64,
-    pub internal_p50_nanoseconds: u64,
-    pub internal_p90_nanoseconds: u64,
-    pub internal_p99_nanoseconds: u64,
-    pub internal_p999_nanoseconds: u64,
-    pub internal_max_nanoseconds: u64,
-    pub strategy_parse_p50_nanoseconds: u64,
-    pub strategy_parse_p90_nanoseconds: u64,
-    pub strategy_parse_p99_nanoseconds: u64,
-    pub strategy_parse_p999_nanoseconds: u64,
-    pub strategy_parse_max_nanoseconds: u64,
-    pub network_p50_nanoseconds: Option<u64>,
-    pub network_p90_nanoseconds: Option<u64>,
-    pub network_p99_nanoseconds: Option<u64>,
-    pub network_p999_nanoseconds: Option<u64>,
-    pub network_max_nanoseconds: Option<u64>,
-    pub negative_network_sample_count: u32,
-    pub steal_percent: f32,
+    client: String,
+    process: String,
+    commit_hash: String,
+    exchange: String,
+    underlying_type: String,
+    market_data_type: String,
+    sample_count: u32,
+    provider_p50_nanoseconds: u64,
+    provider_p90_nanoseconds: u64,
+    provider_p99_nanoseconds: u64,
+    provider_p999_nanoseconds: u64,
+    provider_max_nanoseconds: u64,
+    provider_wait_p50_nanoseconds: u64,
+    provider_wait_p90_nanoseconds: u64,
+    provider_wait_p99_nanoseconds: u64,
+    provider_wait_p999_nanoseconds: u64,
+    provider_wait_max_nanoseconds: u64,
+    provider_decode_p50_nanoseconds: u64,
+    provider_decode_p90_nanoseconds: u64,
+    provider_decode_p99_nanoseconds: u64,
+    provider_decode_p999_nanoseconds: u64,
+    provider_decode_max_nanoseconds: u64,
+    provider_parse_p50_nanoseconds: u64,
+    provider_parse_p90_nanoseconds: u64,
+    provider_parse_p99_nanoseconds: u64,
+    provider_parse_p999_nanoseconds: u64,
+    provider_parse_max_nanoseconds: u64,
+    provider_queue_p50_nanoseconds: u64,
+    provider_queue_p90_nanoseconds: u64,
+    provider_queue_p99_nanoseconds: u64,
+    provider_queue_p999_nanoseconds: u64,
+    provider_queue_max_nanoseconds: u64,
+    transport_p50_nanoseconds: u64,
+    transport_p90_nanoseconds: u64,
+    transport_p99_nanoseconds: u64,
+    transport_p999_nanoseconds: u64,
+    transport_max_nanoseconds: u64,
+    internal_p50_nanoseconds: u64,
+    internal_p90_nanoseconds: u64,
+    internal_p99_nanoseconds: u64,
+    internal_p999_nanoseconds: u64,
+    internal_max_nanoseconds: u64,
+    strategy_parse_p50_nanoseconds: u64,
+    strategy_parse_p90_nanoseconds: u64,
+    strategy_parse_p99_nanoseconds: u64,
+    strategy_parse_p999_nanoseconds: u64,
+    strategy_parse_max_nanoseconds: u64,
+    network_p50_nanoseconds: Option<u64>,
+    network_p90_nanoseconds: Option<u64>,
+    network_p99_nanoseconds: Option<u64>,
+    network_p999_nanoseconds: Option<u64>,
+    network_max_nanoseconds: Option<u64>,
+    negative_network_sample_count: u32,
+    steal_percent: f32,
 }
 
 /// Write the process rows, the thread rows and the latency rows, each table only when this batch
@@ -601,7 +610,7 @@ async fn insert_batch(
     reporter: &Reporter,
     batch: &Batch,
 ) -> Result<(), ClickHouseError> {
-    let received_at = current_timestamp_seconds();
+    let received_at = timestamp_seconds(get_current_timestamp_nanoseconds());
     let (process_rows, thread_rows) =
         process_and_thread_rows_from_batch(reporter, batch, received_at);
     if !process_rows.is_empty() {
@@ -612,96 +621,9 @@ async fn insert_batch(
             .insert(THREAD_SAMPLES_TABLE, &thread_rows)
             .await?;
     }
-    let latency_rows = latency_rows_from_batch(reporter, batch, received_at);
-    if !latency_rows.is_empty() {
-        irminsul_client
-            .insert(LATENCY_REPORTS_TABLE, &latency_rows)
-            .await?;
-    }
-    Ok(())
-}
-
-/// A batch belongs to one reporter, so every row carries the same client and process. Process
-/// samples keep their order as `sample_index`, which is their position in the batch even when
-/// latency reports sit between them; threads keep the sample's index and their own id.
-fn process_and_thread_rows_from_batch(
-    reporter: &Reporter,
-    batch: &Batch,
-    received_at: u32,
-) -> (Vec<ProcessSampleRow>, Vec<ThreadSampleRow>) {
-    let mut process_rows = Vec::with_capacity(batch.samples.len());
-    let mut thread_rows = Vec::new();
-    for (index, sample) in batch.samples.iter().enumerate() {
-        let Sample::Process(sample) = sample else {
-            continue;
-        };
-        let sample_index = u32::try_from(index).expect("a batch has fewer than u32::MAX samples");
-        process_rows.push(process_row(
-            reporter,
-            sample,
-            batch.sequence,
-            sample_index,
-            received_at,
-        ));
-        for thread in &sample.threads {
-            thread_rows.push(ThreadSampleRow {
-                timestamp: sample.timestamp_seconds.get(),
-                received_at,
-                client: reporter.client.as_str().to_owned(),
-                process: reporter.process_name.clone(),
-                sequence: batch.sequence,
-                sample_index,
-                thread_id: thread.thread_id,
-                thread_name: thread.name.clone(),
-                cpu_percent: thread.cpu_percent,
-                voluntary_context_switches_per_second: thread.voluntary_context_switches_per_second,
-                involuntary_context_switches_per_second: thread
-                    .involuntary_context_switches_per_second,
-            });
-        }
-    }
-    (process_rows, thread_rows)
-}
-
-fn process_row(
-    reporter: &Reporter,
-    sample: &ProcessMetrics,
-    sequence: u64,
-    sample_index: u32,
-    received_at: u32,
-) -> ProcessSampleRow {
-    let kibibytes_to_bytes = |kibibytes: u32| u64::from(kibibytes) * 1024;
-    ProcessSampleRow {
-        timestamp: sample.timestamp_seconds.get(),
-        received_at,
-        client: reporter.client.as_str().to_owned(),
-        process: reporter.process_name.clone(),
-        sequence,
-        sample_index,
-        cpu_percent: sample.cpu_percent,
-        anonymous_memory_bytes: kibibytes_to_bytes(sample.memory.anonymous_kibibytes),
-        file_memory_bytes: kibibytes_to_bytes(sample.memory.file_kibibytes),
-        shared_memory_bytes: kibibytes_to_bytes(sample.memory.shared_memory_kibibytes),
-        open_file_descriptors: sample.open_file_descriptors,
-        voluntary_context_switches_per_second: sample.voluntary_context_switches_per_second,
-        involuntary_context_switches_per_second: sample.involuntary_context_switches_per_second,
-        tcp_received_bytes_per_second: sample.tcp_received_bytes_per_second,
-        tcp_sent_bytes_per_second: sample.tcp_sent_bytes_per_second,
-        thread_count: u32::try_from(sample.threads.len())
-            .expect("a process has fewer than u32::MAX threads"),
-        sampling_duration_microseconds: sample.sampling_duration_microseconds,
-    }
-}
-
-/// A latency report belongs to one reporting window of the reporter; it becomes one row per ring
-/// that had samples. Rings without samples are absent from the report, and a report with no rings
-/// writes nothing.
-fn latency_rows_from_batch(
-    reporter: &Reporter,
-    batch: &Batch,
-    received_at: u32,
-) -> Vec<LatencyReportRow> {
-    let mut rows = Vec::new();
+    // A latency report becomes one row per ring that had samples; rings without samples are absent
+    // from the report, and a report with no rings writes nothing.
+    let mut latency_rows = Vec::new();
     for sample in &batch.samples {
         let Sample::Latency(report) = sample else {
             continue;
@@ -710,7 +632,7 @@ fn latency_rows_from_batch(
         let window_end = timestamp_seconds(report.window_end_nanoseconds);
         for (ring_key, percentiles) in &report.latencies {
             let network_option = percentiles.network;
-            rows.push(LatencyReportRow {
+            latency_rows.push(LatencyReportRow {
                 window_start,
                 window_end,
                 received_at,
@@ -775,7 +697,68 @@ fn latency_rows_from_batch(
             });
         }
     }
-    rows
+    if !latency_rows.is_empty() {
+        irminsul_client
+            .insert(LATENCY_REPORTS_TABLE, &latency_rows)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A batch belongs to one reporter, so every row carries the same client and process. Process
+/// samples keep their order as `sample_index`, which is their position in the batch even when
+/// latency reports sit between them; threads keep the sample's index and their own id.
+fn process_and_thread_rows_from_batch(
+    reporter: &Reporter,
+    batch: &Batch,
+    received_at: u32,
+) -> (Vec<ProcessSampleRow>, Vec<ThreadSampleRow>) {
+    let mut process_rows = Vec::with_capacity(batch.samples.len());
+    let mut thread_rows = Vec::new();
+    let kibibytes_to_bytes = |kibibytes: u32| u64::from(kibibytes) * 1024;
+    for (index, sample) in batch.samples.iter().enumerate() {
+        let Sample::Process(sample) = sample else {
+            continue;
+        };
+        let sample_index = u32::try_from(index).expect("a batch has fewer than u32::MAX samples");
+        process_rows.push(ProcessSampleRow {
+            timestamp: sample.timestamp_seconds.get(),
+            received_at,
+            client: reporter.client.as_str().to_owned(),
+            process: reporter.process_name.clone(),
+            sequence: batch.sequence,
+            sample_index,
+            cpu_percent: sample.cpu_percent,
+            anonymous_memory_bytes: kibibytes_to_bytes(sample.memory.anonymous_kibibytes),
+            file_memory_bytes: kibibytes_to_bytes(sample.memory.file_kibibytes),
+            shared_memory_bytes: kibibytes_to_bytes(sample.memory.shared_memory_kibibytes),
+            open_file_descriptors: sample.open_file_descriptors,
+            voluntary_context_switches_per_second: sample.voluntary_context_switches_per_second,
+            involuntary_context_switches_per_second: sample.involuntary_context_switches_per_second,
+            tcp_received_bytes_per_second: sample.tcp_received_bytes_per_second,
+            tcp_sent_bytes_per_second: sample.tcp_sent_bytes_per_second,
+            thread_count: u32::try_from(sample.threads.len())
+                .expect("a process has fewer than u32::MAX threads"),
+            sampling_duration_microseconds: sample.sampling_duration_microseconds,
+        });
+        for thread in &sample.threads {
+            thread_rows.push(ThreadSampleRow {
+                timestamp: sample.timestamp_seconds.get(),
+                received_at,
+                client: reporter.client.as_str().to_owned(),
+                process: reporter.process_name.clone(),
+                sequence: batch.sequence,
+                sample_index,
+                thread_id: thread.thread_id,
+                thread_name: thread.name.clone(),
+                cpu_percent: thread.cpu_percent,
+                voluntary_context_switches_per_second: thread.voluntary_context_switches_per_second,
+                involuntary_context_switches_per_second: thread
+                    .involuntary_context_switches_per_second,
+            });
+        }
+    }
+    (process_rows, thread_rows)
 }
 
 #[cfg(test)]

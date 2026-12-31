@@ -12,6 +12,7 @@ mod signing;
 mod user_data;
 
 use std::collections::HashSet;
+use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -31,7 +32,7 @@ use layline::gnosis::binance::BinanceApiKey;
 use layline::gnosis::client::GnosisClient;
 use layline::time::RealClock;
 use layline::types::UnderlyingType;
-use layline::websocket::{Heartbeat, Keepalive, TungsteniteClient};
+use layline::websocket::{Heartbeat, Keepalive, Message, TungsteniteClient};
 use listen_key::HttpListenKeySource;
 pub(crate) use order_entry::BinanceOrderEntry;
 use user_data::{FuturesUserDataStream, SpotUserDataStream};
@@ -62,6 +63,19 @@ pub(super) const HEARTBEAT: Heartbeat = Heartbeat {
     connect_timeout: Duration::from_secs(10),
     keepalive: Keepalive::PingFrame,
 };
+
+pub(super) fn log_received_message(stream: impl Display, message: Message) {
+    match message {
+        Message::Text(text) => info!("received Binance {stream} message: {text}"),
+        Message::Binary(bytes) => {
+            let byte_count = bytes.len();
+            info!("received Binance {stream} binary message: {byte_count} bytes");
+        }
+        _ => {
+            unreachable!("WebSocketConnection::next_message returns only Text or Binary frames");
+        }
+    }
+}
 
 /// Fetches the Binance trading Gnosis from Phanes, retrying with exponential backoff if Phanes is
 /// temporarily unreachable at startup.

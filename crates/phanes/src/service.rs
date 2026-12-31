@@ -9,22 +9,12 @@ pub enum Service {
     Celestia,
 }
 
-/// Logs are English, push notifications Chinese.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Language {
-    English,
-    Chinese,
-}
-
 impl Service {
-    pub fn to_string(self, language: Language) -> String {
-        match (self, language) {
-            (Self::Gnosis, Language::English) => "Gnosis",
-            (Self::Gnosis, Language::Chinese) => "神之心请求",
-            (Self::Celestia, Language::English) => "Celestia",
-            (Self::Celestia, Language::Chinese) => "天空岛监控连接",
+    pub fn chinese_name(self) -> &'static str {
+        match self {
+            Self::Gnosis => "神之心请求",
+            Self::Celestia => "天空岛监控连接",
         }
-        .to_owned()
     }
 }
 
@@ -33,13 +23,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn service_names_in_both_languages() {
-        assert_eq!(Service::Gnosis.to_string(Language::English), "Gnosis");
-        assert_eq!(Service::Gnosis.to_string(Language::Chinese), "神之心请求");
-        assert_eq!(Service::Celestia.to_string(Language::English), "Celestia");
-        assert_eq!(
-            Service::Celestia.to_string(Language::Chinese),
-            "天空岛监控连接"
-        );
+    fn service_names_in_chinese() {
+        assert_eq!(Service::Gnosis.chinese_name(), "神之心请求");
+        assert_eq!(Service::Celestia.chinese_name(), "天空岛监控连接");
     }
 }

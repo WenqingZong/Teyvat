@@ -3167,7 +3167,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strategy",
- "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",

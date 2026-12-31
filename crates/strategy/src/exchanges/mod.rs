@@ -108,7 +108,6 @@ pub(crate) struct ExecutionWorkerInit<Keys> {
     pub housekeeping_runtime: Handle,
     pub key_provider: Keys,
     pub command_receiver: SpscReceiver<OrderCommand>,
-    pub command_wakeup_option: Option<Arc<Notify>>,
     pub event_sender: SpscSender<ExecutionEvent>,
 }
 
@@ -127,7 +126,7 @@ pub(crate) fn spawn_execution_worker<Keys: BinanceKeyProvider>(
         .build()
         .context("failed to build the execution worker runtime")?;
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-    let command_wakeup_option = init.command_wakeup_option.clone();
+    let command_wakeup_option = init.command_receiver.wakeup_notify();
     let execution_cpu_option = init.execution_cpu_option;
     let demo = init.demo;
 
@@ -138,7 +137,7 @@ pub(crate) fn spawn_execution_worker<Keys: BinanceKeyProvider>(
                 pin_current_thread(cpu_id).expect("the affinity config was validated at startup");
             }
             info!("execution worker started (busy_poll={busy_poll}, demo={demo})");
-            runtime.block_on(run_execution_worker(init, busy_poll, shutdown_receiver));
+            runtime.block_on(run_execution_worker(init, shutdown_receiver));
             info!("execution worker stopped");
         })
         .context("failed to spawn the execution worker thread")?;
@@ -152,7 +151,6 @@ pub(crate) fn spawn_execution_worker<Keys: BinanceKeyProvider>(
 
 async fn run_execution_worker<Keys: BinanceKeyProvider>(
     init: ExecutionWorkerInit<Keys>,
-    busy_poll: bool,
     mut shutdown_receiver: watch::Receiver<bool>,
 ) {
     let ExecutionWorkerInit {
@@ -162,7 +160,6 @@ async fn run_execution_worker<Keys: BinanceKeyProvider>(
         housekeeping_runtime,
         key_provider,
         command_receiver,
-        command_wakeup_option,
         event_sender,
     } = init;
     let event_sender = Arc::new(Mutex::new(event_sender));
@@ -234,15 +231,7 @@ async fn run_execution_worker<Keys: BinanceKeyProvider>(
     }
 
     let emitter = make_emitter(&event_sender);
-    drive_command_ring(
-        command_receiver,
-        command_wakeup_option,
-        busy_poll,
-        &router,
-        &emitter,
-        &mut shutdown_receiver,
-    )
-    .await;
+    drive_command_ring(command_receiver, &router, &emitter, &mut shutdown_receiver).await;
 
     drop(router);
     for task in tasks {
@@ -254,12 +243,11 @@ async fn run_execution_worker<Keys: BinanceKeyProvider>(
 /// runtime never parks, or sleeping on `Notify` when unpinned and idle.
 pub(crate) async fn drive_command_ring(
     mut command_receiver: SpscReceiver<OrderCommand>,
-    command_wakeup_option: Option<Arc<Notify>>,
-    busy_poll: bool,
     router: &CommandRouter,
     emit_event: &impl Fn(ExecutionEvent),
     shutdown_receiver: &mut watch::Receiver<bool>,
 ) {
+    let wakeup_option = command_receiver.wakeup_notify();
     loop {
         if *shutdown_receiver.borrow() {
             return;
@@ -273,22 +261,22 @@ pub(crate) async fn drive_command_ring(
             drained += 1;
         }
 
-        if busy_poll || drained > 0 {
+        if drained > 0 {
             yield_now().await;
             continue;
         }
 
-        if let Some(notify) = &command_wakeup_option {
-            let notified = notify.notified();
-            if !command_receiver.prepare_park() {
-                continue;
-            }
-            tokio::select! {
-                () = notified => {}
-                () = wait_for_shutdown(shutdown_receiver) => return,
-            }
-        } else {
+        let Some(notify) = &wakeup_option else {
             yield_now().await;
+            continue;
+        };
+        let notified = notify.notified();
+        if !command_receiver.prepare_park() {
+            continue;
+        }
+        tokio::select! {
+            () = notified => {}
+            () = wait_for_shutdown(shutdown_receiver) => return,
         }
     }
 }
@@ -405,7 +393,7 @@ mod tests {
             }
         }
 
-        let (mut command_sender, command_receiver, wakeup) = spsc_channel_with_wakeup(8);
+        let (mut command_sender, command_receiver) = spsc_channel_with_wakeup(8);
         let (event_sender, mut event_receiver) = spsc_channel(8);
         let venue_market_keys = HashSet::from([VenueMarketKey {
             exchange: Exchange::Okx,
@@ -419,7 +407,6 @@ mod tests {
             housekeeping_runtime: Handle::current(),
             key_provider: UnusedKeyProvider,
             command_receiver,
-            command_wakeup_option: Some(wakeup),
             event_sender,
         })
         .expect("execution worker spawns");
@@ -481,8 +468,6 @@ mod tests {
         let driver = tokio::spawn(async move {
             drive_command_ring(
                 command_receiver,
-                None,
-                true,
                 &router,
                 &|event| events.lock().expect("lock").push(event),
                 &mut shutdown_receiver,
@@ -513,7 +498,6 @@ mod tests {
             housekeeping_runtime: Handle::current(),
             key_provider: PendingKeyProvider,
             command_receiver: binance_cmd_rx,
-            command_wakeup_option: None,
             event_sender: binance_evt_tx,
         })
         .expect("binance worker spawns");

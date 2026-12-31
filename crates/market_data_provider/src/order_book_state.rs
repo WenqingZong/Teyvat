@@ -217,25 +217,14 @@ impl OrderBookState {
             self.buffered.push_back(update);
             return OrderBookUpdateOutcome::Buffered;
         }
-        if update.last_sequence <= self.last_sequence {
-            return OrderBookUpdateOutcome::Ignored;
-        }
-        if update.first_sequence > self.last_sequence + 1 {
-            self.reset();
-            self.buffered.push_back(update);
-            return OrderBookUpdateOutcome::NeedsSnapshot;
-        }
-        apply_side_levels(&mut self.bids, update.bids.iter().copied(), true);
-        apply_side_levels(&mut self.asks, update.asks.iter().copied(), false);
-        self.last_sequence = update.last_sequence;
-        if let Some((best_bid, best_ask)) = self.crossed_prices() {
-            self.reset();
-            return OrderBookUpdateOutcome::CrossedBook { best_bid, best_ask };
-        }
-        OrderBookUpdateOutcome::Published {
-            exchange_time_nanoseconds: update.exchange_time_nanoseconds,
-            latency_metric: update.latency_metric,
-        }
+        self.apply_synced_update(
+            update.first_sequence,
+            update.last_sequence,
+            update.exchange_time_nanoseconds,
+            update.latency_metric,
+            update.bids,
+            update.asks,
+        )
     }
 
     /// Zero-allocation fast path for live diffs on an already-synced book: streams decoded levels

@@ -102,7 +102,8 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
     let (kline_history_sender, kline_history_receiver) = unbounded_channel::<KlineHistories>();
     let runtime = StrategyNonHotPathRuntime::start(&strategy_config)?;
     let handle = runtime.handle();
-    let row_sender = start_writer(&handle, irminsul_client);
+    let (row_sender, row_receiver) = unbounded_channel();
+    handle.spawn(run_writer(row_receiver, irminsul_client));
     let kline_history_fetch_option = kline_history_client_option.map(|client| KlineHistoryFetch {
         client,
         instruments: kline_instruments,
@@ -121,7 +122,9 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
 struct Recorder {
     rows: UnboundedSender<RecorderRow>,
     windows: HashMap<Instrument, OrderBookWindow>,
-    kline_merge: KlineMerge,
+    /// Live bars held until history arrives, so history and live can be merged and deduplicated by
+    /// open time. `None` once history is loaded, so the buffer is dropped with its last use.
+    buffered_live_option: Option<HashMap<Instrument, BTreeMap<NonZeroU64, Kline>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +143,7 @@ impl Recorder {
         Self {
             rows,
             windows: HashMap::new(),
-            kline_merge: KlineMerge::default(),
+            buffered_live_option: Some(HashMap::new()),
         }
     }
 
@@ -151,7 +154,14 @@ impl Recorder {
     }
 
     fn on_kline(&mut self, kline: &Kline) {
-        if self.kline_merge.accept_live(kline) {
+        // A live copy of a history bar that arrives after history is loaded is written again; the
+        // `klines` table's `ReplacingMergeTree` collapses rows that share an open time.
+        if let Some(buffered_live) = &mut self.buffered_live_option {
+            buffered_live
+                .entry(kline.instrument)
+                .or_default()
+                .insert(kline.open_time_nanoseconds, *kline);
+        } else {
             self.send_kline(kline);
         }
         let start_nanoseconds = kline.close_time_nanoseconds.get();
@@ -168,8 +178,31 @@ impl Recorder {
     }
 
     fn on_kline_history(&mut self, histories: KlineHistories) {
+        let Some(mut buffered_live) = self.buffered_live_option.take() else {
+            panic!("k line history is loaded once");
+        };
         let instrument_count = histories.len();
-        let klines = self.kline_merge.finish_history(histories);
+        let mut klines = Vec::new();
+        for (instrument, result) in histories {
+            let history = match result {
+                Ok(history) => history,
+                Err(reason) => {
+                    warn!("failed to fetch k line history for {instrument}: {reason}");
+                    Vec::new()
+                }
+            };
+            let live = buffered_live.remove(&instrument).unwrap_or_default();
+            let mut merged: BTreeMap<NonZeroU64, Kline> = history
+                .into_iter()
+                .map(|kline| (kline.open_time_nanoseconds, kline))
+                .collect();
+            merged.extend(live);
+            klines.extend(merged.into_values());
+        }
+        // An instrument absent from the response has no history; its buffered live bars still count.
+        for live in buffered_live.into_values() {
+            klines.extend(live.into_values());
+        }
         let kline_count = klines.len();
         info!(
             "merged {kline_count} k lines for {instrument_count} instruments from history and buffered live data"
@@ -204,73 +237,6 @@ impl Recorder {
             order_book,
             exchange_time_nanoseconds,
         )));
-    }
-}
-
-#[derive(Default)]
-struct KlineMerge {
-    history_loaded: bool,
-    buffered_live: HashMap<Instrument, BTreeMap<NonZeroU64, Kline>>,
-}
-
-impl KlineMerge {
-    /// Whether this live bar should be written now. Until history arrives every live bar is held so
-    /// history and live can be merged and deduplicated by open time. A live copy of a history bar
-    /// that arrives after history is loaded is written again; the `klines` table's
-    /// `ReplacingMergeTree` collapses rows that share an open time.
-    fn accept_live(&mut self, kline: &Kline) -> bool {
-        if !self.history_loaded {
-            self.buffered_live
-                .entry(kline.instrument)
-                .or_default()
-                .insert(kline.open_time_nanoseconds, *kline);
-            return false;
-        }
-        true
-    }
-
-    fn finish_history(&mut self, histories: KlineHistories) -> Vec<Kline> {
-        assert!(!self.history_loaded, "k line history is loaded once");
-        let mut rows = Vec::new();
-        for (instrument, result) in histories {
-            let history = match result {
-                Ok(history) => history,
-                Err(reason) => {
-                    warn!("failed to fetch k line history for {instrument}: {reason}");
-                    Vec::new()
-                }
-            };
-            let live = self.buffered_live.remove(&instrument).unwrap_or_default();
-            rows.extend(Self::merge_history_and_live(history, live));
-        }
-        // An instrument absent from the response has no history; its buffered live bars still count.
-        for (_, live) in self.buffered_live.drain() {
-            rows.extend(live.into_values());
-        }
-        self.history_loaded = true;
-        rows
-    }
-
-    fn merge_history_and_live(
-        history: Vec<Kline>,
-        live: BTreeMap<NonZeroU64, Kline>,
-    ) -> Vec<Kline> {
-        let mut merged: BTreeMap<NonZeroU64, Kline> = history
-            .into_iter()
-            .map(|kline| (kline.open_time_nanoseconds, kline))
-            .collect();
-        merged.extend(live);
-        merged.into_values().collect()
-    }
-}
-
-impl MarketDataConsumer for Recorder {
-    fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
-        match data {
-            MarketData::Kline(kline) => self.on_kline(kline),
-            MarketData::OrderBook(order_book) => self.on_order_book(order_book),
-            _ => {}
-        }
     }
 }
 
@@ -311,9 +277,13 @@ impl MarketDataConsumer for RecorderConsumer {
         }
     }
 
-    fn on_market_data(&mut self, data: &MarketData, received_at_nanoseconds: NonZeroU64) {
+    fn on_market_data(&mut self, data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
         self.drain_history();
-        self.recorder.on_market_data(data, received_at_nanoseconds);
+        match data {
+            MarketData::Kline(kline) => self.recorder.on_kline(kline),
+            MarketData::OrderBook(order_book) => self.recorder.on_order_book(order_book),
+            _ => {}
+        }
     }
 
     fn on_idle(&mut self, _now_nanoseconds: NonZeroU64) {
@@ -350,8 +320,8 @@ impl KlineRow {
             base: base.to_string(),
             quote: quote.to_string(),
             underlying_type: underlying_type.to_string(),
-            open_time: nanoseconds_to_datetime64(kline.open_time_nanoseconds),
-            close_time: nanoseconds_to_datetime64(kline.close_time_nanoseconds),
+            open_time: nanoseconds_to_datetime64(kline.open_time_nanoseconds.get()),
+            close_time: nanoseconds_to_datetime64(kline.close_time_nanoseconds.get()),
             open_price: decimal_to_i128(kline.open_price),
             high_price: decimal_to_i128(kline.high_price),
             low_price: decimal_to_i128(kline.low_price),
@@ -384,40 +354,33 @@ impl OrderBookRow {
             quote,
             underlying_type,
         } = order_book.instrument;
+        let (bid_prices, bid_sizes) = order_book
+            .bids()
+            .iter()
+            .map(|level| (decimal_to_i128(level.price), decimal_to_i128(level.size)))
+            .unzip();
+        let (ask_prices, ask_sizes) = order_book
+            .asks()
+            .iter()
+            .map(|level| (decimal_to_i128(level.price), decimal_to_i128(level.size)))
+            .unzip();
         Self {
             exchange: exchange.to_string(),
             base: base.to_string(),
             quote: quote.to_string(),
             underlying_type: underlying_type.to_string(),
-            exchange_time: i64::try_from(exchange_time_nanoseconds)
-                .expect("a nanosecond timestamp fits into DateTime64"),
+            exchange_time: nanoseconds_to_datetime64(exchange_time_nanoseconds),
             sequence: order_book.sequence,
-            bid_prices: order_book
-                .bids()
-                .iter()
-                .map(|level| decimal_to_i128(level.price))
-                .collect(),
-            bid_sizes: order_book
-                .bids()
-                .iter()
-                .map(|level| decimal_to_i128(level.size))
-                .collect(),
-            ask_prices: order_book
-                .asks()
-                .iter()
-                .map(|level| decimal_to_i128(level.price))
-                .collect(),
-            ask_sizes: order_book
-                .asks()
-                .iter()
-                .map(|level| decimal_to_i128(level.size))
-                .collect(),
+            bid_prices,
+            bid_sizes,
+            ask_prices,
+            ask_sizes,
         }
     }
 }
 
-fn nanoseconds_to_datetime64(nanoseconds: NonZeroU64) -> i64 {
-    i64::try_from(nanoseconds.get()).expect("a nanosecond timestamp fits into DateTime64")
+fn nanoseconds_to_datetime64(nanoseconds: u64) -> i64 {
+    i64::try_from(nanoseconds).expect("a nanosecond timestamp fits into DateTime64")
 }
 
 fn decimal_to_i128(value: FixedDecimal) -> i128 {
@@ -425,12 +388,6 @@ fn decimal_to_i128(value: FixedDecimal) -> i128 {
     i128::from(value.raw())
         .checked_mul(factor)
         .expect("the fixed decimal fits into ClickHouse Decimal128(12)")
-}
-
-fn start_writer(runtime: &Handle, client: IrminsulClient) -> UnboundedSender<RecorderRow> {
-    let (sender, receiver) = unbounded_channel();
-    runtime.spawn(run_writer(receiver, client));
-    sender
 }
 
 async fn run_writer(mut receiver: UnboundedReceiver<RecorderRow>, client: IrminsulClient) {
@@ -446,24 +403,24 @@ async fn run_writer(mut receiver: UnboundedReceiver<RecorderRow>, client: Irmins
                 Some(RecorderRow::OrderBook(row)) => order_books.push(row),
                 None => break,
             },
-            _ = ticker.tick() => flush(&client, &mut klines, &mut order_books).await,
+            _ = ticker.tick() => {
+                flush_table(&client, KLINES_TABLE, &mut klines).await;
+                flush_table(&client, ORDER_BOOKS_TABLE, &mut order_books).await;
+            }
         }
     }
-    flush(&client, &mut klines, &mut order_books).await;
+    flush_table(&client, KLINES_TABLE, &mut klines).await;
+    flush_table(&client, ORDER_BOOKS_TABLE, &mut order_books).await;
 }
 
-async fn flush(
+async fn flush_table<T: RowOwned + RowWrite>(
     client: &IrminsulClient,
-    klines: &mut Vec<KlineRow>,
-    order_books: &mut Vec<OrderBookRow>,
+    table: &str,
+    rows: &mut Vec<T>,
 ) {
-    if !klines.is_empty() {
-        let rows = take(klines);
-        insert_with_retry(client, KLINES_TABLE, &rows).await;
-    }
-    if !order_books.is_empty() {
-        let rows = take(order_books);
-        insert_with_retry(client, ORDER_BOOKS_TABLE, &rows).await;
+    if !rows.is_empty() {
+        let rows = take(rows);
+        insert_with_retry(client, table, &rows).await;
     }
 }
 

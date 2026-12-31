@@ -50,9 +50,7 @@ pub fn spsc_channel<T>(capacity: usize) -> (SpscSender<T>, SpscReceiver<T>) {
 
 /// Creates a bounded lock-free SPSC ring buffer paired with an async `Notify` handle so an
 /// unpinned consumer can sleep when idle without missing items pushed by the producer.
-pub fn spsc_channel_with_wakeup<T>(
-    capacity: usize,
-) -> (SpscSender<T>, SpscReceiver<T>, Arc<Notify>) {
+pub fn spsc_channel_with_wakeup<T>(capacity: usize) -> (SpscSender<T>, SpscReceiver<T>) {
     let actual_capacity = capacity.max(2).next_power_of_two();
     let (producer, consumer) = RingBuffer::new(actual_capacity);
     let notify = Arc::new(Notify::new());
@@ -69,7 +67,6 @@ pub fn spsc_channel_with_wakeup<T>(
             consumer,
             wakeup_option: Some(wakeup),
         },
-        notify,
     )
 }
 
@@ -111,6 +108,13 @@ impl<T> SpscReceiver<T> {
         }
         true
     }
+
+    /// The async doorbell this receiver parks on, if wakeups are enabled.
+    pub fn wakeup_notify(&self) -> Option<Arc<Notify>> {
+        self.wakeup_option
+            .as_ref()
+            .map(|wakeup| Arc::clone(&wakeup.notify))
+    }
 }
 
 #[cfg(test)]
@@ -146,7 +150,10 @@ mod tests {
 
     #[tokio::test]
     async fn parked_consumer_is_woken_when_producer_sends() {
-        let (mut sender, mut receiver, notify) = spsc_channel_with_wakeup::<u64>(4);
+        let (mut sender, mut receiver) = spsc_channel_with_wakeup::<u64>(4);
+        let notify = receiver
+            .wakeup_notify()
+            .expect("a wakeup channel has a doorbell");
         assert!(receiver.prepare_park());
         let notified = notify.notified();
         assert_eq!(Ok(()), sender.try_send(42));

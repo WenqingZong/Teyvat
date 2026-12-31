@@ -6,6 +6,7 @@
 //! `provider` ends when parsing finishes; `queue` therefore only contains head-of-line waiting
 //! behind earlier frames, never a post-parse publish queue.
 
+use std::array::from_fn;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
@@ -212,59 +213,43 @@ fn histogram() -> Histogram<u64> {
 }
 
 struct Stats {
-    provider_nanoseconds: Histogram<u64>,
-    wait_nanoseconds: Histogram<u64>,
-    decode_nanoseconds: Histogram<u64>,
-    parse_nanoseconds: Histogram<u64>,
-    queue_nanoseconds: Histogram<u64>,
-    sample_count: u64,
+    histograms: [Histogram<u64>; 5],
 }
 
 impl Stats {
     fn new() -> Self {
         Self {
-            provider_nanoseconds: histogram(),
-            wait_nanoseconds: histogram(),
-            decode_nanoseconds: histogram(),
-            parse_nanoseconds: histogram(),
-            queue_nanoseconds: histogram(),
-            sample_count: 0,
+            histograms: from_fn(|_| histogram()),
         }
     }
 
     fn record(&mut self, sample: Sample) {
-        self.provider_nanoseconds
-            .saturating_record(sample.provider_nanoseconds);
-        self.wait_nanoseconds
-            .saturating_record(sample.wait_nanoseconds);
-        self.decode_nanoseconds
-            .saturating_record(sample.decode_nanoseconds);
-        self.parse_nanoseconds
-            .saturating_record(sample.parse_nanoseconds);
-        self.queue_nanoseconds
-            .saturating_record(sample.queue_nanoseconds);
-        self.sample_count += 1;
+        let phases = [
+            sample.provider_nanoseconds,
+            sample.wait_nanoseconds,
+            sample.decode_nanoseconds,
+            sample.parse_nanoseconds,
+            sample.queue_nanoseconds,
+        ];
+        for (histogram, nanoseconds) in self.histograms.iter_mut().zip(phases) {
+            histogram.saturating_record(nanoseconds);
+        }
     }
 
     fn report_and_clear(&mut self) {
-        if self.sample_count == 0 {
+        let [provider_histogram, ..] = &self.histograms;
+        if provider_histogram.is_empty() {
             return;
         }
-        let sample_count = self.sample_count;
-        let provider = format_percentiles(&self.provider_nanoseconds);
-        let wait = format_percentiles(&self.wait_nanoseconds);
-        let decode = format_percentiles(&self.decode_nanoseconds);
-        let parse = format_percentiles(&self.parse_nanoseconds);
-        let queue = format_percentiles(&self.queue_nanoseconds);
+        let sample_count = provider_histogram.len();
+        let [provider, wait, decode, parse, queue] =
+            self.histograms.each_ref().map(format_percentiles);
         info!(
             "baseline n={sample_count} | provider {provider} | wait {wait} | decode {decode} | parse {parse} | queue {queue}"
         );
-        self.sample_count = 0;
-        self.provider_nanoseconds.clear();
-        self.wait_nanoseconds.clear();
-        self.decode_nanoseconds.clear();
-        self.parse_nanoseconds.clear();
-        self.queue_nanoseconds.clear();
+        for histogram in &mut self.histograms {
+            histogram.clear();
+        }
     }
 }
 

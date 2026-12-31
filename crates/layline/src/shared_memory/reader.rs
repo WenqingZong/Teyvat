@@ -23,34 +23,33 @@ const MAX_SLOTS_SCANNED_PER_RING_POLL: usize = 256;
 
 /// Fast O(1) instrument filter on a global SPMC ring: single-instrument rings compare one packed
 /// `u64` in registers without touching a hash map.
-struct InstrumentFilter {
-    single_packed_option: Option<u64>,
-    by_packed: HashMap<u64, Instrument>,
+enum InstrumentFilter {
+    Single(u64, Instrument),
+    Many(HashMap<u64, Instrument>),
 }
 
 impl InstrumentFilter {
     fn new(instruments: HashSet<Instrument>) -> Self {
-        let single_packed_option = (instruments.len() == 1)
-            .then(|| pack_instrument(*instruments.iter().next().expect("length is one")));
-        let by_packed = instruments
-            .into_iter()
-            .map(|instrument| (pack_instrument(instrument), instrument))
-            .collect();
-        Self {
-            single_packed_option,
-            by_packed,
+        if instruments.len() == 1 {
+            let instrument = *instruments.iter().next().expect("length is one");
+            return Self::Single(pack_instrument(instrument), instrument);
         }
+        Self::Many(
+            instruments
+                .into_iter()
+                .map(|instrument| (pack_instrument(instrument), instrument))
+                .collect(),
+        )
     }
 
     #[inline]
     fn match_packed(&self, packed: u64) -> Option<Instrument> {
-        if let Some(single) = self.single_packed_option {
-            if packed == single {
-                return self.by_packed.get(&packed).copied();
+        match self {
+            Self::Single(single_packed, instrument) => {
+                (*single_packed == packed).then_some(*instrument)
             }
-            return None;
+            Self::Many(by_packed) => by_packed.get(&packed).copied(),
         }
-        self.by_packed.get(&packed).copied()
     }
 }
 
@@ -233,12 +232,6 @@ impl MarketDataReader {
                 .then_with(|| left.path.cmp(&right.path))
         });
         Ok(Self { readers })
-    }
-
-    pub fn run<OnData: FnMut(&MarketData, NonZeroU64)>(&self, mut on_data: OnData) -> Result<()> {
-        loop {
-            self.poll(&mut on_data)?;
-        }
     }
 
     /// Dispatches up to a bounded batch of pending messages across all rings in priority order.

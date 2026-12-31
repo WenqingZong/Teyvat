@@ -168,32 +168,21 @@ fn build_rules(
         let filters = symbol["filters"]
             .as_array()
             .expect("an exchange info symbol has filters");
-        let price_filter = filters
-            .iter()
-            .find(|filter| filter["filterType"] == "PRICE_FILTER")
-            .expect("a symbol has a PRICE_FILTER");
-        let lot_size_filter = filters
-            .iter()
-            .find(|filter| filter["filterType"] == "LOT_SIZE")
-            .expect("a symbol has a LOT_SIZE");
-        let minimum_notional = filters
-            .iter()
-            .find(|filter| filter["filterType"] == "NOTIONAL")
+        let find_filter = |filter_type: &str| {
+            filters
+                .iter()
+                .find(|filter| filter["filterType"] == filter_type)
+        };
+        let price_filter = find_filter("PRICE_FILTER").expect("a symbol has a PRICE_FILTER");
+        let lot_size_filter = find_filter("LOT_SIZE").expect("a symbol has a LOT_SIZE");
+        let minimum_notional = find_filter("NOTIONAL")
             .and_then(|filter| filter["minNotional"].as_str())
-            .or_else(|| {
-                filters
-                    .iter()
-                    .find(|filter| filter["filterType"] == "MIN_NOTIONAL")
-                    .and_then(|filter| filter["notional"].as_str())
-            })
+            .or_else(|| find_filter("MIN_NOTIONAL").and_then(|filter| filter["notional"].as_str()))
             .expect("a symbol has a NOTIONAL or MIN_NOTIONAL filter");
         rules.insert(
             instrument,
             InstrumentRule {
-                exchange_symbol: symbol["symbol"]
-                    .as_str()
-                    .expect("an exchange info symbol has a symbol")
-                    .to_owned(),
+                exchange_symbol,
                 price_step: decimal(
                     price_filter["tickSize"]
                         .as_str()

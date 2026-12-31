@@ -1,6 +1,7 @@
 //! Binance private user data streams: spot through the WebSocket API and USDⓈ-M futures through
 //! a listenKey. Received messages are logged as temporary scaffold output until parsing lands.
 
+use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Context, Error, Result, bail};
@@ -9,27 +10,55 @@ use serde_json::Value;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tracing::{info, warn};
 
-use super::endpoint::{
-    FUTURES_STREAM_DEMO, FUTURES_STREAM_LIVE, SPOT_WS_API_DEMO, SPOT_WS_API_LIVE,
-};
+use super::endpoint::{FUTURES_STREAM_DEMO, FUTURES_STREAM_LIVE, ws_api_url};
 use super::listen_key::ListenKeySource;
+use super::log_received_message;
 use super::signing::{SPOT_SUBSCRIBE_METHOD, SPOT_SUBSCRIBE_REQUEST_ID, spot_subscribe_request};
 use super::{RECONNECT_FIRST_RETRY_DELAY, RECONNECT_MAX_RETRY_DELAY};
 use layline::backoff::exponential_backoff;
 use layline::gnosis::binance::BinanceApiKey;
 use layline::http::REQUEST_TIMEOUT;
 use layline::time::Clock;
+use layline::types::UnderlyingType;
 use layline::websocket::{
     Heartbeat, Message, WebSocketClient, WebSocketConnection, WebSocketTarget,
 };
 
 const LISTEN_KEY_RENEWAL_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
-fn spot_ws_api_url(demo: bool) -> &'static str {
-    if demo {
-        SPOT_WS_API_DEMO
-    } else {
-        SPOT_WS_API_LIVE
+trait UserDataStream {
+    const NAME: &'static str;
+
+    fn connect_stream(&mut self) -> impl Future<Output = Result<()>> + Send;
+}
+
+async fn connect_with_retry<Stream: UserDataStream>(stream: &mut Stream, is_initial: bool) {
+    let stream_name = Stream::NAME;
+    if is_initial {
+        match stream.connect_stream().await {
+            Ok(()) => return,
+            Err(error) => warn!("initial Binance {stream_name} connect failed: {error:#}"),
+        }
+    }
+    let mut attempts = 1u32;
+    loop {
+        let delay = exponential_backoff(
+            attempts,
+            RECONNECT_FIRST_RETRY_DELAY,
+            RECONNECT_MAX_RETRY_DELAY,
+        );
+        info!("reconnecting Binance {stream_name} stream (attempt {attempts}) in {delay:?}");
+        sleep(delay).await;
+        match stream.connect_stream().await {
+            Ok(()) => {
+                info!("Binance {stream_name} stream connected");
+                return;
+            }
+            Err(error) => {
+                warn!("Binance {stream_name} stream connect failed: {error:#}");
+                attempts = attempts.saturating_add(1);
+            }
+        }
     }
 }
 
@@ -55,7 +84,7 @@ pub(super) struct SpotUserDataStream<WebSocket, TimeSource> {
 impl<WebSocket, TimeSource> SpotUserDataStream<WebSocket, TimeSource>
 where
     WebSocket: WebSocketClient,
-    TimeSource: Clock + Clone + Send + 'static,
+    TimeSource: Clock + Clone + Send + Sync + 'static,
 {
     pub(super) fn new(
         client: WebSocket,
@@ -73,7 +102,7 @@ where
     }
 
     pub(super) async fn connect(&mut self) -> Result<()> {
-        let url = spot_ws_api_url(self.demo);
+        let url = ws_api_url(UnderlyingType::Spot, self.demo);
         info!("connecting Binance spot user data stream to {url}");
         let target = WebSocketTarget::new(url);
         self.connection.connect(&target, None).await?;
@@ -81,7 +110,7 @@ where
             &self.api_key.api_key(),
             &self.api_key.secret_key(),
             self.clock.now(),
-        )?;
+        );
         // The params carry the API key and signature, so only the method and id are logged.
         info!(
             "sending Binance spot user data subscription request: method={SPOT_SUBSCRIBE_METHOD}, id={SPOT_SUBSCRIBE_REQUEST_ID}, params redacted"
@@ -119,20 +148,7 @@ where
     async fn read_until_lost(&mut self) -> Error {
         loop {
             match self.connection.next_message(&self.clock).await {
-                Ok(received) => match received.message {
-                    Message::Text(text) => {
-                        info!("received Binance spot user data message: {text}");
-                    }
-                    Message::Binary(bytes) => {
-                        let byte_count = bytes.len();
-                        info!("received Binance spot user data binary message: {byte_count} bytes");
-                    }
-                    _ => {
-                        unreachable!(
-                            "WebSocketConnection::next_message returns only Text or Binary frames"
-                        );
-                    }
-                },
+                Ok(received) => log_received_message("spot user data", received.message),
                 Err(error) => return error,
             }
         }
@@ -140,45 +156,25 @@ where
 
     /// Connects (retrying on startup failures) and maintains the stream across disconnections.
     pub(super) async fn run(mut self) {
-        self.connect_with_retry(true).await;
+        let stream_name = <Self as UserDataStream>::NAME;
+        connect_with_retry(&mut self, true).await;
         loop {
             let error = self.read_until_lost().await;
-            warn!("Binance spot user data stream disconnected: {error:#}; reconnecting");
-            self.connect_with_retry(false).await;
+            warn!("Binance {stream_name} stream disconnected: {error:#}; reconnecting");
+            connect_with_retry(&mut self, false).await;
         }
     }
+}
 
-    async fn connect_with_retry(&mut self, is_initial: bool) {
-        let mut attempts = if is_initial {
-            match self.connect().await {
-                Ok(()) => return,
-                Err(error) => {
-                    warn!("initial Binance spot user data connect failed: {error:#}");
-                    1
-                }
-            }
-        } else {
-            1
-        };
-        loop {
-            let delay = exponential_backoff(
-                attempts,
-                RECONNECT_FIRST_RETRY_DELAY,
-                RECONNECT_MAX_RETRY_DELAY,
-            );
-            info!("reconnecting Binance spot user data stream (attempt {attempts}) in {delay:?}");
-            sleep(delay).await;
-            match self.connect().await {
-                Ok(()) => {
-                    info!("Binance spot user data stream connected");
-                    return;
-                }
-                Err(error) => {
-                    warn!("Binance spot user data stream connect failed: {error:#}");
-                    attempts = attempts.saturating_add(1);
-                }
-            }
-        }
+impl<WebSocket, TimeSource> UserDataStream for SpotUserDataStream<WebSocket, TimeSource>
+where
+    WebSocket: WebSocketClient,
+    TimeSource: Clock + Clone + Send + Sync + 'static,
+{
+    const NAME: &'static str = "spot user data";
+
+    fn connect_stream(&mut self) -> impl Future<Output = Result<()>> + Send {
+        self.connect()
     }
 }
 
@@ -194,7 +190,7 @@ impl<WebSocket, ListenKeys, TimeSource> FuturesUserDataStream<WebSocket, ListenK
 where
     WebSocket: WebSocketClient + 'static,
     ListenKeys: ListenKeySource + 'static,
-    TimeSource: Clock + Clone + Send + 'static,
+    TimeSource: Clock + Clone + Send + Sync + 'static,
 {
     pub(super) fn new(
         client: WebSocket,
@@ -223,10 +219,6 @@ where
         Ok(())
     }
 
-    async fn renew(&self) -> Result<()> {
-        self.listen_keys.renew(&self.api_key).await
-    }
-
     async fn read_or_renew(&mut self, renewal: &mut tokio::time::Interval) -> Result<()> {
         loop {
             let message_result_option = tokio::select! {
@@ -234,60 +226,10 @@ where
                 _ = renewal.tick() => None,
             };
             match message_result_option {
-                Some(Ok(received)) => match received.message {
-                    Message::Text(text) => {
-                        info!("received Binance futures user data message: {text}");
-                    }
-                    Message::Binary(bytes) => {
-                        let byte_count = bytes.len();
-                        info!(
-                            "received Binance futures user data binary message: {byte_count} bytes"
-                        );
-                    }
-                    _ => {
-                        unreachable!(
-                            "WebSocketConnection::next_message returns only Text or Binary frames"
-                        );
-                    }
-                },
+                Some(Ok(received)) => log_received_message("futures user data", received.message),
                 Some(Err(error)) => return Err(error),
                 None => {
-                    self.renew().await?;
-                }
-            }
-        }
-    }
-
-    async fn connect_with_retry(&mut self, is_initial: bool) {
-        let mut attempts = if is_initial {
-            match self.connect().await {
-                Ok(()) => return,
-                Err(error) => {
-                    warn!("initial Binance futures user data connect failed: {error:#}");
-                    1
-                }
-            }
-        } else {
-            1
-        };
-        loop {
-            let delay = exponential_backoff(
-                attempts,
-                RECONNECT_FIRST_RETRY_DELAY,
-                RECONNECT_MAX_RETRY_DELAY,
-            );
-            info!(
-                "reconnecting Binance futures user data stream (attempt {attempts}) in {delay:?}"
-            );
-            sleep(delay).await;
-            match self.connect().await {
-                Ok(()) => {
-                    info!("Binance futures user data stream connected");
-                    return;
-                }
-                Err(error) => {
-                    warn!("Binance futures user data stream connect failed: {error:#}");
-                    attempts = attempts.saturating_add(1);
+                    self.listen_keys.renew(&self.api_key).await?;
                 }
             }
         }
@@ -295,16 +237,31 @@ where
 
     /// Connects (retrying on startup failures) and maintains the stream across disconnections.
     pub(super) async fn run(mut self) {
-        self.connect_with_retry(true).await;
+        let stream_name = <Self as UserDataStream>::NAME;
+        connect_with_retry(&mut self, true).await;
         loop {
             let mut renewal = interval(LISTEN_KEY_RENEWAL_INTERVAL);
             renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
             renewal.tick().await;
             if let Err(error) = self.read_or_renew(&mut renewal).await {
-                warn!("Binance futures user data stream disconnected: {error:#}; reconnecting");
+                warn!("Binance {stream_name} stream disconnected: {error:#}; reconnecting");
             }
-            self.connect_with_retry(false).await;
+            connect_with_retry(&mut self, false).await;
         }
+    }
+}
+
+impl<WebSocket, ListenKeys, TimeSource> UserDataStream
+    for FuturesUserDataStream<WebSocket, ListenKeys, TimeSource>
+where
+    WebSocket: WebSocketClient + 'static,
+    ListenKeys: ListenKeySource + 'static,
+    TimeSource: Clock + Clone + Send + Sync + 'static,
+{
+    const NAME: &'static str = "futures user data";
+
+    fn connect_stream(&mut self) -> impl Future<Output = Result<()>> + Send {
+        self.connect()
     }
 }
 
@@ -317,9 +274,11 @@ mod tests {
 
     use serde_json::{Value, from_str};
 
+    use super::super::endpoint::{SPOT_WS_API_DEMO, SPOT_WS_API_LIVE};
     use super::super::listen_key::ListenKeySource;
     use super::*;
     use layline::testing::MockClock;
+    use layline::websocket::Message;
     use layline::websocket::testing::mock_websocket;
 
     const NOW_NANOSECONDS: NonZeroU64 =
@@ -332,8 +291,8 @@ mod tests {
 
     #[test]
     fn spot_urls_and_redacted_futures_target() {
-        assert_eq!(SPOT_WS_API_DEMO, spot_ws_api_url(true));
-        assert_eq!(SPOT_WS_API_LIVE, spot_ws_api_url(false));
+        assert_eq!(SPOT_WS_API_DEMO, ws_api_url(UnderlyingType::Spot, true));
+        assert_eq!(SPOT_WS_API_LIVE, ws_api_url(UnderlyingType::Spot, false));
         let listen_key = SecretString::from("listen-key".to_owned());
         let target = futures_stream_target(true, &listen_key);
         assert!(target.url().ends_with("/private/ws/listen-key"));

@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
 use crate::client_filter::IpClientName;
-use crate::clients::{ClientConfig, Clients, identify};
+use crate::clients::{ClientConfig, ClientName, Clients, identify};
 use crate::gnosis::config::{AnyGnosis, Gnoses};
 use crate::notify::{Notification, ThrottledNotificationSender, enqueue};
 use crate::request_details::{LOG_INDENT, RequestDetails, RequestHead};
@@ -152,31 +152,10 @@ async fn gnosis(
     request_head: RequestHead,
     body: Bytes,
 ) -> HttpResponse {
-    let responder = match Responder::read_request(&state.gnosis_private_key, &body) {
-        Ok(responder) => responder,
-        Err(error) => {
-            return state.reject_unauthenticated(
-                error.to_string(),
-                ip_client_name,
-                request_head,
-                &body,
-            );
-        }
-    };
-    let (client_name, client) = match identify(
-        &state.clients,
-        Service::Gnosis,
-        responder.client_public_key(),
-        ip_client_name.0.as_ref(),
-    ) {
-        Ok(identified) => identified,
-        Err(error) => {
-            return state.reject_unauthenticated(
-                error.to_string(),
-                ip_client_name,
-                request_head,
-                &body,
-            );
+    let (responder, client_name, client) = match authenticate(&state, &body, &ip_client_name) {
+        Ok(authenticated) => authenticated,
+        Err(reason) => {
+            return state.reject_unauthenticated(reason, ip_client_name, request_head, &body);
         }
     };
 
@@ -228,6 +207,25 @@ async fn gnosis(
         second_message,
     )
         .into_response()
+}
+
+/// Reads the handshake and identifies its client; failures become the reason the request is
+/// rejected as unauthenticated.
+fn authenticate<'a>(
+    state: &'a GnosisState,
+    body: &[u8],
+    ip_client_name: &IpClientName,
+) -> Result<(Responder, &'a ClientName, &'a ClientConfig), String> {
+    let responder = Responder::read_request(&state.gnosis_private_key, body)
+        .map_err(|error| error.to_string())?;
+    let (client_name, client) = identify(
+        &state.clients,
+        Service::Gnosis,
+        responder.client_public_key(),
+        ip_client_name.0.as_ref(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((responder, client_name, client))
 }
 
 #[cfg(test)]

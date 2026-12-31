@@ -65,19 +65,18 @@ impl ClientOrderId {
     pub fn from_nanoseconds(timestamp_nanoseconds: NonZeroU64) -> Self {
         let mut value = timestamp_nanoseconds.get();
         let mut reversed = [0u8; 20];
-        let mut count = 0usize;
+        let mut start = reversed.len();
         while value > 0 {
-            reversed[count] = b'0' + (value % 10) as u8;
+            start -= 1;
+            reversed[start] = b'0' + (value % 10) as u8;
             value /= 10;
-            count += 1;
         }
         let mut bytes = [0u8; MAX_CLIENT_ORDER_ID_LENGTH];
-        for index in 0..count {
-            bytes[index] = reversed[count - 1 - index];
-        }
+        let digit_count = reversed.len() - start;
+        bytes[..digit_count].copy_from_slice(&reversed[start..]);
         Self {
             bytes,
-            length: count as u8,
+            length: digit_count as u8,
         }
     }
 
@@ -336,172 +335,141 @@ impl Order {
 
     /// Applies one normalized exchange report. Acks never change order state.
     pub fn on_exchange_report(&mut self, exchange_report: ExchangeReport) {
-        match &exchange_report {
+        match exchange_report {
             ExchangeReport::PlaceAcked
             | ExchangeReport::AmendAcked
             | ExchangeReport::CancelAcked => {}
-            ExchangeReport::PlaceRejected => self.place_rejected(&exchange_report),
-            ExchangeReport::Placed => self.placed(&exchange_report),
-            ExchangeReport::OrderNewFill { filled_size } => {
-                self.order_new_fill(*filled_size, &exchange_report);
-            }
-            ExchangeReport::OrderFilled => self.order_filled(&exchange_report),
-            ExchangeReport::AmendRejected => self.amend_rejected(&exchange_report),
-            ExchangeReport::Amended => self.amended(&exchange_report),
-            ExchangeReport::CancelRejected => self.cancel_rejected(&exchange_report),
-            ExchangeReport::Canceled { origin } => self.canceled(*origin, &exchange_report),
-        }
-    }
-
-    fn place_rejected(&mut self, report: &ExchangeReport) {
-        if self.status != OrderStatus::New {
-            self.unexpected(
-                report,
-                "a place request can be rejected only while the order is New",
-            );
-        }
-        self.waiting_place = None;
-        self.status = OrderStatus::Rejected;
-    }
-
-    fn placed(&mut self, report: &ExchangeReport) {
-        match self.status {
-            OrderStatus::New => {
-                self.waiting_place = None;
-                self.status = OrderStatus::Live;
-            }
-            OrderStatus::Live | OrderStatus::Filled | OrderStatus::Canceled => {
-                self.warn_late(report);
-            }
-            OrderStatus::Rejected => self.unexpected(
-                report,
-                "a rejected order cannot later be accepted by the exchange",
-            ),
-        }
-    }
-
-    fn amended(&mut self, report: &ExchangeReport) {
-        match self.status {
-            OrderStatus::Rejected => {
-                self.unexpected(report, "a rejected order cannot have a successful amend")
-            }
-            OrderStatus::New => {
-                self.waiting_place = None;
-                self.waiting_amend = None;
-                self.status = OrderStatus::Live;
-            }
-            OrderStatus::Live => self.waiting_amend = None,
-            OrderStatus::Canceled | OrderStatus::Filled => {
-                self.waiting_amend = None;
-                self.warn_late(report);
-            }
-        }
-    }
-
-    fn amend_rejected(&mut self, report: &ExchangeReport) {
-        self.waiting_amend = None;
-        if self.status.is_terminal() {
-            self.warn_late(report);
-        }
-    }
-
-    fn cancel_rejected(&mut self, report: &ExchangeReport) {
-        self.waiting_cancel = None;
-        if self.status.is_terminal() {
-            self.warn_late(report);
-        }
-    }
-
-    fn canceled(&mut self, origin: CancelOrigin, report: &ExchangeReport) {
-        match self.status {
-            OrderStatus::Filled | OrderStatus::Rejected => self.unexpected(
-                report,
-                "an order that was filled or rejected cannot be canceled",
-            ),
-            OrderStatus::New => {
-                self.waiting_place = None;
-                if matches!(origin, CancelOrigin::Request) {
-                    self.waiting_cancel = None;
-                }
-                self.status = OrderStatus::Canceled;
-            }
-            OrderStatus::Live => {
-                if matches!(origin, CancelOrigin::Request) {
-                    self.waiting_cancel = None;
-                }
-                self.status = OrderStatus::Canceled;
-            }
-            OrderStatus::Canceled => {
-                if matches!(origin, CancelOrigin::Request) {
-                    self.waiting_cancel = None;
-                }
-                self.warn_late(report);
-            }
-        }
-    }
-
-    fn order_new_fill(&mut self, filled_size: Decimal, report: &ExchangeReport) {
-        if filled_size <= Decimal::ZERO || filled_size > self.size {
-            self.unexpected(
-                report,
-                "a fill report must have a positive cumulative filled_size no greater than size",
-            );
-        }
-        match self.status {
-            OrderStatus::Rejected => self.unexpected(report, "a rejected order cannot have fills"),
-            OrderStatus::Canceled | OrderStatus::Filled => {
-                if filled_size <= self.filled_size {
-                    self.warn_late(report);
-                    return;
-                }
-                self.unexpected(
-                    report,
-                    "a new fill arrived after the order reached a terminal state",
-                );
-            }
-            OrderStatus::New => {
-                if self.filled_size != Decimal::ZERO {
+            ExchangeReport::PlaceRejected => {
+                if self.status != OrderStatus::New {
                     self.unexpected(
-                        &self.filled_size,
-                        "A new fill arrived while order status is New but has a non zero filled_size"
+                        &exchange_report,
+                        "a place request can be rejected only while the order is New",
                     );
                 }
                 self.waiting_place = None;
-                self.filled_size = filled_size;
-                if filled_size == self.size {
-                    self.status = OrderStatus::Filled;
-                } else {
+                self.status = OrderStatus::Rejected;
+            }
+            ExchangeReport::Placed => match self.status {
+                OrderStatus::New => {
+                    self.waiting_place = None;
                     self.status = OrderStatus::Live;
                 }
-            }
-            OrderStatus::Live => {
-                if filled_size <= self.filled_size {
-                    self.warn_late(report);
-                    return;
+                OrderStatus::Live | OrderStatus::Filled | OrderStatus::Canceled => {
+                    self.warn_late(&exchange_report);
                 }
-                self.filled_size = filled_size;
-                if filled_size == self.size {
+                OrderStatus::Rejected => self.unexpected(
+                    &exchange_report,
+                    "a rejected order cannot later be accepted by the exchange",
+                ),
+            },
+            ExchangeReport::OrderNewFill { filled_size } => {
+                if filled_size <= Decimal::ZERO || filled_size > self.size {
+                    self.unexpected(
+                        &exchange_report,
+                        "a fill report must have a positive cumulative filled_size no greater than size",
+                    );
+                }
+                match self.status {
+                    OrderStatus::Rejected => {
+                        self.unexpected(&exchange_report, "a rejected order cannot have fills")
+                    }
+                    OrderStatus::Canceled | OrderStatus::Filled => {
+                        if filled_size <= self.filled_size {
+                            self.warn_late(&exchange_report);
+                            return;
+                        }
+                        self.unexpected(
+                            &exchange_report,
+                            "a new fill arrived after the order reached a terminal state",
+                        );
+                    }
+                    OrderStatus::New => {
+                        if self.filled_size != Decimal::ZERO {
+                            self.unexpected(
+                                &self.filled_size,
+                                "A new fill arrived while order status is New but has a non zero filled_size",
+                            );
+                        }
+                        self.waiting_place = None;
+                        self.filled_size = filled_size;
+                        if filled_size == self.size {
+                            self.status = OrderStatus::Filled;
+                        } else {
+                            self.status = OrderStatus::Live;
+                        }
+                    }
+                    OrderStatus::Live => {
+                        if filled_size <= self.filled_size {
+                            self.warn_late(&exchange_report);
+                            return;
+                        }
+                        self.filled_size = filled_size;
+                        if filled_size == self.size {
+                            self.status = OrderStatus::Filled;
+                        }
+                    }
+                }
+            }
+            ExchangeReport::OrderFilled => match self.status {
+                OrderStatus::Rejected | OrderStatus::Canceled => self.unexpected(
+                    &exchange_report,
+                    "a rejected or canceled order cannot be fully filled",
+                ),
+                OrderStatus::Filled => self.warn_late(&exchange_report),
+                OrderStatus::New | OrderStatus::Live => {
+                    if self.status == OrderStatus::New {
+                        self.waiting_place = None;
+                    }
+                    self.filled_size = self.size;
                     self.status = OrderStatus::Filled;
                 }
+            },
+            ExchangeReport::AmendRejected => {
+                self.waiting_amend = None;
+                if self.status.is_terminal() {
+                    self.warn_late(&exchange_report);
+                }
             }
-        }
-    }
-
-    fn order_filled(&mut self, report: &ExchangeReport) {
-        match self.status {
-            OrderStatus::Rejected | OrderStatus::Canceled => self.unexpected(
-                report,
-                "a rejected or canceled order cannot be fully filled",
-            ),
-            OrderStatus::Filled => self.warn_late(report),
-            OrderStatus::New => {
-                self.waiting_place = None;
-                self.filled_size = self.size;
-                self.status = OrderStatus::Filled;
+            ExchangeReport::Amended => match self.status {
+                OrderStatus::Rejected => self.unexpected(
+                    &exchange_report,
+                    "a rejected order cannot have a successful amend",
+                ),
+                OrderStatus::New => {
+                    self.waiting_place = None;
+                    self.waiting_amend = None;
+                    self.status = OrderStatus::Live;
+                }
+                OrderStatus::Live => self.waiting_amend = None,
+                OrderStatus::Canceled | OrderStatus::Filled => {
+                    self.waiting_amend = None;
+                    self.warn_late(&exchange_report);
+                }
+            },
+            ExchangeReport::CancelRejected => {
+                self.waiting_cancel = None;
+                if self.status.is_terminal() {
+                    self.warn_late(&exchange_report);
+                }
             }
-            OrderStatus::Live => {
-                self.filled_size = self.size;
-                self.status = OrderStatus::Filled;
+            ExchangeReport::Canceled { origin } => {
+                if matches!(self.status, OrderStatus::Filled | OrderStatus::Rejected) {
+                    self.unexpected(
+                        &exchange_report,
+                        "an order that was filled or rejected cannot be canceled",
+                    );
+                }
+                if origin == CancelOrigin::Request {
+                    self.waiting_cancel = None;
+                }
+                if self.status == OrderStatus::New {
+                    self.waiting_place = None;
+                }
+                if self.status == OrderStatus::Canceled {
+                    self.warn_late(&exchange_report);
+                } else {
+                    self.status = OrderStatus::Canceled;
+                }
             }
         }
     }

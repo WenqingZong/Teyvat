@@ -18,7 +18,7 @@ serde.workspace = true
 snow.workspace = true
 strum.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

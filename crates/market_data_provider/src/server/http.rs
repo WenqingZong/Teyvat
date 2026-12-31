@@ -22,7 +22,7 @@ use layline::provider_api::{
     RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH, SubscribedResponse, SubscriptionRequest,
     SubscriptionResponse, SubscriptionResult, UNSUBSCRIBE_PATH,
 };
-use layline::rate_limit::RateLimiter;
+use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
 use layline::time::server_time;
 use layline::types::{Instrument, InstrumentRules, MarketDataType, Topic, UnderlyingType};
@@ -95,25 +95,15 @@ impl RulesCache {
     }
 }
 
-struct ServerState<R: RateLimiter> {
+#[derive(Clone)]
+struct ServerState {
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
     rules: Arc<RwLock<RulesCache>>,
-    rest_client: RestClient<R>,
+    rest_client: RestClient<FixedWindow>,
 }
 
-impl<R: RateLimiter> Clone for ServerState<R> {
-    fn clone(&self) -> Self {
-        Self {
-            coordinator: Arc::clone(&self.coordinator),
-            demo: self.demo,
-            rules: Arc::clone(&self.rules),
-            rest_client: self.rest_client.clone(),
-        }
-    }
-}
-
-impl<R: RateLimiter> ServerState<R> {
+impl ServerState {
     /// The rules cache; no code panics while holding its lock.
     fn cached_rules(&self) -> RwLockReadGuard<'_, RulesCache> {
         self.rules
@@ -128,11 +118,11 @@ impl<R: RateLimiter> ServerState<R> {
     }
 }
 
-pub(crate) async fn serve<R: RateLimiter + 'static>(
+pub(crate) async fn serve(
     listener: TcpListener,
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
-    rest_client: RestClient<R>,
+    rest_client: RestClient<FixedWindow>,
 ) -> Result<()> {
     let state = ServerState {
         coordinator,
@@ -160,9 +150,7 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn provider_info<R: RateLimiter + 'static>(
-    State(state): State<ServerState<R>>,
-) -> Json<ProviderInfo> {
+async fn provider_info(State(state): State<ServerState>) -> Json<ProviderInfo> {
     let lease_duration = state.coordinator.lock().await.lease_duration();
     Json(ProviderInfo {
         server_time: server_time(),
@@ -173,8 +161,8 @@ async fn provider_info<R: RateLimiter + 'static>(
     })
 }
 
-async fn subscribe<R: RateLimiter + 'static>(
-    State(state): State<ServerState<R>>,
+async fn subscribe(
+    State(state): State<ServerState>,
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<Json<SubscriptionResponse>, Rejection> {
     info!(
@@ -194,8 +182,8 @@ async fn subscribe<R: RateLimiter + 'static>(
     Ok(respond(&state, results))
 }
 
-async fn resubscribe<R: RateLimiter + 'static>(
-    State(state): State<ServerState<R>>,
+async fn resubscribe(
+    State(state): State<ServerState>,
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<Json<SubscriptionResponse>, Rejection> {
     validate(&request, state.demo)?;
@@ -210,8 +198,8 @@ async fn resubscribe<R: RateLimiter + 'static>(
 }
 
 /// Attaches each instrument's rule to its outcomes.
-fn respond<R: RateLimiter + 'static>(
-    state: &ServerState<R>,
+fn respond(
+    state: &ServerState,
     results: HashMap<Topic, SubscriptionResult>,
 ) -> Json<SubscriptionResponse> {
     Json(SubscriptionResponse {
@@ -219,8 +207,8 @@ fn respond<R: RateLimiter + 'static>(
     })
 }
 
-async fn unsubscribe<R: RateLimiter + 'static>(
-    State(state): State<ServerState<R>>,
+async fn unsubscribe(
+    State(state): State<ServerState>,
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<StatusCode, Rejection> {
     info!(
@@ -238,16 +226,14 @@ async fn unsubscribe<R: RateLimiter + 'static>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn subscribed<R: RateLimiter + 'static>(
-    State(state): State<ServerState<R>>,
-) -> Json<SubscribedResponse> {
+async fn subscribed(State(state): State<ServerState>) -> Json<SubscribedResponse> {
     Json(SubscribedResponse {
         topics: state.coordinator.lock().await.subscribed_topics(),
     })
 }
 
-async fn kline_history<R: RateLimiter + 'static>(
-    State(state): State<ServerState<R>>,
+async fn kline_history(
+    State(state): State<ServerState>,
     Json(request): Json<KlineHistoryRequest>,
 ) -> Result<Json<KlineHistoryResponse>, Rejection> {
     validate_demo(request.demo, state.demo)?;
@@ -273,8 +259,8 @@ async fn list_connected_apis() -> Json<ConnectedApis> {
 /// request, and waits for its retry instead of asking the exchange on every resubscription. A
 /// missing or non-trading instrument panics inside the venue's fetch, because it is a configuration
 /// error.
-async fn fetch_needed_instrument_rules<R: RateLimiter + 'static>(
-    state: &ServerState<R>,
+async fn fetch_needed_instrument_rules(
+    state: &ServerState,
     topics: &HashSet<Topic>,
 ) -> Result<(), Rejection> {
     let requested_instruments = rule_instruments(topics);

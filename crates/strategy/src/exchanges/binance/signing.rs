@@ -7,7 +7,6 @@ use std::fmt::Write;
 use std::num::NonZeroU64;
 use std::str::from_utf8;
 
-use anyhow::Result;
 use hmac::{Hmac, KeyInit, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
@@ -30,22 +29,23 @@ pub(super) fn spot_subscribe_request(
     api_key: &SecretString,
     secret_key: &SecretString,
     now_nanoseconds: NonZeroU64,
-) -> Result<String> {
+) -> String {
     let timestamp_milliseconds = now_nanoseconds.get() / NANOSECONDS_PER_MILLISECOND;
     let api_key_str = api_key.expose_secret();
     let mut query = String::with_capacity(160);
-    write!(
+    // Writing a formatted string into a `String` cannot fail, so the `fmt::Result` is discarded.
+    let _ = write!(
         &mut query,
         "apiKey={api_key_str}&recvWindow={RECV_WINDOW_MILLISECONDS}&timestamp={timestamp_milliseconds}"
-    )?;
+    );
     let signature = sign_hex_stack(secret_key.expose_secret(), &query);
     let signature_str = signature.as_str();
     let mut frame = String::with_capacity(256);
-    write!(
+    let _ = write!(
         &mut frame,
         r#"{{"id":"{SPOT_SUBSCRIBE_REQUEST_ID}","method":"{SPOT_SUBSCRIBE_METHOD}","params":{{"apiKey":"{api_key_str}","recvWindow":{RECV_WINDOW_MILLISECONDS},"signature":"{signature_str}","timestamp":{timestamp_milliseconds}}}}}"#
-    )?;
-    Ok(frame)
+    );
+    frame
 }
 
 /// Encodes a signed Binance `order.place` WebSocket API frame in fixed alphabetical key order.
@@ -54,7 +54,7 @@ pub(super) fn encode_place_request(
     api_key: &SecretString,
     secret_key: &SecretString,
     now_nanoseconds: NonZeroU64,
-) -> Result<(String, u64)> {
+) -> (String, u64) {
     let timestamp_milliseconds = now_nanoseconds.get() / NANOSECONDS_PER_MILLISECOND;
     let api_key_str = api_key.expose_secret();
     let client_order_id = command.client_order_id.as_str();
@@ -74,60 +74,60 @@ pub(super) fn encode_place_request(
     // Worst-case length (64-char apiKey + 36-char clientOrderId + 32-char symbol + decimals) is
     // ~305 bytes; 384 avoids reallocations.
     let mut query = String::with_capacity(QUERY_BUFFER_CAPACITY);
-    write!(
+    let _ = write!(
         &mut query,
         "apiKey={api_key_str}&newClientOrderId={client_order_id}"
-    )?;
+    );
     if command.order_type == OrderType::Limit {
-        write!(&mut query, "&price={price}")?;
+        let _ = write!(&mut query, "&price={price}");
     }
-    write!(
+    let _ = write!(
         &mut query,
         "&quantity={quantity}&recvWindow={RECV_WINDOW_MILLISECONDS}"
-    )?;
+    );
     if include_reduce_only {
         query.push_str("&reduceOnly=true");
     }
-    write!(&mut query, "&side={side}&symbol={symbol}")?;
+    let _ = write!(&mut query, "&side={side}&symbol={symbol}");
     if command.order_type == OrderType::Limit {
-        write!(&mut query, "&timeInForce={time_in_force}")?;
+        let _ = write!(&mut query, "&timeInForce={time_in_force}");
     }
-    write!(
+    let _ = write!(
         &mut query,
         "&timestamp={timestamp_milliseconds}&type={order_type}"
-    )?;
+    );
 
     let signature = sign_hex_stack(secret_key.expose_secret(), &query);
     let signature_str = signature.as_str();
     let request_id = command.request_id.get();
 
     let mut frame = String::with_capacity(WIRE_BUFFER_CAPACITY);
-    write!(
+    let _ = write!(
         &mut frame,
         r#"{{"id":"{request_id}","method":"order.place","params":{{"apiKey":"{api_key_str}","newClientOrderId":"{client_order_id}""#
-    )?;
+    );
     if command.order_type == OrderType::Limit {
-        write!(&mut frame, r#","price":"{price}""#)?;
+        let _ = write!(&mut frame, r#","price":"{price}""#);
     }
-    write!(
+    let _ = write!(
         &mut frame,
         r#","quantity":"{quantity}","recvWindow":"{RECV_WINDOW_MILLISECONDS}""#
-    )?;
+    );
     if include_reduce_only {
         frame.push_str(r#","reduceOnly":"true""#);
     }
-    write!(
+    let _ = write!(
         &mut frame,
         r#","side":"{side}","signature":"{signature_str}","symbol":"{symbol}""#
-    )?;
+    );
     if command.order_type == OrderType::Limit {
-        write!(&mut frame, r#","timeInForce":"{time_in_force}""#)?;
+        let _ = write!(&mut frame, r#","timeInForce":"{time_in_force}""#);
     }
-    write!(
+    let _ = write!(
         &mut frame,
         r#","timestamp":"{timestamp_milliseconds}","type":"{order_type}"}}}}"#
-    )?;
-    Ok((frame, timestamp_milliseconds))
+    );
+    (frame, timestamp_milliseconds)
 }
 
 /// Encodes a signed Binance `order.cancel` WebSocket API frame in fixed alphabetical key order.
@@ -136,7 +136,7 @@ pub(super) fn encode_cancel_request(
     api_key: &SecretString,
     secret_key: &SecretString,
     now_nanoseconds: NonZeroU64,
-) -> Result<(String, u64)> {
+) -> (String, u64) {
     let timestamp_milliseconds = now_nanoseconds.get() / NANOSECONDS_PER_MILLISECOND;
     let api_key_str = api_key.expose_secret();
     let orig_client_order_id = command.client_order_id.as_str();
@@ -144,20 +144,20 @@ pub(super) fn encode_cancel_request(
 
     // Alphabetical key order: apiKey, origClientOrderId, recvWindow, symbol, timestamp.
     let mut query = String::with_capacity(192);
-    write!(
+    let _ = write!(
         &mut query,
         "apiKey={api_key_str}&origClientOrderId={orig_client_order_id}&recvWindow={RECV_WINDOW_MILLISECONDS}&symbol={symbol}&timestamp={timestamp_milliseconds}"
-    )?;
+    );
     let signature = sign_hex_stack(secret_key.expose_secret(), &query);
     let signature_str = signature.as_str();
     let request_id = command.request_id.get();
 
     let mut frame = String::with_capacity(384);
-    write!(
+    let _ = write!(
         &mut frame,
         r#"{{"id":"{request_id}","method":"order.cancel","params":{{"apiKey":"{api_key_str}","origClientOrderId":"{orig_client_order_id}","recvWindow":"{RECV_WINDOW_MILLISECONDS}","signature":"{signature_str}","symbol":"{symbol}","timestamp":"{timestamp_milliseconds}"}}}}"#
-    )?;
-    Ok((frame, timestamp_milliseconds))
+    );
+    (frame, timestamp_milliseconds)
 }
 
 /// Logs a redacted summary of a place request strictly AFTER the frame has been flushed to the wire.
@@ -244,8 +244,7 @@ mod tests {
             &SecretString::from(API_KEY.to_owned()),
             &SecretString::from(SECRET_KEY.to_owned()),
             NOW_NANOSECONDS,
-        )
-        .expect("the request serializes");
+        );
         let value: Value = from_str(&request).expect("the request is JSON");
         assert_eq!(
             json!({
@@ -282,8 +281,7 @@ mod tests {
             reduce_only: true,
         };
         let (request, timestamp_ms) =
-            encode_place_request(&limit_command, &api_key, &secret_key, NOW_NANOSECONDS)
-                .expect("limit place encodes");
+            encode_place_request(&limit_command, &api_key, &secret_key, NOW_NANOSECONDS);
         log_sent_place(&limit_command, timestamp_ms);
         let value: Value = from_str(&request).expect("valid JSON");
         assert_eq!("order.place", value["method"]);
@@ -307,8 +305,7 @@ mod tests {
             ..limit_command
         };
         let (perp_frame, _) =
-            encode_place_request(&perp_market_command, &api_key, &secret_key, NOW_NANOSECONDS)
-                .expect("market place encodes");
+            encode_place_request(&perp_market_command, &api_key, &secret_key, NOW_NANOSECONDS);
         let perp_value: Value = from_str(&perp_frame).expect("valid JSON");
         assert_eq!("MARKET", perp_value["params"]["type"]);
         assert_eq!("SELL", perp_value["params"]["side"]);
@@ -322,8 +319,7 @@ mod tests {
             exchange_symbol: limit_command.exchange_symbol,
         };
         let (cancel_frame, cancel_ts) =
-            encode_cancel_request(&cancel_command, &api_key, &secret_key, NOW_NANOSECONDS)
-                .expect("cancel encodes");
+            encode_cancel_request(&cancel_command, &api_key, &secret_key, NOW_NANOSECONDS);
         log_sent_cancel(&cancel_command, cancel_ts);
         let cancel_value: Value = from_str(&cancel_frame).expect("valid JSON");
         assert_eq!("order.cancel", cancel_value["method"]);

@@ -7,10 +7,8 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 
 use crate::build::GIT_COMMIT_HASH;
-use crate::time::NANOSECONDS_PER_SECOND;
+use crate::time::{NANOSECONDS_PER_MICROSECOND, NANOSECONDS_PER_SECOND};
 use crate::types::RingKey;
-
-const NANOSECONDS_PER_MICROSECOND: f64 = 1_000.0;
 
 /// One window's latency: what the strategy measured, which build measured it, and what the host's
 /// CPUs did meanwhile. This is what a strategy reports over Celestia; it is not the raw messages,
@@ -138,16 +136,12 @@ pub struct Percentiles {
 }
 
 fn format_percentiles(percentiles: &Percentiles) -> String {
-    let p50 = microseconds(percentiles.p50);
-    let p90 = microseconds(percentiles.p90);
-    let p99 = microseconds(percentiles.p99);
-    let p999 = microseconds(percentiles.p999);
-    let max = microseconds(percentiles.max);
-    format!("{p50}/{p90}/{p99}/{p999}/{max}")
-}
-
-fn microseconds(nanoseconds: u64) -> String {
-    format!("{:.2}", nanoseconds as f64 / NANOSECONDS_PER_MICROSECOND)
+    let p50 = percentiles.p50 as f64 / NANOSECONDS_PER_MICROSECOND as f64;
+    let p90 = percentiles.p90 as f64 / NANOSECONDS_PER_MICROSECOND as f64;
+    let p99 = percentiles.p99 as f64 / NANOSECONDS_PER_MICROSECOND as f64;
+    let p999 = percentiles.p999 as f64 / NANOSECONDS_PER_MICROSECOND as f64;
+    let max = percentiles.max as f64 / NANOSECONDS_PER_MICROSECOND as f64;
+    format!("{p50:.2}/{p90:.2}/{p99:.2}/{p999:.2}/{max:.2}")
 }
 
 #[cfg(test)]

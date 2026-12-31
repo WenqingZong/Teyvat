@@ -45,12 +45,6 @@ const fn writer_slot_index(ring_key: RingKey) -> Option<usize> {
     }
 }
 
-/// A command to one exchange worker.
-enum WorkerCommand {
-    /// Makes `topics` the strategy's whole set on this exchange.
-    SetTopics(SetTopics),
-}
-
 struct SetTopics {
     strategy_name: StrategyName,
     topics: HashSet<Topic>,
@@ -86,7 +80,7 @@ async fn keep_worker_awake() {
 /// Thread-safe entry point to one exchange worker; dropping it stops the worker.
 pub(crate) struct WorkerHandle {
     exchange: Exchange,
-    commands: UnboundedSender<WorkerCommand>,
+    commands: UnboundedSender<SetTopics>,
 }
 
 impl WorkerHandle {
@@ -97,29 +91,20 @@ impl WorkerHandle {
         topics: &HashSet<Topic>,
     ) -> WorkerReply {
         let (reply_sender, reply_receiver) = oneshot::channel();
-        let command = WorkerCommand::SetTopics(SetTopics {
+        let command = SetTopics {
             strategy_name: strategy_name.clone(),
             topics: topics.clone(),
             reply_sender,
-        });
-        self.send(command, topics.clone(), reply_receiver).await
-    }
-
-    async fn send(
-        &self,
-        command: WorkerCommand,
-        failure_topics: HashSet<Topic>,
-        reply_receiver: oneshot::Receiver<WorkerReply>,
-    ) -> WorkerReply {
+        };
         let exchange = self.exchange;
         if self.commands.send(command).is_err() {
-            return failed_reply(&failure_topics, &format!("{exchange} worker has stopped"));
+            return failed_reply(topics, &format!("{exchange} worker has stopped"));
         }
         match timeout(WORKER_REPLY_TIMEOUT, reply_receiver).await {
             Ok(Ok(worker_reply)) => worker_reply,
-            Ok(Err(_)) => failed_reply(&failure_topics, &format!("{exchange} worker has stopped")),
+            Ok(Err(_)) => failed_reply(topics, &format!("{exchange} worker has stopped")),
             Err(_) => failed_reply(
-                &failure_topics,
+                topics,
                 &format!("{exchange} worker did not answer within {WORKER_REPLY_TIMEOUT:?}"),
             ),
         }
@@ -159,7 +144,13 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
                 if busy_poll {
                     spawn(keep_worker_awake());
                 }
-                run_worker(root_directory, new_connector, receiver).await;
+                let worker = ExchangeWorker {
+                    connector: new_connector(),
+                    root_directory,
+                    strategies: HashMap::new(),
+                    writers: from_fn(|_| None),
+                };
+                worker.run(receiver).await;
             });
             info!("{thread_label} stopped");
         })?;
@@ -168,20 +159,6 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
         exchange: Connector::EXCHANGE,
         commands,
     })
-}
-
-async fn run_worker<Connector: ExchangeConnector>(
-    root_directory: PathBuf,
-    new_connector: impl FnOnce() -> Connector,
-    commands: UnboundedReceiver<WorkerCommand>,
-) {
-    let worker = ExchangeWorker {
-        connector: new_connector(),
-        root_directory,
-        strategies: HashMap::new(),
-        writers: from_fn(|_| None),
-    };
-    worker.run(commands).await;
 }
 
 struct ExchangeWorker<Connector> {
@@ -200,17 +177,14 @@ struct ExchangeWorker<Connector> {
 }
 
 impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
-    async fn run(mut self, mut commands: UnboundedReceiver<WorkerCommand>) {
+    async fn run(mut self, mut commands: UnboundedReceiver<SetTopics>) {
         loop {
             select! {
                 biased;
                 command_option = commands.recv() => {
-                    let Some(command) = command_option else {
+                    let Some(SetTopics { strategy_name, topics, reply_sender }) = command_option else {
                         break;
                     };
-                    // WorkerCommand has one variant today, so this irrefutable let is intentional;
-                    // a second variant must turn it back into a match.
-                    let WorkerCommand::SetTopics(SetTopics { strategy_name, topics, reply_sender }) = command;
                     let failures = self.set_topics(&strategy_name, &topics).await;
                     if reply_sender.send(failures).is_err() {
                         warn!("{} requester went away before the reply", Connector::EXCHANGE);

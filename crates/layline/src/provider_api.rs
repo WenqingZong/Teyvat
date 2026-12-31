@@ -146,7 +146,7 @@ pub struct InstrumentSubscription {
 /// Body returned by `/subscribe` and `/resubscribe`: one entry per requested instrument.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SubscriptionResponse {
-    #[serde(with = "instrument_subscriptions")]
+    #[serde(with = "instrument_map")]
     pub results: HashMap<Instrument, InstrumentSubscription>,
 }
 
@@ -263,7 +263,7 @@ impl From<KlineHistoryBarTuple> for KlineHistoryBar {
 /// Body returned by `/k_line_history`, one entry per requested instrument.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct KlineHistoryResponse {
-    #[serde(with = "instrument_kline_histories")]
+    #[serde(with = "instrument_map")]
     pub results: HashMap<Instrument, KlineHistoryBarResult>,
 }
 
@@ -282,18 +282,11 @@ impl Debug for SortedTopics {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
         let mut topics: Vec<Topic> = self.0.iter().copied().collect();
         topics.sort_by_cached_key(Topic::to_string);
-        formatter
-            .debug_list()
-            .entries(topics.iter().map(DisplayedTopic))
-            .finish()
-    }
-}
-
-struct DisplayedTopic<'a>(&'a Topic);
-
-impl Debug for DisplayedTopic<'_> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        write!(formatter, "{}", self.0)
+        let mut list = formatter.debug_list();
+        for topic in &topics {
+            list.entry(&format_args!("{topic}"));
+        }
+        list.finish()
     }
 }
 
@@ -460,63 +453,32 @@ mod instrument_set {
     }
 }
 
-/// `HashMap<Instrument, InstrumentSubscription>` as
-/// `{exchange: {instrument: {instrument_rule: ..., market_data_type: result}}}`.
-mod instrument_subscriptions {
+/// A leaf-keyed instrument map as `{exchange: {instrument: leaf}}`, for fields carrying any
+/// `HashMap<Instrument, Leaf>` with `#[serde(with = "instrument_map")]`.
+mod instrument_map {
     use std::collections::HashMap;
 
     use serde::de::Error as DeserializeError;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::{InstrumentSubscription, InstrumentTree, nest, unnest};
+    use super::{InstrumentTree, nest, unnest};
     use crate::types::Instrument;
 
-    pub fn serialize<SerializerType: Serializer>(
-        subscriptions: &HashMap<Instrument, InstrumentSubscription>,
+    pub fn serialize<Leaf: Serialize, SerializerType: Serializer>(
+        entries: &HashMap<Instrument, Leaf>,
         serializer: SerializerType,
     ) -> Result<SerializerType::Ok, SerializerType::Error> {
-        nest(subscriptions.iter()).serialize(serializer)
+        nest(entries.iter()).serialize(serializer)
     }
 
-    pub fn deserialize<'de, DeserializerType: Deserializer<'de>>(
+    pub fn deserialize<'de, Leaf: Deserialize<'de>, DeserializerType: Deserializer<'de>>(
         deserializer: DeserializerType,
-    ) -> Result<HashMap<Instrument, InstrumentSubscription>, DeserializerType::Error> {
-        let tree = InstrumentTree::<InstrumentSubscription>::deserialize(deserializer)?;
-        let subscriptions = unnest(tree)
+    ) -> Result<HashMap<Instrument, Leaf>, DeserializerType::Error> {
+        let tree = InstrumentTree::<Leaf>::deserialize(deserializer)?;
+        Ok(unnest(tree)
             .map_err(DeserializeError::custom)?
             .into_iter()
-            .collect();
-        Ok(subscriptions)
-    }
-}
-
-/// `HashMap<Instrument, KlineHistoryBarResult>` as
-/// `{exchange: {instrument: {"Ok": [[...], ...]}}}`.
-mod instrument_kline_histories {
-    use std::collections::HashMap;
-
-    use serde::de::Error as DeserializeError;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::{InstrumentTree, KlineHistoryBarResult, nest, unnest};
-    use crate::types::Instrument;
-
-    pub fn serialize<SerializerType: Serializer>(
-        histories: &HashMap<Instrument, KlineHistoryBarResult>,
-        serializer: SerializerType,
-    ) -> Result<SerializerType::Ok, SerializerType::Error> {
-        nest(histories.iter()).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, DeserializerType: Deserializer<'de>>(
-        deserializer: DeserializerType,
-    ) -> Result<HashMap<Instrument, KlineHistoryBarResult>, DeserializerType::Error> {
-        let tree = InstrumentTree::<KlineHistoryBarResult>::deserialize(deserializer)?;
-        let histories = unnest(tree)
-            .map_err(DeserializeError::custom)?
-            .into_iter()
-            .collect();
-        Ok(histories)
+            .collect())
     }
 }
 

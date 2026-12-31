@@ -41,7 +41,7 @@ pub(crate) fn transport_is_acceptable(url: &Url, release_build: bool) -> bool {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
+pub fn is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(address)) => address.is_loopback(),
         Some(Host::Ipv6(address)) => address.is_loopback(),

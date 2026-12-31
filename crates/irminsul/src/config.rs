@@ -2,9 +2,8 @@
 
 use secrecy::SecretString;
 use serde::Deserialize;
-use url::Host;
 
-use layline::config::LogUrl;
+use layline::config::{LogUrl, is_loopback};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,15 +56,6 @@ impl IrminsulConfig {
             return Err(IrminsulConfigError::EmptyUser);
         }
         Ok(())
-    }
-}
-
-fn is_loopback(url: &LogUrl) -> bool {
-    match url.0.host() {
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        None => false,
     }
 }
 

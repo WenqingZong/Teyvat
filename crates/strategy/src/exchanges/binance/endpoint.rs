@@ -1,6 +1,6 @@
 //! The Binance APIs the strategy's private streams call, for `/connected_apis` and documentation.
 
-use layline::types::ConnectedApi;
+use layline::types::{ConnectedApi, UnderlyingType};
 
 pub(super) const SPOT_WS_API_LIVE: &str = "wss://ws-api.binance.com:443/ws-api/v3";
 pub(super) const SPOT_WS_API_DEMO: &str = "wss://demo-ws-api.binance.com/ws-api/v3";
@@ -12,6 +12,16 @@ pub(super) const FUTURES_LISTEN_KEY_LIVE: &str = "https://fapi.binance.com/fapi/
 pub(super) const FUTURES_LISTEN_KEY_DEMO: &str = "https://demo-fapi.binance.com/fapi/v1/listenKey";
 const SPOT_WS_API_DOC: &str = "https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/ws-api/account#account-status";
 const FUTURES_USER_DATA_DOC: &str = "https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/user-data-streams";
+
+/// The WebSocket API endpoint for `underlying_type`, live or demo.
+pub(super) fn ws_api_url(underlying_type: UnderlyingType, demo: bool) -> &'static str {
+    match (underlying_type, demo) {
+        (UnderlyingType::Spot, true) => SPOT_WS_API_DEMO,
+        (UnderlyingType::Spot, false) => SPOT_WS_API_LIVE,
+        (UnderlyingType::Perpetual, true) => FUTURES_WS_API_DEMO,
+        (UnderlyingType::Perpetual, false) => FUTURES_WS_API_LIVE,
+    }
+}
 
 pub(crate) const CONNECTED_APIS: &[ConnectedApi] = &[
     ConnectedApi {

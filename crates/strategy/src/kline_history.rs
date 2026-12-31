@@ -6,14 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
-use reqwest::{Client, StatusCode};
-use tokio::time::sleep;
-use tracing::warn;
-use url::Url;
+use anyhow::Result;
 
-use layline::backoff::exponential_backoff;
-use layline::http::{INITIAL_RETRY_DELAY, MAX_RETRY_DELAY, REQUEST_TIMEOUT};
+use crate::market_data_provider_client::ProviderHttpClient;
 use layline::provider_api::{KLINE_HISTORY_PATH, KlineHistoryRequest, KlineHistoryResponse};
 use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
 use layline::types::{Instrument, Kline, LatencyMetric};
@@ -28,16 +23,14 @@ pub type KlineHistories = HashMap<Instrument, Result<Vec<Kline>, String>>;
 
 /// Fetches completed k line history for a strategy without involving its subscription.
 pub struct KlineHistoryClient {
-    client: Client,
-    base_url: Url,
+    http: ProviderHttpClient,
     demo: bool,
 }
 
 impl KlineHistoryClient {
     pub fn new(provider_address: SocketAddr, demo: bool) -> Result<Self> {
         Ok(Self {
-            client: Client::builder().timeout(REQUEST_TIMEOUT).build()?,
-            base_url: Url::parse(&format!("http://{provider_address}"))?,
+            http: ProviderHttpClient::new(provider_address)?,
             demo,
         })
     }
@@ -57,7 +50,19 @@ impl KlineHistoryClient {
         // on how many venue requests run at once.
         for batch in instruments.chunks(KLINE_HISTORY_BATCH_SIZE) {
             let batch: HashSet<Instrument> = batch.iter().copied().collect();
-            let response = self.post_with_retry(&batch).await?;
+            let response: KlineHistoryResponse = self
+                .http
+                .post_with_retry(
+                    KLINE_HISTORY_PATH,
+                    &KlineHistoryRequest {
+                        demo: self.demo,
+                        instruments: batch,
+                    },
+                    Some(KLINE_HISTORY_TIMEOUT),
+                    "the k line history request",
+                    "fetching k line history",
+                )
+                .await?;
             let latency_metric = LatencyMetric::new_with_wall_time(
                 get_current_timestamp_nanoseconds(),
                 get_monotonic_timestamp_nanoseconds(),
@@ -73,63 +78,6 @@ impl KlineHistoryClient {
         }
         Ok(results)
     }
-
-    fn url_of(&self, path: &str) -> Url {
-        self.base_url
-            .join(path)
-            .expect("an absolute API path joins to any http URL")
-    }
-
-    /// Retries until the provider answers, unless it refuses the request itself.
-    async fn post_with_retry(
-        &self,
-        instruments: &HashSet<Instrument>,
-    ) -> Result<KlineHistoryResponse> {
-        let mut failures = 0;
-        loop {
-            match self.post(instruments).await {
-                Ok(response) => return Ok(response),
-                Err(error) if error.is::<Refusal>() => return Err(error),
-                Err(error) => {
-                    failures += 1;
-                    let delay = exponential_backoff(failures, INITIAL_RETRY_DELAY, MAX_RETRY_DELAY);
-                    warn!("fetching k line history failed, retrying in {delay:?}: {error:#}");
-                    sleep(delay).await;
-                }
-            }
-        }
-    }
-
-    async fn post(&self, instruments: &HashSet<Instrument>) -> Result<KlineHistoryResponse> {
-        let request = KlineHistoryRequest {
-            demo: self.demo,
-            instruments: instruments.clone(),
-        };
-        let response = self
-            .client
-            .post(self.url_of(KLINE_HISTORY_PATH))
-            .timeout(KLINE_HISTORY_TIMEOUT)
-            .json(&request)
-            .send()
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let reason = response.text().await?;
-            if status.is_client_error() {
-                return Err(Refusal { status, reason }.into());
-            }
-            bail!("provider answered {status}: {reason}");
-        }
-        Ok(response.json().await?)
-    }
-}
-
-/// A 4xx answer, such as a `demo` the provider does not serve: sending the request again cannot help.
-#[derive(Debug, thiserror::Error)]
-#[error("provider refused the k line history request with {status}: {reason}")]
-struct Refusal {
-    status: StatusCode,
-    reason: String,
 }
 
 #[cfg(test)]
@@ -143,6 +91,7 @@ mod tests {
     use tokio::task::spawn_blocking;
 
     use super::*;
+    use crate::market_data_provider_client::ProviderRefusal;
     use layline::provider_api::KlineHistoryBar;
     use layline::testing::{test_instrument, test_kline};
     use layline::types::{Currency, Exchange, UnderlyingType};
@@ -340,7 +289,7 @@ mod tests {
             .fetch(&HashSet::from([instrument()]))
             .await
             .expect_err("a refused request is expected to fail");
-        assert!(error.is::<Refusal>(), "{error:#}");
+        assert!(error.is::<ProviderRefusal>(), "{error:#}");
         assert!(
             error
                 .to_string()

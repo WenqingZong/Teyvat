@@ -1,14 +1,13 @@
 use std::any::Any;
 use std::backtrace::Backtrace;
-use std::io::{Error as IoError, Write, stdout};
-use std::net::SocketAddr;
+use std::io::{Write, stdout};
 use std::panic::set_hook;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use tokio::net::TcpListener;
@@ -56,23 +55,6 @@ enum Command {
     /// Print a fresh static X25519 key pair in base64, as configs hold keys: the private key goes
     /// into its owner's config only, the public key to whoever talks to it.
     Keygen,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum ServiceError {
-    #[error(
-        "listen_address {listen_address} is not loopback: LAN devices could bypass Cloudflare and forge {CLIENT_IP_HEADER}"
-    )]
-    ListenAddressNotLoopback { listen_address: SocketAddr },
-    #[error("cannot listen on {address}: {source}")]
-    Bind {
-        address: SocketAddr,
-        source: IoError,
-    },
-    #[error("server stopped: {0}")]
-    Serve(IoError),
-    #[error("server stopped unexpectedly")]
-    Stopped,
 }
 
 fn main() -> ExitCode {
@@ -151,7 +133,7 @@ async fn supervise(config_path: &Path) -> ExitCode {
     let mut service = spawn(run_service(config, Arc::clone(&notifier)));
     let crash_reason = tokio::select! {
         result = &mut service => match result {
-            Ok(Ok(())) => ServiceError::Stopped.to_string(),
+            Ok(Ok(())) => "server stopped unexpectedly".to_owned(),
             Ok(Err(error)) => error.to_string(),
             Err(join_error) if join_error.is_panic() => {
                 let payload = describe_panic_payload(join_error.into_panic().as_ref());
@@ -169,20 +151,18 @@ async fn supervise(config_path: &Path) -> ExitCode {
     report_crash(&notifier, crash_reason).await
 }
 
-async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<(), ServiceError> {
+async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()> {
     // The IP filter trusts CF-Connecting-IP, which only cloudflared on this machine may set.
-    if RELEASE_BUILD && !config.listen_address.ip().is_loopback() {
-        return Err(ServiceError::ListenAddressNotLoopback {
-            listen_address: config.listen_address,
-        });
+    let listen_address = config.listen_address;
+    if RELEASE_BUILD && !listen_address.ip().is_loopback() {
+        bail!(
+            "listen_address {listen_address} is not loopback: LAN devices could bypass Cloudflare and forge {CLIENT_IP_HEADER}"
+        );
     }
 
-    let listener = TcpListener::bind(config.listen_address)
+    let listener = TcpListener::bind(listen_address)
         .await
-        .map_err(|source| ServiceError::Bind {
-            address: config.listen_address,
-            source,
-        })?;
+        .map_err(|source| anyhow!("cannot listen on {listen_address}: {source}"))?;
 
     let (notification_sender, notification_receiver) = unbounded_channel();
     spawn(notify::run_dispatcher(notifier, notification_receiver));
@@ -222,7 +202,6 @@ async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()
         warn!("debug build: client IP filter disabled");
     }
 
-    let listen_address = config.listen_address;
     let client_names: Vec<&ClientName> = clients.keys().collect();
     info!("Phanes listening on {listen_address} for clients {client_names:?}");
     let listen_address = listen_address.to_string();
@@ -238,7 +217,7 @@ async fn run_service(config: PhanesConfig, notifier: Arc<Notifier>) -> Result<()
         RELEASE_BUILD.then_some(client_filter),
     )
     .await
-    .map_err(ServiceError::Serve)
+    .map_err(|source| anyhow!("server stopped: {source}"))
 }
 
 fn install_panic_hook(panic_sender: UnboundedSender<String>) {

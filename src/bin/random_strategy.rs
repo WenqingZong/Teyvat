@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use rand::seq::IteratorRandom;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
 use tracing::{error, info, warn};
@@ -78,7 +79,7 @@ impl RandomStrategy {
             perpetual_instruments.is_empty(),
         ) {
             (false, false) => {
-                if rand::random_range(0..2) == 0 {
+                if rand::random::<bool>() {
                     &spot_instruments
                 } else {
                     &perpetual_instruments
@@ -95,7 +96,7 @@ impl RandomStrategy {
             .copied()
             .expect("the instrument came from the BBO map");
 
-        let cancel_selected = rand::random_range(0..2) == 0;
+        let cancel_selected = rand::random::<bool>();
         if cancel_selected
             && let Some(client_order_id) = random_in_flight_order_id(order_manager, instrument)
         {
@@ -118,12 +119,12 @@ impl RandomStrategy {
         let Some(rule) = order_manager.instrument_rule(instrument).cloned() else {
             return;
         };
-        let side = if rand::random_range(0..2) == 0 {
+        let side = if rand::random::<bool>() {
             Side::Buy
         } else {
             Side::Sell
         };
-        let order_type = if rand::random_range(0..2) == 0 {
+        let order_type = if rand::random::<bool>() {
             OrderType::Limit
         } else {
             OrderType::Market
@@ -210,16 +211,12 @@ fn random_in_flight_order_id(
     order_manager: &OrderManager,
     instrument: Instrument,
 ) -> Option<ClientOrderId> {
-    let candidates = order_manager
+    order_manager
         .in_flight_orders()
         .values()
         .filter(|order| order.instrument == instrument && order.waiting_cancel.is_none())
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return None;
-    }
-    let index = rand::random_range(0..candidates.len());
-    candidates.get(index).map(|order| order.client_order_id)
+        .map(|order| order.client_order_id)
+        .choose(&mut rand::rng())
 }
 
 fn random_quantity(price: Decimal, rule: &InstrumentRule) -> Option<Decimal> {

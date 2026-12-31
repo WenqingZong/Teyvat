@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::{Json, Router, serve};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tracing::warn;
 
@@ -22,13 +22,13 @@ use layline::time::server_time;
 pub const INFO_PATH: &str = "/info";
 
 /// Body of `GET /info`, for liveness checks.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct Info {
-    pub status: String,
+    pub status: &'static str,
     pub server_time: String,
-    pub version: String,
-    pub build: String,
-    pub git_commit_hash: String,
+    pub version: &'static str,
+    pub build: &'static str,
+    pub git_commit_hash: &'static str,
 }
 
 /// One IP allow list in front of every service; `GET /info` is never filtered. `client_filter` is
@@ -73,11 +73,11 @@ pub async fn run(
 
 async fn info() -> Json<Info> {
     Json(Info {
-        status: "ok".to_owned(),
+        status: "ok",
         server_time: server_time(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        build: build_profile().to_owned(),
-        git_commit_hash: GIT_COMMIT_HASH.to_owned(),
+        version: env!("CARGO_PKG_VERSION"),
+        build: build_profile(),
+        git_commit_hash: GIT_COMMIT_HASH,
     })
 }
 
