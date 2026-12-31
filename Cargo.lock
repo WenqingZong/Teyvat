@@ -3171,7 +3171,6 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-appender",
- "url",
 ]
 
 [[package]]

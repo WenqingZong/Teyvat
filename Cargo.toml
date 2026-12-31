@@ -37,7 +37,6 @@ tracing-appender.workspace = true
 [dev-dependencies]
 layline = { workspace = true, features = ["testing"] }
 layline-testing.workspace = true
-url.workspace = true
 
 [[bin]]
 name = "affinity_validator"
