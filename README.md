@@ -34,15 +34,30 @@ The production code targets Linux. Shared-memory rings, CPU affinity and process
 
 ## Performance
 
-On an X99 platform with an Intel Xeon E5 CPU, the benchmark subscribes to 1,400+ Binance topics across 13 shared-memory rings and pins four hot cores: three market-data worker threads (BBO, trades/order books, and prices/K lines) and one latency-analyzer polling thread. In a 10-minute run (60 windows of 10 seconds, median throughput about 5,500 messages/s, 0% host CPU steal), it measured:
+The benchmark ran on a dual-socket X99 host with two Intel Xeon E5-2680 v4 CPUs (28 physical cores / 56 threads, two NUMA nodes, 16 GB RAM, Debian 13, Linux 6.12). The kernel is booted with `isolcpus=1-4,29-32 nohz_full=1-4,29-32 rcu_nocbs=1-4,29-32 irqaffinity=0,5-28,33-55`.
+
+Provider and analyzer threads were placed on NUMA node 0 (CPUs `0-13,28-41`):
+
+- `market_data_provider`: `exchange_workers.Binance = [1, 2, 3]`, giving three busy-polling workers on isolated CPUs 1, 2 and 3 for BBO, trades/order books, and prices/K lines.
+- `latency_analyzer`: `poller = 4`, on isolated CPU 4.
+- Housekeeping threads for both processes: `0,5-13,28,33-41` (non-isolated CPUs on node 0).
+
+The provider and analyzer were release builds, with a debug `phanes` for API-key delivery and metrics. The workload was live Binance data: 1,414 topics across 13 shared-memory rings. The run lasted 24 hours (8,640 windows of 10 seconds, 306,196,050 samples), with 0% host CPU steal and the three workers plus the analyzer poller busy at 100% CPU.
+
+All-rings latency in microseconds:
 
 | Path | p50 | p99 | p99.9 |
 |---|---:|---:|---:|
-| Provider: kernel receive → just before the ring write | 34.2 µs | 180.6 µs | 243.1 µs |
-| Internal: kernel receive → strategy recording | 35.7 µs | 187.5 µs | 245.1 µs |
-| Transport: shared-memory publish → strategy read | 0.47 µs | 2.74 µs | 5.54 µs |
+| Provider: wait | 19.33 | 68.35 | 89.86 |
+| Provider: decode | 0.28 | 6.81 | 9.97 |
+| Provider: parse | 0.63 | 1.33 | 1.69 |
+| Provider: queue | 12.26 | 76.73 | 110.72 |
+| Provider total: kernel receive → just before the ring write | 37.98 | 157.31 | 185.47 |
+| Transport: shared-memory publish → strategy read | 0.34 | 1.38 | 5.28 |
+| Strategy parse | 0.05 | 0.09 | 0.17 |
+| Internal total: kernel receive → strategy recording | 38.69 | 158.21 | 186.50 |
 
-The provider path includes waiting for a CPU slot plus decoding, parsing and queueing; the internal path adds shared-memory transport and strategy-side parsing. The benchmark processed about 3.4 million samples in the ten-minute window. These are single-host measurements on the stated workload; absolute numbers depend on the exchange feed, CPU topology and clock configuration.
+The provider path includes waiting for a CPU slot plus decoding, parsing and queueing; the internal path adds shared-memory transport and strategy-side parsing. These are single-host measurements on the stated workload; absolute numbers depend on the exchange feed, CPU topology and clock configuration.
 
 ## Repository layout
 
