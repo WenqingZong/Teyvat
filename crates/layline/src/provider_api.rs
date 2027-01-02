@@ -349,6 +349,8 @@ pub struct ProviderInfo {
     pub git_commit_hash: String,
     pub lease_duration_seconds: u64,
     pub speed_mode: SpeedMode,
+    /// The venues' demo-trading data instead of live; each exchange serves one environment at a time.
+    pub demo: bool,
 }
 
 /// The tree every message nests its instruments in: exchange, then instrument key.

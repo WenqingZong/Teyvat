@@ -462,6 +462,7 @@ async fn health_info_and_validation_endpoints_respond() {
         assert_eq!(GIT_COMMIT_HASH, info.git_commit_hash);
         assert_eq!(LONG_LEASE.as_secs(), info.lease_duration_seconds);
         assert_eq!(SpeedMode::LowSpeed, info.speed_mode);
+        assert!(!info.demo);
         assert_server_time_is_utc_milliseconds(&info.server_time);
 
         for strategy_name in [" ", "a.b", "a/b", "a\\b"] {

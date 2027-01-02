@@ -168,6 +168,7 @@ async fn provider_info(State(state): State<ServerState>) -> Json<Value> {
         git_commit_hash: GIT_COMMIT_HASH.to_owned(),
         lease_duration_seconds: lease_duration.as_secs(),
         speed_mode: state.speed_mode,
+        demo: state.demo,
     })
 }
 
