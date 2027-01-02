@@ -7,6 +7,7 @@ use std::fmt::{Debug, Display, Formatter, Result as FormatResult};
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::str::{FromStr, from_utf8};
+use std::time::Instant;
 
 use rust_decimal::Decimal;
 use tracing::warn;
@@ -153,7 +154,7 @@ pub enum OrderType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheckPlaceRejectionReason {
-    RateLimitExceeds,
+    RateLimitExceeds { retry_after: Instant },
     DuplicateClientOrderId,
     StatusNotNew,
     DesiredStateNotLive,
@@ -170,7 +171,7 @@ pub enum PreCheckPlaceRejectionReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheckAmendRejectionReason {
-    RateLimitExceeds,
+    RateLimitExceeds { retry_after: Instant },
     OrderNotFound,
     AmendAlreadyInFlight,
     OrderCanceling,
@@ -178,7 +179,7 @@ pub enum PreCheckAmendRejectionReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheckCancelRejectionReason {
-    RateLimitExceeds,
+    RateLimitExceeds { retry_after: Instant },
     OrderNotFound,
     CancelAlreadyInFlight,
 }
@@ -672,10 +673,11 @@ mod tests {
 
     #[test]
     fn pre_check_place_rejection_rejects_new_orders() {
+        let retry_after = Instant::now();
         let mut order = new_order();
         let rejection = PreCheckRejection::PlaceRejected {
             request_id: request_id(1),
-            reason: PreCheckPlaceRejectionReason::RateLimitExceeds,
+            reason: PreCheckPlaceRejectionReason::RateLimitExceeds { retry_after },
         };
         order.on_pre_check_rejection(&rejection);
         assert_eq!(OrderStatus::Rejected, order.status);
@@ -685,7 +687,7 @@ mod tests {
         let mut order = new_order_with_sent_place();
         let rejection = PreCheckRejection::PlaceRejected {
             request_id: request_id(2),
-            reason: PreCheckPlaceRejectionReason::RateLimitExceeds,
+            reason: PreCheckPlaceRejectionReason::RateLimitExceeds { retry_after },
         };
         assert_order_panics_without_change(
             &mut order,
@@ -696,7 +698,7 @@ mod tests {
         let mut order = live_order();
         let rejection = PreCheckRejection::PlaceRejected {
             request_id: request_id(2),
-            reason: PreCheckPlaceRejectionReason::RateLimitExceeds,
+            reason: PreCheckPlaceRejectionReason::RateLimitExceeds { retry_after },
         };
         assert_order_panics_without_change(
             &mut order,
@@ -707,7 +709,7 @@ mod tests {
         let mut order = rejected_order();
         let rejection = PreCheckRejection::PlaceRejected {
             request_id: request_id(3),
-            reason: PreCheckPlaceRejectionReason::RateLimitExceeds,
+            reason: PreCheckPlaceRejectionReason::RateLimitExceeds { retry_after },
         };
         assert_order_panics_without_change(
             &mut order,
@@ -718,10 +720,11 @@ mod tests {
 
     #[test]
     fn pre_check_amend_and_cancel_rejections_require_no_waiting_request() {
+        let retry_after = Instant::now();
         let mut order = live_order();
         let amendment_rejection = PreCheckRejection::AmendRejected {
             request_id: request_id(2),
-            reason: PreCheckAmendRejectionReason::RateLimitExceeds,
+            reason: PreCheckAmendRejectionReason::RateLimitExceeds { retry_after },
         };
         order.on_pre_check_rejection(&amendment_rejection);
         assert_eq!(None, order.waiting_amend);
@@ -731,7 +734,7 @@ mod tests {
 
         let cancellation_rejection = PreCheckRejection::CancelRejected {
             request_id: request_id(3),
-            reason: PreCheckCancelRejectionReason::RateLimitExceeds,
+            reason: PreCheckCancelRejectionReason::RateLimitExceeds { retry_after },
         };
         order.on_pre_check_rejection(&cancellation_rejection);
         assert_eq!(None, order.waiting_amend);
@@ -743,7 +746,7 @@ mod tests {
         order.waiting_amend = Some(request_id(2));
         let amendment_rejection = PreCheckRejection::AmendRejected {
             request_id: request_id(2),
-            reason: PreCheckAmendRejectionReason::RateLimitExceeds,
+            reason: PreCheckAmendRejectionReason::RateLimitExceeds { retry_after },
         };
         assert_order_panics_without_change(
             &mut order,
@@ -755,7 +758,7 @@ mod tests {
         order.waiting_cancel = Some(request_id(3));
         let cancellation_rejection = PreCheckRejection::CancelRejected {
             request_id: request_id(3),
-            reason: PreCheckCancelRejectionReason::RateLimitExceeds,
+            reason: PreCheckCancelRejectionReason::RateLimitExceeds { retry_after },
         };
         assert_order_panics_without_change(
             &mut order,
@@ -766,7 +769,7 @@ mod tests {
         let mut order = filled_order();
         let amendment_rejection = PreCheckRejection::AmendRejected {
             request_id: request_id(4),
-            reason: PreCheckAmendRejectionReason::RateLimitExceeds,
+            reason: PreCheckAmendRejectionReason::RateLimitExceeds { retry_after },
         };
         assert_order_panics_without_change(
             &mut order,
@@ -776,7 +779,7 @@ mod tests {
 
         let cancellation_rejection = PreCheckRejection::CancelRejected {
             request_id: request_id(5),
-            reason: PreCheckCancelRejectionReason::RateLimitExceeds,
+            reason: PreCheckCancelRejectionReason::RateLimitExceeds { retry_after },
         };
         assert_order_panics_without_change(
             &mut order,

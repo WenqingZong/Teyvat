@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use reqwest::{Response, StatusCode};
-use tokio::time::sleep_until;
+use tokio::time::{Instant as TokioInstant, sleep_until};
 use tracing::error;
 use url::Url;
 
@@ -99,8 +99,8 @@ impl<L: RateLimiter> RestClient<L> {
 }
 
 async fn wait_for_budget<L: RateLimiter>(limiter: &L, weight: RequestWeight) {
-    while let Err(until) = limiter.try_acquire(weight) {
-        sleep_until(until).await;
+    while let Err(until) = limiter.try_acquire_at(TokioInstant::now().into_std(), weight) {
+        sleep_until(TokioInstant::from_std(until)).await;
     }
 }
 

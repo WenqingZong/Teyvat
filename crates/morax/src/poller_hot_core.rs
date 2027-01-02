@@ -324,7 +324,7 @@ fn run_low_speed_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
     use std::thread;
     use std::time::Instant;
@@ -336,8 +336,10 @@ mod tests {
         ClientOrderId, DesiredState, ExchangeReport, Order, OrderStatus, OrderType,
     };
     use crate::order_manager::{OrderEvent, OrderEventKind};
+    use crate::order_rate_limit::{BucketCost, MarketOrderRateLimiter, OrderRateLimiters};
     use crate::protocol::{OrderCommand, OrderUpdate, PositionUpdate, VenueMarketKey};
     use crate::spsc::spsc_channel;
+    use layline::rate_limit::{FixedWindow, RequestWeight};
     use layline::testing::{MockClock, test_bbo, test_instrument};
     use layline::types::{Currency, Exchange, Instrument, InstrumentRule, Side, UnderlyingType};
 
@@ -502,7 +504,11 @@ mod tests {
         let (mut event_sender, event_receiver) = spsc_channel(8);
         let (_rules_sender, rules_receiver) = spsc_channel(4);
 
-        let order_manager = OrderManager::new(command_sender, InstrumentRules::new());
+        let order_manager = OrderManager::new(
+            command_sender,
+            InstrumentRules::new(),
+            OrderRateLimiters::default(),
+        );
         let position_manager = PositionManager::new();
         let source = QueueMarketDataSource {
             batches: VecDeque::new(),
@@ -623,7 +629,30 @@ mod tests {
         let (mut event_sender, event_receiver) = spsc_channel(8);
         let (mut rules_sender, rules_receiver) = spsc_channel(4);
 
-        let order_manager = OrderManager::new(command_sender, InstrumentRules::new());
+        let unit_weight = RequestWeight::new(1).expect("nonzero");
+        let rate_limiters = OrderRateLimiters::new(HashMap::from([(
+            VenueMarketKey::of(target_instrument),
+            MarketOrderRateLimiter::new(
+                vec![FixedWindow::new(
+                    RequestWeight::new(100).expect("nonzero"),
+                    Duration::from_secs(10),
+                )],
+                vec![BucketCost {
+                    bucket_index: 0,
+                    weight: unit_weight,
+                }],
+                vec![BucketCost {
+                    bucket_index: 0,
+                    weight: unit_weight,
+                }],
+                vec![BucketCost {
+                    bucket_index: 0,
+                    weight: unit_weight,
+                }],
+            ),
+        )]));
+        let order_manager =
+            OrderManager::new(command_sender, InstrumentRules::new(), rate_limiters);
         let position_manager = PositionManager::new();
         let bbo = MarketData::Bbo(test_bbo(target_instrument, 1));
         let source = QueueMarketDataSource {

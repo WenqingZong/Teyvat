@@ -26,7 +26,7 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::protocol::{ExecutionEvent, OrderCommand};
-pub(crate) use endpoint::CONNECTED_APIS;
+pub(crate) use endpoint::{CONNECTED_APIS, order_rate_limiter};
 use layline::backoff::exponential_backoff;
 use layline::gnosis::binance::BinanceApiKey;
 use layline::gnosis::client::GnosisClient;

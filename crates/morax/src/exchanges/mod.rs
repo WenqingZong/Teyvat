@@ -21,6 +21,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::{JoinHandle, yield_now};
 use tracing::{info, warn};
 
+use crate::order_rate_limit::OrderRateLimiters;
 use crate::protocol::{ExecutionEvent, OrderCommand, VenueMarketKey};
 use crate::spsc::{SpscReceiver, SpscSender};
 use binance::BinanceKeyProvider;
@@ -313,6 +314,20 @@ pub(crate) fn connected_apis_for(exchanges: &HashSet<Exchange>) -> ConnectedApis
     apis
 }
 
+/// Builds the Core 1 order rate limiters for every implemented execution market in `markets`.
+pub(crate) fn order_rate_limiters(markets: &HashSet<VenueMarketKey>) -> OrderRateLimiters {
+    let mut by_market = HashMap::new();
+    for market in markets {
+        match market.exchange {
+            Exchange::Binance => {
+                by_market.insert(*market, binance::order_rate_limiter(market.underlying_type));
+            }
+            Exchange::Okx => {}
+        }
+    }
+    OrderRateLimiters::new(by_market)
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::pending;
@@ -453,6 +468,26 @@ mod tests {
 
         let both = connected_apis_for(&HashSet::from([Exchange::Binance, Exchange::Okx]));
         assert_eq!(2, both.len());
+    }
+
+    #[test]
+    fn order_rate_limiters_populate_binance_markets_and_skip_okx() {
+        let spot = VenueMarketKey {
+            exchange: Exchange::Binance,
+            underlying_type: UnderlyingType::Spot,
+        };
+        let perpetual = VenueMarketKey {
+            exchange: Exchange::Binance,
+            underlying_type: UnderlyingType::Perpetual,
+        };
+        let okx = VenueMarketKey {
+            exchange: Exchange::Okx,
+            underlying_type: UnderlyingType::Perpetual,
+        };
+        let limiters = order_rate_limiters(&HashSet::from([spot, perpetual, okx]));
+        assert!(limiters.contains(spot));
+        assert!(limiters.contains(perpetual));
+        assert!(!limiters.contains(okx));
     }
 
     #[tokio::test]

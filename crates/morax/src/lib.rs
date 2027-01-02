@@ -21,8 +21,8 @@
 //! - [`config`]: the shared `strategy.toml` schema and validation.
 //! - [`market_data_provider_client`]: provider subscription and resubscription.
 //! - [`kline_history`]: the provider's `/k_line_history` client.
-//! - [`order`], [`order_manager`], [`order_request`]: the order state machine, pre-trade checks
-//!   and in-flight request tracking.
+//! - [`order`], [`order_manager`], [`order_rate_limit`], [`order_request`]: the order state
+//!   machine, pre-trade checks, order rate limiting and in-flight request tracking.
 //! - [`poller_hot_core`], [`protocol`], [`spsc`], [`position_manager`]: the hot-path execution
 //!   core and the cross-core protocol and ring buffer.
 //! - [`launch`], [`server`]: process bootstrap and the local control API.
@@ -37,6 +37,7 @@ pub mod launch;
 pub mod market_data_provider_client;
 pub mod order;
 pub mod order_manager;
+pub mod order_rate_limit;
 pub mod order_request;
 pub mod poller_hot_core;
 pub mod position_manager;

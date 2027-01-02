@@ -1,18 +1,17 @@
-//! Rate limiters for the code that calls an exchange's REST API.
+//! Rate limiters for exchange REST and order-entry traffic.
 //!
 //! A venue documents its limit as a number of requests, or of weight, per window. The window is
 //! either fixed, resetting on absolute boundaries, or sliding, looking back one whole window from
 //! the request. Both limiters answer one question: may this request be sent now, and if not, when.
-//! They are synchronous and keep their state behind a mutex, so one limiter can be shared between
-//! threads and runtimes, and the caller decides how to wait.
+//! They are synchronous, async-runtime-agnostic (`std::time::Instant`), and keep their state
+//! behind a mutex so one limiter can be shared between threads, while exclusive (`&mut self`)
+//! callers inspect and acquire without locking.
 
 mod fixed_window;
 mod sliding_window;
 
 use std::num::NonZeroU32;
-use std::time::Duration;
-
-use tokio::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use fixed_window::FixedWindow;
 pub use sliding_window::SlidingWindow;
@@ -32,9 +31,15 @@ const CAPACITY_SAFETY_PERCENT: u32 = 95;
 /// requests, the weight the venue documents for a weight-based limit. Every attempt pays,
 /// including a retry.
 pub trait RateLimiter: Send + Sync {
-    /// Reserves `weight` in the current window, or reports the earliest instant at which the same
-    /// request fits. The caller waits until then, unless that is past its own deadline.
-    fn try_acquire(&self, weight: RequestWeight) -> Result<(), Instant>;
+    /// Reserves `weight` at `now`, or reports the earliest `Instant` at which the same request
+    /// fits. The caller waits until then, unless that is past its own deadline.
+    fn try_acquire_at(&self, now: Instant, weight: RequestWeight) -> Result<(), Instant>;
+
+    /// Reserves `weight` at `Instant::now()`, or reports the earliest `Instant` at which the same
+    /// request fits.
+    fn try_acquire(&self, weight: RequestWeight) -> Result<(), Instant> {
+        self.try_acquire_at(Instant::now(), weight)
+    }
 }
 
 /// Keeps the share of a documented capacity that the limiters allow. A capacity is a count of
