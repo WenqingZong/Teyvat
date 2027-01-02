@@ -15,11 +15,11 @@ use crate::clients::{ClientName, Clients};
 use crate::gnosis::config::Gnoses;
 use crate::service::Service;
 use irminsul::{IrminsulConfig, IrminsulConfigError};
-use layline::bark::BarkConfig;
-use layline::build::RELEASE_BUILD;
-use layline::gnosis::GnosisId;
-use layline::noise::{StaticKey, deserialize_key};
-use layline::secrets::{SecretFileError, read_secret_toml};
+use leyline::bark::BarkConfig;
+use leyline::build::RELEASE_BUILD;
+use leyline::gnosis::GnosisId;
+use leyline::noise::{StaticKey, deserialize_key};
+use leyline::secrets::{SecretFileError, read_secret_toml};
 
 pub const DEFAULT_MAX_CLOCK_SKEW_SECONDS: u64 = 60;
 
@@ -148,8 +148,8 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
-    use layline::noise::encode_key;
-    use layline::testing::{test_keypair, write_secret_file};
+    use leyline::noise::encode_key;
+    use leyline::testing::{test_keypair, write_secret_file};
 
     /// Arbitrary documentation addresses (RFC 5737 / RFC 3849) with no business meaning.
     const ALPHA_IPV4: &str = "192.0.2.1";

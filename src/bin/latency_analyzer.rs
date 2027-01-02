@@ -21,9 +21,9 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tracing::{error, info, warn};
 
 use crate::latency_bench::LatencyBench;
-use layline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
-use layline::logging::init_tracing;
-use layline::types::{MarketData, Topic};
+use leyline::build::{GIT_COMMIT_HASH, RELEASE_BUILD, build_profile};
+use leyline::logging::init_tracing;
+use leyline::types::{MarketData, Topic};
 use morax::MarketDataConsumer;
 use morax::config::StrategyConfig;
 use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
@@ -226,8 +226,8 @@ fn run(config_path: &Path, data_print_mode: DataPrintMode) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::testing::{test_bbo, test_instrument, test_topic};
-    use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
+    use leyline::testing::{test_bbo, test_instrument, test_topic};
+    use leyline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
 
     fn now_nanoseconds() -> NonZeroU64 {
         NonZeroU64::new(1_800_000_000_000_000_000).expect("not zero")
@@ -440,10 +440,10 @@ mod latency_bench {
     use tracing::{info, warn};
 
     use crate::steal::StealTime;
-    use layline::celestia::Sample;
-    use layline::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
-    use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
-    use layline::types::{MarketData, RingKey};
+    use leyline::celestia::Sample;
+    use leyline::celestia::latency::{LatencyPercentiles, LatencyReport, Percentiles};
+    use leyline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
+    use leyline::types::{MarketData, RingKey};
 
     /// Three figures keep the relative error under 0.1 %, far below what a report needs. The count array
     /// grows with `2 * 10^figures`, so each extra figure multiplies the memory by ten: five figures cost
@@ -855,9 +855,9 @@ mod latency_bench {
         use std::num::NonZeroU64;
 
         use super::*;
-        use layline::build::GIT_COMMIT_HASH;
-        use layline::testing::{test_kline, test_order_book};
-        use layline::types::{
+        use leyline::build::GIT_COMMIT_HASH;
+        use leyline::testing::{test_kline, test_order_book};
+        use leyline::types::{
             Bbo, Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, MarketData,
             MarketDataType, OrderBook, Side, Topic, Trade, UnderlyingType,
         };

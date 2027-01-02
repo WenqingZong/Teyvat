@@ -32,12 +32,12 @@ use crate::notify::{Notification, ThrottledNotificationSender, enqueue};
 use crate::request_details::{LOG_INDENT, RequestDetails, RequestHead};
 use crate::service::Service;
 use irminsul::IrminsulClient;
-use layline::celestia::{
+use leyline::celestia::{
     Accepted, Ack, Batch, CELESTIA_PATH, CelestiaError, Hello, Responder, Sample, Session,
 };
-use layline::noise::{MAX_NOISE_MESSAGE_LENGTH, StaticKey};
-use layline::process_metrics::THREAD_METRICS_LEGEND;
-use layline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
+use leyline::noise::{MAX_NOISE_MESSAGE_LENGTH, StaticKey};
+use leyline::process_metrics::THREAD_METRICS_LEGEND;
+use leyline::time::{NANOSECONDS_PER_SECOND, get_current_timestamp_nanoseconds};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The client pings every 30 seconds besides sending its samples, so silence means it is gone.
@@ -785,10 +785,10 @@ mod tests {
     use crate::clients::ClientConfig;
     use crate::clients::tests::test_client;
     use irminsul::{IrminsulClient, IrminsulConfig};
-    use layline::celestia::{CELESTIA_PROLOGUE, Initiator};
-    use layline::config::LogUrl;
-    use layline::noise::{build_initiator, encrypt};
-    use layline::testing::{test_keypair, test_latency_report, test_process_metrics};
+    use leyline::celestia::{CELESTIA_PROLOGUE, Initiator};
+    use leyline::config::LogUrl;
+    use leyline::noise::{build_initiator, encrypt};
+    use leyline::testing::{test_keypair, test_latency_report, test_process_metrics};
 
     /// Long enough for the server task to push after the socket closes.
     const NOTIFICATION_WAIT: Duration = Duration::from_millis(500);

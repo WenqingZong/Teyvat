@@ -20,8 +20,8 @@ use crate::protocol::{
     VenueMarketKey,
 };
 use crate::spsc::SpscSender;
-use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{Instrument, InstrumentRule, InstrumentRules};
+use leyline::time::get_current_timestamp_nanoseconds;
+use leyline::types::{Instrument, InstrumentRule, InstrumentRules};
 
 const DEFAULT_COMMAND_QUEUE_CAPACITY: usize = 64;
 
@@ -476,9 +476,9 @@ mod tests {
     use crate::order::CancelOrigin;
     use crate::order_rate_limit::{BucketCost, MarketOrderRateLimiter};
     use crate::spsc::{SpscReceiver, spsc_channel};
-    use layline::rate_limit::{FixedWindow, RequestWeight};
-    use layline::testing::test_instrument;
-    use layline::types::{Currency, Exchange, Side, UnderlyingType};
+    use leyline::rate_limit::{FixedWindow, RequestWeight};
+    use leyline::testing::test_instrument;
+    use leyline::types::{Currency, Exchange, Side, UnderlyingType};
 
     const TEST_WINDOW: Duration = Duration::from_secs(10);
 

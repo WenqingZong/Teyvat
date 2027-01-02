@@ -17,21 +17,21 @@ use tracing::{info, warn};
 use super::coordinator::Coordinator;
 use super::format_topics;
 use crate::exchanges::{connected_apis, fetch_instrument_rules, fetch_klines, rule_instruments};
-use layline::backoff::exponential_backoff;
-use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::provider_api::{
+use leyline::backoff::exponential_backoff;
+use leyline::build::{GIT_COMMIT_HASH, build_profile};
+use leyline::provider_api::{
     CONNECTED_APIS_PATH, HEALTH_PATH, INFO_PATH, InstrumentSubscription, KLINE_HISTORY_PATH,
     KlineHistoryBar, KlineHistoryRequest, KlineHistoryResponse, ProviderInfo, RESUBSCRIBE_PATH,
     SUBSCRIBE_PATH, SUBSCRIBED_PATH, SubscribedResponse, SubscriptionRequest, SubscriptionResponse,
     SubscriptionResult, UNSUBSCRIBE_PATH,
 };
-use layline::rate_limit::FixedWindow;
-use layline::rest::RestClient;
-use layline::time::server_time;
-use layline::types::{
+use leyline::rate_limit::FixedWindow;
+use leyline::rest::RestClient;
+use leyline::time::server_time;
+use leyline::types::{
     Instrument, InstrumentRules, MarketDataType, SpeedMode, Topic, UnderlyingType,
 };
-use layline::utils::json_response;
+use leyline::utils::json_response;
 
 /// How long a fetched rule is trusted. Every strategy resubscribes every ten seconds, so the first
 /// request after this period refreshes every rule the provider holds; the requests in between fetch
@@ -401,7 +401,7 @@ mod tests {
     use rust_decimal::dec;
 
     use super::*;
-    use layline::types::{Currency, Exchange, InstrumentRule, MarketDataType, UnderlyingType};
+    use leyline::types::{Currency, Exchange, InstrumentRule, MarketDataType, UnderlyingType};
 
     fn instrument(exchange: Exchange, underlying_type: UnderlyingType) -> Instrument {
         Instrument {

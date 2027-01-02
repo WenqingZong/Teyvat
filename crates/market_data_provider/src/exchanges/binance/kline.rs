@@ -12,13 +12,13 @@ use url::Url;
 
 use super::endpoint::{kline as kline_endpoint, kline_limit};
 use super::venue_stream::venue_symbol;
-use layline::rate_limit::RateLimiter;
-use layline::rest::RestClient;
-use layline::time::{
+use leyline::rate_limit::RateLimiter;
+use leyline::rest::RestClient;
+use leyline::time::{
     get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds,
     milliseconds_to_nanoseconds,
 };
-use layline::types::{
+use leyline::types::{
     FixedDecimal, Instrument, KLINE_INTERVAL_MINUTES, KLINE_INTERVAL_NANOSECONDS, Kline,
     LatencyMetric,
 };
@@ -264,7 +264,7 @@ fn history_klines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::types::{Currency, Exchange, UnderlyingType};
+    use leyline::types::{Currency, Exchange, UnderlyingType};
 
     fn fixed(text: &str) -> FixedDecimal {
         text.parse().expect("valid test fixed decimal")

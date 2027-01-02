@@ -1,6 +1,6 @@
 //! Binance order entry over the shared async WebSocket layer on Hot Core 2.
 //!
-//! Reuses `layline::websocket::WebSocketConnection` (with `TCP_NODELAY`), encodes requests without
+//! Reuses `leyline::websocket::WebSocketConnection` (with `TCP_NODELAY`), encodes requests without
 //! heap maps or JSON ASTs, logs strictly after sending, and logs received response frames as
 //! temporary scaffold output.
 
@@ -20,11 +20,11 @@ use super::signing::{
 };
 use super::{HEARTBEAT, RECONNECT_FIRST_RETRY_DELAY, RECONNECT_MAX_RETRY_DELAY};
 use crate::protocol::{ExecutionEvent, OrderCommand, VenueMarketKey};
-use layline::backoff::exponential_backoff;
-use layline::gnosis::binance::BinanceApiKey;
-use layline::time::Clock;
-use layline::types::{Exchange, UnderlyingType};
-use layline::websocket::{WebSocketClient, WebSocketConnection, WebSocketTarget};
+use leyline::backoff::exponential_backoff;
+use leyline::gnosis::binance::BinanceApiKey;
+use leyline::time::Clock;
+use leyline::types::{Exchange, UnderlyingType};
+use leyline::websocket::{WebSocketClient, WebSocketConnection, WebSocketTarget};
 
 /// Drives one Binance market's (`Spot` or `Perpetual`) order-entry WebSocket session on Core 2.
 pub(crate) struct BinanceOrderEntry<WebSocket, TimeSource> {
@@ -261,10 +261,10 @@ mod tests {
     use super::*;
     use crate::order::{ClientOrderId, OrderType};
     use crate::protocol::{CancelOrderCommand, ExchangeSymbol, PlaceOrderCommand};
-    use layline::testing::MockClock;
-    use layline::types::Side;
-    use layline::websocket::Message;
-    use layline::websocket::testing::mock_websocket;
+    use leyline::testing::MockClock;
+    use leyline::types::Side;
+    use leyline::websocket::Message;
+    use leyline::websocket::testing::mock_websocket;
 
     const NOW_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_792_800_000_000_000_000).expect("not zero");

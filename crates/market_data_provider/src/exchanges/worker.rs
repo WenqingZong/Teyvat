@@ -16,9 +16,9 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use super::ExchangeConnector;
-use layline::affinity::{CoreId, pin_current_thread};
-use layline::shared_memory::MarketDataWriter;
-use layline::types::{
+use leyline::affinity::{CoreId, pin_current_thread};
+use leyline::shared_memory::MarketDataWriter;
+use leyline::types::{
     Exchange, MarketData, MarketDataType, RingKey, SpeedMode, StrategyName, Topic, UnderlyingType,
 };
 
@@ -356,10 +356,10 @@ pub(super) mod tests {
 
     use super::*;
     use crate::exchanges::OkxConnector;
-    use layline::shared_memory::MarketDataReader;
-    use layline::testing::{test_instrument, test_subscription, test_topic};
-    use layline::types::ConnectedApi;
-    use layline::types::{Currency, Instrument, MarketDataType, UnderlyingType};
+    use leyline::shared_memory::MarketDataReader;
+    use leyline::testing::{test_instrument, test_subscription, test_topic};
+    use leyline::types::ConnectedApi;
+    use leyline::types::{Currency, Instrument, MarketDataType, UnderlyingType};
 
     const FIRST_STRATEGY_NAME: &str = "first";
     const SECOND_STRATEGY_NAME: &str = "second";

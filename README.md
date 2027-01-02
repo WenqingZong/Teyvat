@@ -28,9 +28,9 @@ flowchart LR
 - **market_data_provider** connects to exchanges, normalizes its data and publishes it into shared-memory rings. Strategies subscribe through a local HTTP API with leases, and can fetch K-line history from the same service.
 - **morax** is the strategy framework: shared configuration, provider subscription and K-line history clients, the order state machine and in-flight request tracking, lock-free cross-core SPSC queues, hot-path polling engines, the shared WebSocket execution scaffold and Binance private streams.
 - **phanes** is the control plane. Gnosis releases exchange API keys to authenticated clients; Celestia receives process metrics and latency reports over an encrypted WebSocket and stores them in ClickHouse. It also provides `/info`, an IP allow list and optional push notifications.
-- **layline** is the shared library: market data types, shared-memory ring format, provider HTTP contract, control-plane protocols, logging, secrets, rate limiting, process metrics and CPU affinity.
+- **leyline** is the shared library: market data types, shared-memory ring format, provider HTTP contract, control-plane protocols, logging, secrets, rate limiting, process metrics and CPU affinity.
 - **irminsul** is the ClickHouse client and configuration.
-- **layline-testing** contains source checks used by the tests of every crate.
+- **leyline-testing** contains source checks used by the tests of every crate.
 
 The production code targets Linux. Shared-memory rings, CPU affinity and process metrics use Linux-specific APIs; local development is possible on other platforms for the parts that do not.
 
@@ -80,12 +80,12 @@ Library crates:
 
 | Crate | Purpose |
 |---|---|
-| `layline` | Shared market data, transport, protocols and infrastructure |
+| `leyline` | Shared market data, transport, protocols and infrastructure |
 | `irminsul` | ClickHouse client and configuration |
 | `morax` | Strategy framework and execution scaffold |
 | `market_data_provider` | Market data provider implementation |
 | `phanes` | Control plane implementation |
-| `layline-testing` | Test-only source checks |
+| `leyline-testing` | Test-only source checks |
 
 ## Building and testing
 
@@ -122,4 +122,4 @@ The project is under active development. Binance market data and order entry are
 
 ## Naming
 
-Teyvat and several crate names are taken from Genshin Impact. In that setting, Teyvat is the world, Layline is the world's ley-line network, Celestia is the heavens, Irminsul is the world tree, Phanes is the creator, and Morax is the god of contracts and wealth. These names are a naming theme only; this project is not affiliated with the game.
+Teyvat and several crate names are taken from Genshin Impact. In that setting, Teyvat is the world, Leyline is the world's ley-line network, Celestia is the heavens, Irminsul is the world tree, Phanes is the creator, and Morax is the god of contracts and wealth. These names are a naming theme only; this project is not affiliated with the game.

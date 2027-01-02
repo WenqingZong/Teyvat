@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 
 use thiserror::Error;
 
-use layline::types::{
+use leyline::types::{
     FixedDecimal, Instrument, LatencyMetric, ORDER_BOOK_DEPTH, OrderBook, PriceLevel,
 };
 
@@ -395,8 +395,8 @@ fn apply_side_levels(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::testing::test_instrument;
-    use layline::types::{Currency, Exchange, UnderlyingType};
+    use leyline::testing::test_instrument;
+    use leyline::types::{Currency, Exchange, UnderlyingType};
 
     fn fixed(text: &str) -> FixedDecimal {
         text.parse().expect("valid test fixed decimal")

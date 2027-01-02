@@ -12,9 +12,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use tracing::{error, info};
 
-use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::logging::init_tracing;
-use layline::types::{MarketData, Topic};
+use leyline::build::{GIT_COMMIT_HASH, build_profile};
+use leyline::logging::init_tracing;
+use leyline::types::{MarketData, Topic};
 use morax::config::StrategyConfig;
 use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 use morax::{ExecutionContext, Strategy};
@@ -78,8 +78,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::testing::{test_bbo, test_instrument};
-    use layline::types::{Currency, Exchange, UnderlyingType};
+    use leyline::testing::{test_bbo, test_instrument};
+    use leyline::types::{Currency, Exchange, UnderlyingType};
     use morax::order_manager::OrderManager;
     use morax::position_manager::PositionManager;
 

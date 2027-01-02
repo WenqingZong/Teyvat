@@ -1,6 +1,6 @@
 # 策略执行计划
 
-状态：只读消费者与双热核交易策略的职责拆分、共享 `layline::websocket`（开启 `TCP_NODELAY`）、无锁 SPSC 双工跨核队列、Binance 现货与 USDⓈ-M 永续按需启动的私有流及下单连接、栈分配 `ClientOrderId` / `ExchangeSymbol`、`OrderManager` 的 `InstrumentRule` 预检查与 `CommandNotSent` 回滚，以及 `Strategy` 通知回调体系均已实现，细节见 [`architecture/strategy_framework.md`](../architecture/strategy_framework.md) 和 [`architecture/order.md`](../architecture/order.md)。下单应答和私有流消息目前打印日志，尚未解析。本文只保留尚未实现的设计。
+状态：只读消费者与双热核交易策略的职责拆分、共享 `leyline::websocket`（开启 `TCP_NODELAY`）、无锁 SPSC 双工跨核队列、Binance 现货与 USDⓈ-M 永续按需启动的私有流及下单连接、栈分配 `ClientOrderId` / `ExchangeSymbol`、`OrderManager` 的 `InstrumentRule` 预检查与 `CommandNotSent` 回滚，以及 `Strategy` 通知回调体系均已实现，细节见 [`architecture/strategy_framework.md`](../architecture/strategy_framework.md) 和 [`architecture/order.md`](../architecture/order.md)。下单应答和私有流消息目前打印日志，尚未解析。本文只保留尚未实现的设计。
 
 ## 剩下要做的部分
 

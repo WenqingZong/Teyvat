@@ -8,7 +8,7 @@ license-file.workspace = true
 
 [dependencies]
 clickhouse.workspace = true
-layline.workspace = true
+leyline.workspace = true
 serde.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
@@ -18,7 +18,7 @@ url.workspace = true
 
 [dev-dependencies]
 clickhouse = { workspace = true, features = ["test-util"] }
-layline-testing.workspace = true
+leyline-testing.workspace = true
 toml.workspace = true
 
 [lints]

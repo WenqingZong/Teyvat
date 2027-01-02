@@ -1,8 +1,8 @@
 //! Market data provider for Teyvat.
 //!
 //! The provider connects to exchange market-data streams, normalizes them into the types from
-//! `layline::types`, and publishes them through shared-memory SPMC rings. Strategies use the
-//! local HTTP API described by `layline::provider_api` to subscribe to topics and keep their
+//! `leyline::types`, and publishes them through shared-memory SPMC rings. Strategies use the
+//! local HTTP API described by `leyline::provider_api` to subscribe to topics and keep their
 //! leases alive; historical K lines are fetched through the same API.
 //!
 //! The crate contains the HTTP server, subscription coordinator, exchange connectors and the

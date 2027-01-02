@@ -7,7 +7,7 @@ use std::panic::panic_any;
 use tracing::error;
 
 use crate::exit_reason::ExitReason;
-use layline::bark::{BarkMessage, Notifier};
+use leyline::bark::{BarkMessage, Notifier};
 
 const ALERT_GROUP: &str = "market_data_provider";
 const ALERT_SOUND: &str = "alarm";

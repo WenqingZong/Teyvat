@@ -14,8 +14,8 @@ use tracing::error;
 use crate::clients::{ClientName, Reporter};
 use crate::request_details::RequestDetails;
 use crate::service::Service;
-use layline::bark::{BarkMessage, Notifier};
-use layline::gnosis::GnosisId;
+use leyline::bark::{BarkMessage, Notifier};
+use leyline::gnosis::GnosisId;
 
 const GROUP: &str = "phanes";
 const ALARM_SOUND: &str = "alarm";

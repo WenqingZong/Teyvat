@@ -46,9 +46,9 @@ lives in library crates under `crates/`:
 | `phanes` | Control centre: Gnosis releases API keys, Celestia receives process metrics and latency reports. |
 | `market_data_provider` | Connects to exchanges and publishes market data to strategies over shared memory. |
 | `morax` | Strategy framework: `strategy.toml` config, provider session, kline history, order state machine, in-flight request manager, the market data callback, the shared WebSocket execution scaffold and Binance's private position streams. |
-| `layline` | The code every other crate shares. |
+| `leyline` | The code every other crate shares. |
 | `irminsul` | ClickHouse client and config shared by services. |
-| `layline-testing` | Dev-only source checks shared by the tests; never a production dependency. |
+| `leyline-testing` | Dev-only source checks shared by the tests; never a production dependency. |
 
 Venue-specific connector code lives under the owning service's `src/exchanges/`; exchange-agnostic code stays outside it.
 
@@ -134,30 +134,30 @@ the module cycle, import grouping and format string checks, tests and coverage w
   not by a comment saying "never do X": visibility, `#[cfg]`, types, lints, exhaustive matches.
   Where no compiler mechanism exists, a test enforces it.
 - **No module cycles:** every production crate with library code has `tests/module_dependencies.rs`,
-  which calls `layline_testing::assert_acyclic_modules`; top-level modules must not import each
+  which calls `leyline_testing::assert_acyclic_modules`; top-level modules must not import each
   other in a cycle. Shared names such as Phanes' `Service` live in a leaf module, not in the
   module that composes everything.
-- **What goes in layline:** only code that two or more crates use today; code one crate uses stays
-  in that crate until a second one needs it. layline is one crate without feature flags; its
-  modules are listed in `architecture/overview.md`. `layline::testing` holds the test fixtures
+- **What goes in leyline:** only code that two or more crates use today; code one crate uses stays
+  in that crate until a second one needs it. leyline is one crate without feature flags; its
+  modules are listed in `architecture/overview.md`. `leyline::testing` holds the test fixtures
   every crate's tests share and is public because of that, so only convention keeps production
   code from calling it.
 - **Logging:** only `tracing`. Import the macros at the top of the file
   (`use tracing::{info, warn};`) and write `info!`, not `tracing::info!`. Binaries call
-  `layline::logging::init_tracing()` once and keep the returned guard alive until exit, because
+  `leyline::logging::init_tracing()` once and keep the returned guard alive until exit, because
   dropping it flushes buffered lines.
 - **Imports:** no long inline paths such as `std::fs::read_to_string` or `snow::Builder`; `use`
   them at the top of the file, and rename clashes with clear aliases (`IoError`, `TomlError`).
   Group `use` items in three blocks separated by one blank line: the standard library (`std`,
   `core`, `alloc`), then third-party crates, then this repository (`crate`, `self`, `super`,
-  workspace crates such as `layline`, child modules); rustfmt sorts within each block. Each
-  production crate's `tests/import_groups.rs` (`layline_testing::assert_grouped_imports`) enforces
+  workspace crates such as `leyline`, child modules); rustfmt sorts within each block. Each
+  production crate's `tests/import_groups.rs` (`leyline_testing::assert_grouped_imports`) enforces
   it.
 - **Format strings:** one placeholder style per string: never mix positional (`{}`, `{:?}`,
   `{0}`) with named (`{name}`). Bind an expression such as `path.display()` to a local first, then
   inline it (`let path = path.display(); info!("loaded {path}: {config:#?}");`); in a `thiserror`
   attribute, where no local can be bound, use a named field or a named argument. Each production
-  crate's `tests/format_strings.rs` (`layline_testing::assert_consistent_format_strings`)
+  crate's `tests/format_strings.rs` (`leyline_testing::assert_consistent_format_strings`)
   enforces it.
 - **Naming:** names are spelled out, never abbreviated. A binding (variable, parameter, closure
   or loop variable, pattern) whose type is `Result` ends in `_result`, and one whose type is
@@ -171,19 +171,19 @@ the module cycle, import grouping and format string checks, tests and coverage w
   never `Box<dyn Error>`.
 - **Secrets:** never log a secret. Hold secrets in memory with `secrecy` (`SecretString`,
   `SecretBox<T>`), not `zeroize::Zeroizing`. Config files with credentials and private key files
-  must be chmod 600 (`layline::secrets::read_secret_file` refuses anything else). No secret, real
+  must be chmod 600 (`leyline::secrets::read_secret_file` refuses anything else). No secret, real
   key or credential ever enters git or logs; `deploy/phanes/phanes.example.toml` holds only
   placeholders. Noise public keys are held in `SecretBox<StaticKey>` like private keys, and
   never logged: harmless if leaked, but kept from everyone outside the allow list. Every gnosis
-  (API key) Phanes releases is a `GnosisId` in `layline::gnosis`, and each id holds one
+  (API key) Phanes releases is a `GnosisId` in `leyline::gnosis`, and each id holds one
   `deny_unknown_fields` key type, defined in that exchange's file
-  (`crates/layline/src/gnosis/binance.rs`): Phanes reads them from the `[gnoses]` table of
+  (`crates/leyline/src/gnosis/binance.rs`): Phanes reads them from the `[gnoses]` table of
   `phanes.toml`, so serde checks them at startup. Config parse errors never quote the file.
 - **Config:** each service reads its config from chmod 600 TOML files through
-  `layline::secrets::read_secret_toml`, never from environment variables. Strategies share one
+  `leyline::secrets::read_secret_toml`, never from environment variables. Strategies share one
   format, `strategy.toml`; market_data_recorder's ClickHouse connection is a separate file passed
   with `--irminsul-config`. A strategy's own tuning knobs stay command-line arguments.
 - **Clock source:** wall-clock timestamps come from
-  `layline::time::get_current_timestamp_nanoseconds()` (`SystemTime`, `CLOCK_REALTIME`, a
+  `leyline::time::get_current_timestamp_nanoseconds()` (`SystemTime`, `CLOCK_REALTIME`, a
   `NonZeroU64`); hot paths use it as a plain integer and never format dates.
 - **Commits:** Conventional Commits.

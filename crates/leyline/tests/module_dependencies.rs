@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use layline_testing::assert_acyclic_modules;
+use leyline_testing::assert_acyclic_modules;
 
 #[test]
 fn module_dependencies_are_acyclic() {

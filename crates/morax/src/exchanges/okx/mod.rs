@@ -2,7 +2,7 @@ use std::future::pending;
 
 use tracing::info;
 
-use layline::types::{ConnectedApi, UnderlyingType};
+use leyline::types::{ConnectedApi, UnderlyingType};
 
 pub(super) const CONNECTED_APIS: &[ConnectedApi] = &[];
 

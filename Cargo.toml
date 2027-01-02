@@ -16,7 +16,7 @@ publish = false
 [dependencies]
 clickhouse.workspace = true
 irminsul.workspace = true
-layline.workspace = true
+leyline.workspace = true
 market_data_provider.workspace = true
 phanes.workspace = true
 morax.workspace = true
@@ -36,8 +36,8 @@ tracing.workspace = true
 tracing-appender.workspace = true
 
 [dev-dependencies]
-layline = { workspace = true, features = ["testing"] }
-layline-testing.workspace = true
+leyline = { workspace = true, features = ["testing"] }
+leyline-testing.workspace = true
 tempfile.workspace = true
 
 [[bin]]
@@ -83,8 +83,8 @@ license-file = "LICENSE"
 
 [workspace.dependencies]
 irminsul = { path = "crates/irminsul" }
-layline = { path = "crates/layline" }
-layline-testing = { path = "crates/layline-testing" }
+leyline = { path = "crates/leyline" }
+leyline-testing = { path = "crates/leyline-testing" }
 market_data_provider = { path = "crates/market_data_provider" }
 morax = { path = "crates/morax" }
 phanes = { path = "crates/phanes" }

@@ -1,5 +1,5 @@
 [package]
-name = "layline-testing"
+name = "leyline-testing"
 description = "Source checks shared by the tests of every Teyvat crate; never a production dependency"
 version.workspace = true
 edition.workspace = true

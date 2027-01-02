@@ -19,9 +19,9 @@ use crate::position_manager::PositionManager;
 use crate::protocol::ExecutionEvent;
 use crate::spsc::SpscReceiver;
 use crate::strategy_trait::{ExecutionContext, MarketDataConsumer, Strategy};
-use layline::shared_memory::{MarketDataReader, PollOutcome};
-use layline::time::Clock;
-use layline::types::{InstrumentRules, MarketData, SpeedMode};
+use leyline::shared_memory::{MarketDataReader, PollOutcome};
+use leyline::time::Clock;
+use leyline::types::{InstrumentRules, MarketData, SpeedMode};
 
 /// Bounds how many execution events are drained before checking market data rings so an execution
 /// burst cannot starve ring consumption indefinitely.
@@ -339,9 +339,9 @@ mod tests {
     use crate::order_rate_limit::{BucketCost, MarketOrderRateLimiter, OrderRateLimiters};
     use crate::protocol::{OrderCommand, OrderUpdate, PositionUpdate, VenueMarketKey};
     use crate::spsc::spsc_channel;
-    use layline::rate_limit::{FixedWindow, RequestWeight};
-    use layline::testing::{MockClock, test_bbo, test_instrument};
-    use layline::types::{Currency, Exchange, Instrument, InstrumentRule, Side, UnderlyingType};
+    use leyline::rate_limit::{FixedWindow, RequestWeight};
+    use leyline::testing::{MockClock, test_bbo, test_instrument};
+    use leyline::types::{Currency, Exchange, Instrument, InstrumentRule, Side, UnderlyingType};
 
     const NOW_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_800_000_000_000_000_000).expect("nonzero");

@@ -9,14 +9,14 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer};
 use tracing::info;
 
-use layline::affinity::{
+use leyline::affinity::{
     AffinityLayout, CoreId, CpuSet, HotRole, NumaId, Topology, apply_housekeeping, validate_layout,
 };
-use layline::celestia::client::CelestiaClientConfig;
-use layline::gnosis::client::GnosisClientConfig;
-use layline::provider_api::SortedTopics;
-use layline::secrets::read_secret_toml;
-use layline::types::{MarketDataType, SpeedMode, StrategyName, UnderlyingType};
+use leyline::celestia::client::CelestiaClientConfig;
+use leyline::gnosis::client::GnosisClientConfig;
+use leyline::provider_api::SortedTopics;
+use leyline::secrets::read_secret_toml;
+use leyline::types::{MarketDataType, SpeedMode, StrategyName, UnderlyingType};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,8 +205,8 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use layline::testing::{test_instrument, test_topic, write_secret_file};
-    use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
+    use leyline::testing::{test_instrument, test_topic, write_secret_file};
+    use leyline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
 
     const MINIMAL_CONSUMER_CONFIG: &str = r#"
 strategy_name = "test_consumer"

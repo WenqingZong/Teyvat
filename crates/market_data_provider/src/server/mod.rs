@@ -22,10 +22,10 @@ use crate::config::MarketDataProviderConfig;
 use crate::exchanges::{ConnectorContext, ExchangeRouter, rest_budgets};
 use crate::gnosis_client::GnosisClient;
 use coordinator::Coordinator;
-use layline::bark::Notifier;
-use layline::build::RELEASE_BUILD;
-use layline::rest::RestClient;
-use layline::types::Topic;
+use leyline::bark::Notifier;
+use leyline::build::RELEASE_BUILD;
+use leyline::rest::RestClient;
+use leyline::types::Topic;
 
 const LEASE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a strategy keeps its topics without resubscribing, so restarting strategies do not churn the exchange.

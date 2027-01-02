@@ -11,7 +11,7 @@ use std::str::from_utf8;
 use rust_decimal::Decimal;
 
 use crate::order::{ClientOrderId, ExchangeReport, OrderId, OrderType, RequestId};
-use layline::types::{Currency, Exchange, Instrument, Side, UnderlyingType};
+use leyline::types::{Currency, Exchange, Instrument, Side, UnderlyingType};
 
 /// Maximum length of a venue-native instrument symbol (for example `ZHONGJIUSDT` or
 /// `BTC-USDT-SWAP`).
@@ -201,8 +201,8 @@ mod tests {
 
     use super::*;
     use crate::order::OrderType;
-    use layline::testing::test_instrument;
-    use layline::types::Currency;
+    use leyline::testing::test_instrument;
+    use leyline::types::Currency;
 
     #[test]
     fn exchange_symbol_validates_bounds_and_ascii() {

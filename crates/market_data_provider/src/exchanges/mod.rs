@@ -16,11 +16,11 @@ use crate::gnosis_client::GnosisClient;
 use binance::BinanceConnector;
 use binance::instrument_rules::fetch_instrument_rules as fetch_binance_instrument_rules;
 use binance::kline::fetch_klines as fetch_binance_klines;
-use layline::bark::Notifier;
-use layline::rate_limit::{FixedWindow, RateLimiter};
-use layline::rest::{HostBudget, RestClient};
-use layline::types::{ConnectedApi, ConnectedApis};
-use layline::types::{
+use leyline::bark::Notifier;
+use leyline::rate_limit::{FixedWindow, RateLimiter};
+use leyline::rest::{HostBudget, RestClient};
+use leyline::types::{ConnectedApi, ConnectedApis};
+use leyline::types::{
     Exchange, Instrument, InstrumentRules, Kline, MarketData, MarketDataType, Topic, UnderlyingType,
 };
 use okx::OkxConnector;
@@ -165,9 +165,9 @@ pub(crate) fn connected_apis() -> ConnectedApis {
 pub(crate) mod tests {
     use super::*;
     use crate::gnosis_client::tests::unreachable_gnosis_client;
-    use layline::rate_limit::SlidingWindow;
-    use layline::testing::test_instrument;
-    use layline::types::{Currency, MarketDataType, UnderlyingType};
+    use leyline::rate_limit::SlidingWindow;
+    use leyline::testing::test_instrument;
+    use leyline::types::{Currency, MarketDataType, UnderlyingType};
 
     #[tokio::test]
     async fn okx_has_no_instrument_rules() {

@@ -7,7 +7,7 @@
 use std::str::from_utf8;
 
 use super::endpoint::BinanceEndpoint;
-use layline::types::{Instrument, MarketDataType, Topic, UnderlyingType};
+use leyline::types::{Instrument, MarketDataType, Topic, UnderlyingType};
 
 /// Room for the longest symbol plus channel, so per-frame names need no allocation.
 pub(super) const STREAM_NAME_CAPACITY: usize = 64;
@@ -112,7 +112,7 @@ pub(super) fn sbe_stream_name<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::types::{Currency, Exchange, Instrument, KLINE_INTERVAL_MINUTES};
+    use leyline::types::{Currency, Exchange, Instrument, KLINE_INTERVAL_MINUTES};
 
     fn topic(underlying_type: UnderlyingType, market_data_type: MarketDataType) -> Topic {
         Topic {

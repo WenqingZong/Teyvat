@@ -14,15 +14,15 @@ use tokio::task::spawn_blocking;
 use ureq::http::Response;
 use ureq::{Body, Error};
 
-use layline::build::GIT_COMMIT_HASH;
-use layline::provider_api::{
+use leyline::build::GIT_COMMIT_HASH;
+use leyline::provider_api::{
     CONNECTED_APIS_PATH, HEALTH_PATH, INFO_PATH, KLINE_HISTORY_PATH, KlineHistoryRequest,
     KlineHistoryResponse, ProviderInfo, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH,
     SubscribedResponse, Subscription, SubscriptionRequest, SubscriptionResponse, UNSUBSCRIBE_PATH,
 };
-use layline::shared_memory::{MarketDataReader, MarketDataWriter};
-use layline::testing::{test_kline, write_secret_file};
-use layline::types::{
+use leyline::shared_memory::{MarketDataReader, MarketDataWriter};
+use leyline::testing::{test_kline, write_secret_file};
+use leyline::types::{
     Currency, Exchange, Instrument, MarketData, MarketDataType, SpeedMode, StrategyName, Topic,
     UnderlyingType,
 };

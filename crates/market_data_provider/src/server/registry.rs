@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use layline::types::{StrategyName, Topic};
+use leyline::types::{StrategyName, Topic};
 
 /// The topics each strategy holds and when its lease ends; a strategy holds its topics until it
 /// unsubscribes or its lease expires.
@@ -66,8 +66,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use layline::testing::{test_instrument, test_topic};
-    use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
+    use leyline::testing::{test_instrument, test_topic};
+    use leyline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
 
     const FIRST_STRATEGY_NAME: &str = "first";
     const SECOND_STRATEGY_NAME: &str = "second";

@@ -15,10 +15,10 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
 use tracing::{error, info, warn};
 
-use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::logging::init_tracing;
-use layline::time::get_current_timestamp_nanoseconds;
-use layline::types::{Exchange, Instrument, InstrumentRule, MarketData, Side, UnderlyingType};
+use leyline::build::{GIT_COMMIT_HASH, build_profile};
+use leyline::logging::init_tracing;
+use leyline::time::get_current_timestamp_nanoseconds;
+use leyline::types::{Exchange, Instrument, InstrumentRule, MarketData, Side, UnderlyingType};
 use morax::config::StrategyConfig;
 use morax::launch::{self, StrategyNonHotPathRuntime, install_panic_hook};
 use morax::order::{ClientOrderId, DesiredState, Order, OrderStatus, OrderType};
@@ -288,10 +288,10 @@ mod tests {
     use rust_decimal::dec;
 
     use super::*;
-    use layline::rate_limit::{FixedWindow, RequestWeight};
-    use layline::shared_memory::PollOutcome;
-    use layline::testing::{MockClock, test_bbo, test_instrument, test_trade};
-    use layline::types::{Currency, InstrumentRules};
+    use leyline::rate_limit::{FixedWindow, RequestWeight};
+    use leyline::shared_memory::PollOutcome;
+    use leyline::testing::{MockClock, test_bbo, test_instrument, test_trade};
+    use leyline::types::{Currency, InstrumentRules};
     use morax::order_rate_limit::{BucketCost, MarketOrderRateLimiter, OrderRateLimiters};
     use morax::poller_hot_core::{MarketDataSource, TradingCore};
     use morax::position_manager::PositionManager;

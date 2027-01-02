@@ -60,7 +60,7 @@ deploy/phanes/phanes.sh install
 | 代码更新后重新部署 | `git pull && deploy/phanes/phanes.sh install`（保留密钥和配置） |
 | 修改 gnosis 或授权 | 改 `/etc/phanes/phanes.toml` 的 `[gnoses]` 或客户端的 `allowed_gnosis_ids`，再 `sudo systemctl restart phanes` |
 | 新增客户端 | 在客户端为每个服务跑一次 `phanes keygen` 生成一对密钥：私钥填进该客户端自己的配置，公钥填进 `[clients.<名字>]` 新表，再 `sudo systemctl restart phanes`；WAF 规则也要加上它的 IP |
-| 新增一种 gnosis | 在 `layline::gnosis` 加 id、在该交易所文件（如 `crates/layline/src/gnosis/binance.rs`）加 key 类型、在 `phanes::gnosis::config::Gnoses` 加字段、更新 `deploy/phanes/phanes.example.toml`，再重新部署 Phanes 和用到它的服务 |
+| 新增一种 gnosis | 在 `leyline::gnosis` 加 id、在该交易所文件（如 `crates/leyline/src/gnosis/binance.rs`）加 key 类型、在 `phanes::gnosis::config::Gnoses` 加字段、更新 `deploy/phanes/phanes.example.toml`，再重新部署 Phanes 和用到它的服务 |
 | 看日志 | `journalctl --namespace=phanes -u phanes -f` |
 | 彻底删除 | `deploy/phanes/phanes.sh uninstall` |
 | 从零重装 | `deploy/phanes/phanes.sh reinstall`（**会生成新 Gnosis 和 Celestia 密钥**，所有客户端都要换公钥，`phanes.toml` 要重填） |

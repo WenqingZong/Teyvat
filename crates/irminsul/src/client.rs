@@ -11,7 +11,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
 use crate::config::IrminsulConfig;
-use layline::http::REQUEST_TIMEOUT;
+use leyline::http::REQUEST_TIMEOUT;
 
 /// Irminsul plus a health flag that decides whether a service accepts new work.
 #[derive(Debug)]
@@ -122,7 +122,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use layline::config::LogUrl;
+    use leyline::config::LogUrl;
 
     #[derive(Debug, PartialEq, Row, Serialize, Deserialize)]
     struct TestRow {

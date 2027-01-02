@@ -9,9 +9,9 @@ use super::worker::{WorkerHandle, failed_reply, spawn_worker};
 use super::{BinanceConnector, ConnectorContext, OkxConnector};
 use crate::config::MAX_WORKERS_PER_EXCHANGE;
 use crate::utils::RealClock;
-use layline::affinity::CoreId;
-use layline::types::{Exchange, MarketDataType, SpeedMode, StrategyName, Topic};
-use layline::websocket::TungsteniteClient;
+use leyline::affinity::CoreId;
+use leyline::types::{Exchange, MarketDataType, SpeedMode, StrategyName, Topic};
+use leyline::websocket::TungsteniteClient;
 
 /// Zero-based worker shard index within one exchange (`0` = BBO, `1` = trades/order books,
 /// `2` = prices/klines when sharded across three workers).
@@ -241,8 +241,8 @@ mod tests {
     use super::*;
     use crate::exchanges::tests::test_connector_context;
     use crate::exchanges::worker::tests::{stopped_worker, wait_until_stopped};
-    use layline::testing::{test_instrument, test_topic};
-    use layline::types::{Currency, MarketDataType, UnderlyingType};
+    use leyline::testing::{test_instrument, test_topic};
+    use leyline::types::{Currency, MarketDataType, UnderlyingType};
 
     const STRATEGY_NAME: &str = "test_strategy";
 

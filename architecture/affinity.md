@@ -1,6 +1,6 @@
 # 运行模式、CPU 亲和性与忙轮询
 
-系统通过配置文件中是否出现 `[affinity]` 表，在进程启动时静态确定运行模式（`layline::types::SpeedMode`），不支持运行中切换：
+系统通过配置文件中是否出现 `[affinity]` 表，在进程启动时静态确定运行模式（`leyline::types::SpeedMode`），不支持运行中切换：
 
 - **低速模式（`low_speed`，省略 `[affinity]`）**：面向低频策略与核心紧张的云主机（如 2–4 vCPU VPS）。不绑核、不忙轮询：provider 的交易所 worker 与交易策略的 `execution` 线程在空闲时休眠于 `epoll` / `Notify`，策略主线程（`poller`）排空共享内存 ring 与 SPSC 队列后休眠 `10 ms`（`morax::poller_hot_core::LOW_SPEED_POLL_INTERVAL`），空闲 CPU 占用远低于 1%。
 - **高速模式（`high_speed`，配置 `[affinity]`）**：面向裸机低延迟交易。用 CPU 绑定、忙轮询和 NUMA 放置降低唤醒与调度延迟。VPS 上不启用：宿主调度造成的长尾不是 guest 内的忙轮询能解决的，实例的 CPU 数量也可能连独占热核都做不到。
@@ -10,7 +10,7 @@
 2. **HTTP 契约**：`/subscribe`、`/resubscribe`、`/unsubscribe`、`/k_line_history` 均携带 `speed_mode`，不一致直接返回 `400 Bad Request`（行为与 `demo` 校验一致：首次 `/subscribe` 失败退出，运行中 `/resubscribe` 触发 `panic!`）；
 3. **共享内存头**：每个 ring 的 `RingHeader`（Cache Line 0）写入 `speed_mode: AtomicU8`，`MarketDataReader::open` 及 `epoch` 变化时都会校验，防止热重启切换模式后策略继续读错模式的 ring。
 
-亲和性实现集中在 `layline::affinity`，配置在各服务的 TOML 里，`affinity_validator` 在目标机器上检查组合后的布局。
+亲和性实现集中在 `leyline::affinity`，配置在各服务的 TOML 里，`affinity_validator` 在目标机器上检查组合后的布局。
 
 ## 配置
 
@@ -38,7 +38,7 @@ execution = 3
 
 - `numa_node` 必填；配置里的全部 CPU（housekeeping 和热线程）必须在这个 node 上。
 - `housekeeping` 必填，语法和 `taskset` 的 CPU 列表相同（`0-3,8,10-12`），不能为空。它是本进程普通线程（tokio 线程、日志线程和 tokio 按需创建的 blocking 线程）的默认集合；配置的 worker、poller 和 execution 会在启动后再收窄到自己的 CPU。首次订阅 SBE 时由 worker 发起的 key HTTP 请求是例外，见下文。
-- provider 的 `exchange_workers` 必填，把每个交易所名映射到一个有序的逻辑 CPU 数组（如 `[5]`、`[1, 4]`，不接受裸整数，且不允许重复 CPU）。高速模式下必须为 `layline::types::Exchange` 枚举里的**每一个**受支持交易所分配至少一个热 CPU（缺任一交易所时 `MarketDataProviderConfig::load` 报错，provider 在启动时直接退出），不留未绑核的交易所 worker。每个数组最多 3 个 worker，元素顺序对应分片序号：2 个 worker 时索引 0 为 BBO、索引 1 为其余行情；3 个 worker 时拆成 BBO、成交与盘口、价格与 K 线三组，因此每个 ring 仍只有一个写者。没有“只绑不忙”的模式。
+- provider 的 `exchange_workers` 必填，把每个交易所名映射到一个有序的逻辑 CPU 数组（如 `[5]`、`[1, 4]`，不接受裸整数，且不允许重复 CPU）。高速模式下必须为 `leyline::types::Exchange` 枚举里的**每一个**受支持交易所分配至少一个热 CPU（缺任一交易所时 `MarketDataProviderConfig::load` 报错，provider 在启动时直接退出），不留未绑核的交易所 worker。每个数组最多 3 个 worker，元素顺序对应分片序号：2 个 worker 时索引 0 为 BBO、索引 1 为其余行情；3 个 worker 时拆成 BBO、成交与盘口、价格与 K 线三组，因此每个 ring 仍只有一个写者。没有“只绑不忙”的模式。
 - 策略或消费者的 `poller` 必填，是热核心 1（忙轮询共享内存行情 ring 并运行策略状态机的主线程）独占的逻辑 CPU；交易策略在高速模式下同时**必填** `execution` 作为热核心 2（运行下单连接与私有回报流并忙轮询 SPSC 命令队列的执行网关线程）独占的逻辑 CPU。只读消费者（`latency_analyzer`、`market_data_recorder`）没有执行网关线程，配置 `execution` 会在启动时被拒绝。
 - 一个热 CPU 不能出现在 `housekeeping` 里，它的 SMT 兄弟也不能；两个热角色不能共享一个物理核；配置的 CPU 必须是该 node 上的在线 CPU，并且在该进程当前允许的 CPU 集合（`sched_getaffinity`）里（例如服务被 systemd 的 `CPUAffinity` 或 `taskset` 收窄后，把热核排除在外就会在这里拒绝启动）。校验在每次服务启动时做，失败时服务拒绝启动。
 - 同一台机器上 provider 和所有策略必须使用同一个 `numa_node`，各自的热 CPU 不能重叠，任何服务的 `housekeeping` 不能包含其它服务热 CPU 的兄弟核。这些跨进程规则单份配置校验不了，由 `affinity_validator` 检查。

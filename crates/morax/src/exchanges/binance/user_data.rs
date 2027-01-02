@@ -15,12 +15,12 @@ use super::listen_key::ListenKeySource;
 use super::log_received_message;
 use super::signing::{SPOT_SUBSCRIBE_METHOD, SPOT_SUBSCRIBE_REQUEST_ID, spot_subscribe_request};
 use super::{RECONNECT_FIRST_RETRY_DELAY, RECONNECT_MAX_RETRY_DELAY};
-use layline::backoff::exponential_backoff;
-use layline::gnosis::binance::BinanceApiKey;
-use layline::http::REQUEST_TIMEOUT;
-use layline::time::Clock;
-use layline::types::UnderlyingType;
-use layline::websocket::{
+use leyline::backoff::exponential_backoff;
+use leyline::gnosis::binance::BinanceApiKey;
+use leyline::http::REQUEST_TIMEOUT;
+use leyline::time::Clock;
+use leyline::types::UnderlyingType;
+use leyline::websocket::{
     Heartbeat, Message, WebSocketClient, WebSocketConnection, WebSocketTarget,
 };
 
@@ -277,9 +277,9 @@ mod tests {
     use super::super::endpoint::{SPOT_WS_API_DEMO, SPOT_WS_API_LIVE};
     use super::super::listen_key::ListenKeySource;
     use super::*;
-    use layline::testing::MockClock;
-    use layline::websocket::Message;
-    use layline::websocket::testing::mock_websocket;
+    use leyline::testing::MockClock;
+    use leyline::websocket::Message;
+    use leyline::websocket::testing::mock_websocket;
 
     const NOW_NANOSECONDS: NonZeroU64 =
         NonZeroU64::new(1_792_800_000_000_000_000).expect("not zero");

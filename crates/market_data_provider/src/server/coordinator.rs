@@ -8,8 +8,8 @@ use tracing::warn;
 use super::format_topics;
 use super::registry::SubscriptionRegistry;
 use crate::exchanges::ExchangeRouter;
-use layline::provider_api::{SubscriptionResult, group_by_reason};
-use layline::types::{StrategyName, Topic};
+use leyline::provider_api::{SubscriptionResult, group_by_reason};
+use leyline::types::{StrategyName, Topic};
 
 /// Owns all subscription state; the server serialises calls through one lock.
 pub(crate) struct Coordinator {
@@ -150,8 +150,8 @@ mod tests {
 
     use super::*;
     use crate::exchanges::tests::test_connector_context;
-    use layline::testing::{test_instrument, test_topic};
-    use layline::types::{Currency, Exchange, MarketDataType, SpeedMode, UnderlyingType};
+    use leyline::testing::{test_instrument, test_topic};
+    use leyline::types::{Currency, Exchange, MarketDataType, SpeedMode, UnderlyingType};
 
     #[tokio::test]
     async fn refused_topic_is_not_kept_as_zombie_held_on_next_resubscribe() {

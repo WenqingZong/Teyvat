@@ -21,12 +21,12 @@ use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info, warn};
 
 use irminsul::{IrminsulClient, IrminsulConfig};
-use layline::backoff::exponential_backoff;
-use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::logging::init_tracing;
-use layline::secrets::read_secret_toml;
-use layline::time::NANOSECONDS_PER_SECOND;
-use layline::types::{
+use leyline::backoff::exponential_backoff;
+use leyline::build::{GIT_COMMIT_HASH, build_profile};
+use leyline::logging::init_tracing;
+use leyline::secrets::read_secret_toml;
+use leyline::time::NANOSECONDS_PER_SECOND;
+use leyline::types::{
     FIXED_DECIMAL_SCALE_EXPONENT, FixedDecimal, Instrument, Kline, MarketData, MarketDataType,
     OrderBook,
 };
@@ -453,8 +453,8 @@ async fn insert_with_retry<T: RowOwned + RowWrite>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::testing::{test_instrument, test_kline, test_order_book};
-    use layline::types::{Currency, Exchange, UnderlyingType};
+    use leyline::testing::{test_instrument, test_kline, test_order_book};
+    use leyline::types::{Currency, Exchange, UnderlyingType};
 
     fn instrument() -> Instrument {
         test_instrument(

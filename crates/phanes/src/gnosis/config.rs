@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use layline::gnosis::GnosisId;
-use layline::gnosis::binance::{BinanceApiKey, BinanceSbeApiKey};
+use leyline::gnosis::GnosisId;
+use leyline::gnosis::binance::{BinanceApiKey, BinanceSbeApiKey};
 
 /// Each field is named exactly as its `GnosisId` is spelled.
 #[derive(Debug, Default, Deserialize)]

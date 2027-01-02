@@ -14,8 +14,8 @@ use tracing::info;
 
 use crate::order::OrderType;
 use crate::protocol::{CancelOrderCommand, PlaceOrderCommand};
-use layline::time::NANOSECONDS_PER_MILLISECOND;
-use layline::types::{Side, UnderlyingType};
+use leyline::time::NANOSECONDS_PER_MILLISECOND;
+use leyline::types::{Side, UnderlyingType};
 
 const RECV_WINDOW_MILLISECONDS: u64 = 5_000;
 pub(super) const SPOT_SUBSCRIBE_METHOD: &str = "userDataStream.subscribe.signature";
@@ -230,7 +230,7 @@ mod tests {
     use super::*;
     use crate::order::ClientOrderId;
     use crate::protocol::{ExchangeSymbol, VenueMarketKey};
-    use layline::types::Exchange;
+    use leyline::types::Exchange;
 
     const API_KEY: &str = "test-api-key";
     const SECRET_KEY: &str = "test-secret-key";

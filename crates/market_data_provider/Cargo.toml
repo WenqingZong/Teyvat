@@ -7,7 +7,7 @@ authors.workspace = true
 license-file.workspace = true
 
 [dependencies]
-layline.workspace = true
+leyline.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 futures.workspace = true
@@ -24,8 +24,8 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-layline = { workspace = true, features = ["testing"] }
-layline-testing.workspace = true
+leyline = { workspace = true, features = ["testing"] }
+leyline-testing.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
 # Paused tokio time, so heartbeat tests take no wall time.

@@ -14,8 +14,8 @@ use tracing::{error, warn};
 
 use super::kline::WsKlineMessage;
 use super::venue_stream::{FUTURES_DEPTH_CHANNEL, KLINE_CHANNEL};
-use layline::time::milliseconds_to_nanoseconds;
-use layline::types::{
+use leyline::time::milliseconds_to_nanoseconds;
+use leyline::types::{
     Bbo, FixedDecimal, LatencyMetric, MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook,
     Price, PriceLevel, Side, Topic, Trade,
 };
@@ -653,7 +653,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use layline::types::{Currency, Exchange, Instrument, UnderlyingType};
+    use leyline::types::{Currency, Exchange, Instrument, UnderlyingType};
 
     fn fixed(text: &str) -> FixedDecimal {
         text.parse().expect("valid test fixed decimal")

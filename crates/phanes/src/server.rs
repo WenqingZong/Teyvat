@@ -16,8 +16,8 @@ use crate::celestia::server::{self as celestia_server, CelestiaState};
 use crate::client_filter::{ClientFilter, filter_clients};
 use crate::gnosis::server::{self as gnosis_server, GnosisState};
 use crate::request_details::RequestDetails;
-use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::time::server_time;
+use leyline::build::{GIT_COMMIT_HASH, build_profile};
+use leyline::time::server_time;
 
 pub const INFO_PATH: &str = "/info";
 
@@ -98,10 +98,10 @@ mod tests {
     use crate::gnosis::config::Gnoses;
     use crate::notify::Notification;
     use irminsul::{IrminsulClient, IrminsulConfig};
-    use layline::celestia::CELESTIA_PATH;
-    use layline::config::LogUrl;
-    use layline::gnosis::GNOSIS_PATH;
-    use layline::testing::test_keypair;
+    use leyline::celestia::CELESTIA_PATH;
+    use leyline::config::LogUrl;
+    use leyline::gnosis::GNOSIS_PATH;
+    use leyline::testing::test_keypair;
 
     /// Arbitrary documentation addresses (RFC 5737) with no business meaning.
     const ALPHA_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);

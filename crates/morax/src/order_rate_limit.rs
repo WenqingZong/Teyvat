@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use crate::order_request::RequestKind;
 use crate::protocol::VenueMarketKey;
-use layline::rate_limit::{FixedWindow, RequestWeight};
+use leyline::rate_limit::{FixedWindow, RequestWeight};
 
 /// One rate-limit bucket consumed by an order command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +144,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use layline::types::{Exchange, UnderlyingType};
+    use leyline::types::{Exchange, UnderlyingType};
 
     const SHORT_WINDOW: Duration = Duration::from_secs(10);
     const LONG_WINDOW: Duration = Duration::from_secs(60);

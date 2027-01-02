@@ -36,14 +36,14 @@ use crate::order_book_state::{
 use crate::utils::{Clock, RealClock, to_pretty_json};
 pub(crate) use endpoint::host_budgets;
 use endpoint::{API_KEY_HEADER, BinanceEndpoint};
-use layline::bark::Notifier;
-use layline::gnosis::binance::BinanceSbeApiKey;
-use layline::types::ConnectedApi;
-use layline::types::{
+use leyline::bark::Notifier;
+use leyline::gnosis::binance::BinanceSbeApiKey;
+use leyline::types::ConnectedApi;
+use leyline::types::{
     Bbo, Exchange, Instrument, LatencyMetric, MarketData, MarketDataType, PriceLevel, Topic, Trade,
     UnderlyingType,
 };
-use layline::websocket::{
+use leyline::websocket::{
     Header, Heartbeat, Keepalive, ReceivedMessage, TungsteniteClient, WebSocketClient,
     WebSocketConnection, WebSocketTarget,
 };
@@ -1393,7 +1393,7 @@ fn log_stray_response(endpoint: BinanceEndpoint, response: &Response) {
 
 /// Doubles from `FIRST_RETRY_DELAY` with each failure in a row, up to `MAX_RETRY_DELAY`.
 fn retry_delay(failures: u32) -> Duration {
-    layline::backoff::exponential_backoff(failures, FIRST_RETRY_DELAY, MAX_RETRY_DELAY)
+    leyline::backoff::exponential_backoff(failures, FIRST_RETRY_DELAY, MAX_RETRY_DELAY)
 }
 
 fn group_streams_by_endpoint(topics: &HashSet<Topic>) -> BTreeMap<BinanceEndpoint, TopicsByKey> {
@@ -1446,13 +1446,13 @@ mod tests {
     use crate::exit_reason::ExitReason;
     use crate::gnosis_client::tests::MockGnosisSource;
     use crate::utils::tests::MockClock;
-    use layline::gnosis::{Gnosis, GnosisId};
-    use layline::testing::{test_instrument, test_topic};
-    use layline::types::{
+    use leyline::gnosis::{Gnosis, GnosisId};
+    use leyline::testing::{test_instrument, test_topic};
+    use leyline::types::{
         Bbo, Currency, Exchange, FixedDecimal, LatencyMetric, MarketDataType, OrderBook,
         PriceLevel, Side, UnderlyingType,
     };
-    use layline::websocket::testing::{
+    use leyline::websocket::testing::{
         MockVenue, MockVenueConnection, MockWebSocketClient, Responder,
     };
     use sbe::tests::{EncodedTrade, encode_best_bid_ask, encode_depth_diff, encode_trades};

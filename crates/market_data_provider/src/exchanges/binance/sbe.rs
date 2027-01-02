@@ -7,8 +7,8 @@ use std::str::from_utf8;
 
 use anyhow::{Context, Result, bail};
 
-use layline::time::microseconds_to_nanoseconds;
-use layline::types::FixedDecimal;
+use leyline::time::microseconds_to_nanoseconds;
+use leyline::types::FixedDecimal;
 
 const SCHEMA_ID: u16 = 1;
 const TRADES_TEMPLATE_ID: u16 = 10000;

@@ -12,9 +12,9 @@ use anyhow::{Result, ensure};
 use clap::Parser;
 use tracing::{error, info};
 
-use layline::affinity::{Topology, validate_layouts};
-use layline::logging::init_tracing;
-use layline::types::SpeedMode;
+use leyline::affinity::{Topology, validate_layouts};
+use leyline::logging::init_tracing;
+use leyline::types::SpeedMode;
 use market_data_provider::config::MarketDataProviderConfig;
 use morax::config::StrategyConfig;
 
@@ -97,7 +97,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use layline::testing::write_secret_file;
+    use leyline::testing::write_secret_file;
 
     const DUMMY_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 

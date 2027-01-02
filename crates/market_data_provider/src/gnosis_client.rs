@@ -1,13 +1,13 @@
 //! The provider's alerting wrapper around the shared Phanes Gnosis client, plus the startup error
-//! path. The HTTP client itself is in `layline::gnosis::client`.
+//! path. The HTTP client itself is in `leyline::gnosis::client`.
 
 use anyhow::Result;
 use tracing::info;
 
 use crate::alert::{SendAlert, alert_and_panic};
 use crate::exit_reason::ExitReason;
-use layline::gnosis::Gnosis;
-pub(crate) use layline::gnosis::client::GnosisClient;
+use leyline::gnosis::Gnosis;
+pub(crate) use leyline::gnosis::client::GnosisClient;
 
 /// Where gnoses come from; the connector asks only when a topic needs one.
 pub(crate) trait GnosisSource {
@@ -58,11 +58,11 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::alert::tests::{RecordingAlert, expect_alert_and_panic};
-    use layline::config::LogUrl;
-    use layline::gnosis::GnosisId;
-    use layline::gnosis::binance::{BinanceApiKey, BinanceSbeApiKey};
-    use layline::gnosis::client::GnosisClientConfig;
-    use layline::testing::test_keypair;
+    use leyline::config::LogUrl;
+    use leyline::gnosis::GnosisId;
+    use leyline::gnosis::binance::{BinanceApiKey, BinanceSbeApiKey};
+    use leyline::gnosis::client::GnosisClientConfig;
+    use leyline::testing::test_keypair;
 
     const GRANTED_SECRET: &str = "dummy-granted-secret";
     /// The live SBE gnosis, granted as `GRANTED_GNOSIS`.

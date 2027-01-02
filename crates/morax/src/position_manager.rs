@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use tracing::info;
 
 use crate::protocol::PositionUpdate;
-use layline::types::{Currency, Exchange, Instrument};
+use leyline::types::{Currency, Exchange, Instrument};
 
 /// A spot currency balance with free and locked quantities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +67,8 @@ mod tests {
     use rust_decimal::dec;
 
     use super::*;
-    use layline::testing::test_instrument;
-    use layline::types::UnderlyingType;
+    use leyline::testing::test_instrument;
+    use leyline::types::UnderlyingType;
 
     #[test]
     fn updates_perpetual_positions_and_spot_balances() {

@@ -1,4 +1,4 @@
-//! The provider's endpoint set, on top of the shared WebSocket layer in [`layline::websocket`].
+//! The provider's endpoint set, on top of the shared WebSocket layer in [`leyline::websocket`].
 
 mod endpoint_set;
 

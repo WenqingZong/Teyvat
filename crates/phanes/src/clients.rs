@@ -12,8 +12,8 @@ use secrecy::{ExposeSecret, SecretBox};
 use serde::Deserialize;
 
 use crate::service::Service;
-use layline::gnosis::GnosisId;
-use layline::noise::{StaticKey, deserialize_key};
+use leyline::gnosis::GnosisId;
+use leyline::noise::{StaticKey, deserialize_key};
 
 /// A `[clients.<name>]` table of phanes.toml.
 pub type ClientName = String;
@@ -110,7 +110,7 @@ impl Display for Reporter {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use layline::testing::test_keypair;
+    use leyline::testing::test_keypair;
 
     const ALPHA: &str = "Alpha";
     const BETA: &str = "Beta";

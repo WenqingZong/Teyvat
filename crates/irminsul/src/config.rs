@@ -3,7 +3,7 @@
 use secrecy::SecretString;
 use serde::Deserialize;
 
-use layline::config::{LogUrl, is_loopback};
+use leyline::config::{LogUrl, is_loopback};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,7 +74,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use layline::config::LogUrl;
+    use leyline::config::LogUrl;
 
     const VALID: &str = r#"
 url = "http://127.0.0.1:8123"

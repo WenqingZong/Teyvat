@@ -9,9 +9,9 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::market_data_provider_client::ProviderHttpClient;
-use layline::provider_api::{KLINE_HISTORY_PATH, KlineHistoryRequest, KlineHistoryResponse};
-use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
-use layline::types::{Instrument, Kline, LatencyMetric, SpeedMode};
+use leyline::provider_api::{KLINE_HISTORY_PATH, KlineHistoryRequest, KlineHistoryResponse};
+use leyline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
+use leyline::types::{Instrument, Kline, LatencyMetric, SpeedMode};
 
 /// How many instruments one request carries. The provider still fetches their venue histories
 /// concurrently; this bounds one response the strategy decodes at once.
@@ -95,9 +95,9 @@ mod tests {
 
     use super::*;
     use crate::market_data_provider_client::ProviderRefusal;
-    use layline::provider_api::KlineHistoryBar;
-    use layline::testing::{test_instrument, test_kline};
-    use layline::types::{Currency, Exchange, UnderlyingType};
+    use leyline::provider_api::KlineHistoryBar;
+    use leyline::testing::{test_instrument, test_kline};
+    use leyline::types::{Currency, Exchange, UnderlyingType};
 
     fn instrument() -> Instrument {
         test_instrument(

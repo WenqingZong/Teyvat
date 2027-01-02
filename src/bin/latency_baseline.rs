@@ -1,6 +1,6 @@
 //! A deliberately small, standalone Binance BTCUSDT perpetual BBO latency probe.
 //!
-//! It reuses `layline::websocket::TimestampedTcpStream` (sharing the exact same `SO_TIMESTAMPING`
+//! It reuses `leyline::websocket::TimestampedTcpStream` (sharing the exact same `SO_TIMESTAMPING`
 //! kernel-timestamp path as `market_data_provider`) without the provider's shared-memory ring,
 //! serialization or strategy layers, so its numbers are a lower bound for what the provider adds.
 //! `provider` ends when parsing finishes; `queue` therefore only contains head-of-line waiting
@@ -20,9 +20,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 use tracing::{debug, info, warn};
 
-use layline::logging::init_tracing;
-use layline::time::get_monotonic_timestamp_nanoseconds;
-use layline::websocket::{ReadTimestamps, TimestampedTcpStream};
+use leyline::logging::init_tracing;
+use leyline::time::get_monotonic_timestamp_nanoseconds;
+use leyline::websocket::{ReadTimestamps, TimestampedTcpStream};
 
 /// BTCUSDT perpetual `bookTicker` on the public futures stream that the provider also uses.
 const URL: &str = "wss://fstream.binance.com/public/stream";

@@ -12,9 +12,9 @@ use url::Url;
 use super::endpoint::exchange_info;
 use super::venue_stream::venue_symbol;
 use crate::utils::to_pretty_json;
-use layline::rate_limit::RateLimiter;
-use layline::rest::RestClient;
-use layline::types::{Instrument, InstrumentRule, InstrumentRules, UnderlyingType};
+use leyline::rate_limit::RateLimiter;
+use leyline::rest::RestClient;
+use leyline::types::{Instrument, InstrumentRule, InstrumentRules, UnderlyingType};
 
 const TRADING_STATUS: &str = "TRADING";
 /// Temporary halts/breaks: subscribing now means the first event arrives when trading resumes.
@@ -215,7 +215,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use layline::types::{Currency, Exchange};
+    use leyline::types::{Currency, Exchange};
 
     fn instrument(base: Currency, underlying_type: UnderlyingType) -> Instrument {
         Instrument {

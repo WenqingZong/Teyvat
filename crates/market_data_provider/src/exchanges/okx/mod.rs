@@ -6,7 +6,7 @@ use tracing::{info, trace};
 use super::ExchangeConnector;
 use super::synthetic::SyntheticFeed;
 use crate::utils::RealClock;
-use layline::types::{ConnectedApi, Exchange, MarketData, Topic};
+use leyline::types::{ConnectedApi, Exchange, MarketData, Topic};
 
 /// Dummy: logs each call and serves synthetic data until the real websocket client lands.
 pub(crate) struct OkxConnector {
@@ -52,8 +52,8 @@ impl ExchangeConnector for OkxConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::testing::test_instrument;
-    use layline::types::{Currency, Instrument, MarketDataType, UnderlyingType};
+    use leyline::testing::test_instrument;
+    use leyline::types::{Currency, Instrument, MarketDataType, UnderlyingType};
 
     fn instrument(underlying_type: UnderlyingType) -> Instrument {
         test_instrument(

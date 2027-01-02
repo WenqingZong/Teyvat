@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use strum::{Display, EnumCount, EnumIter, FromRepr};
 
-use layline::rate_limit::{FixedWindow, RequestWeight};
-use layline::rest::{Host, HostBudget};
-use layline::types::{ConnectedApi, UnderlyingType};
+use leyline::rate_limit::{FixedWindow, RequestWeight};
+use leyline::rest::{Host, HostBudget};
+use leyline::types::{ConnectedApi, UnderlyingType};
 
 /// One websocket connection each, opened in declaration order.
 #[derive(

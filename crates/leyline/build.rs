@@ -1,5 +1,5 @@
 //! Bakes the commit being built into the `GIT_COMMIT_HASH` environment variable, which
-//! `layline::build::GIT_COMMIT_HASH` reads at compile time. A build outside a git checkout fails.
+//! `leyline::build::GIT_COMMIT_HASH` reads at compile time. A build outside a git checkout fails.
 
 use std::fs::read_to_string;
 use std::io::{Write, stdout};
@@ -44,7 +44,7 @@ fn git(arguments: &[&str]) -> String {
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")))
         .args(arguments)
         .output()
-        .expect("git must be installed to build layline");
+        .expect("git must be installed to build leyline");
     assert!(
         output.status.success(),
         "git {} failed: {}",

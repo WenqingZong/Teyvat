@@ -12,7 +12,7 @@ use std::time::Instant;
 use rust_decimal::Decimal;
 use tracing::warn;
 
-use layline::types::{Instrument, Side};
+use leyline::types::{Instrument, Side};
 
 /// Maximum length of a venue client order id (Binance and OKX allow up to 36 ASCII characters).
 pub const MAX_CLIENT_ORDER_ID_LENGTH: usize = 36;
@@ -500,8 +500,8 @@ mod tests {
     use rust_decimal::dec;
 
     use super::*;
-    use layline::testing::test_instrument;
-    use layline::types::{Currency, Exchange, UnderlyingType};
+    use leyline::testing::test_instrument;
+    use leyline::types::{Currency, Exchange, UnderlyingType};
 
     // Not yet covered (the corresponding OrderManager integration is still pending):
     // - rejecting an exchange report for a request that is still PendingSent;

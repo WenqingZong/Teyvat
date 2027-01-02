@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::ser::{PrettyFormatter, Serializer};
 
-pub(crate) use layline::time::{Clock, RealClock};
+pub(crate) use leyline::time::{Clock, RealClock};
 
 /// Pretty JSON with four-space indentation, the style every logged JSON body uses.
 pub(crate) fn to_pretty_json<T: Serialize>(value: &T) -> String {
@@ -18,5 +18,5 @@ pub(crate) fn to_pretty_json<T: Serialize>(value: &T) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    pub(crate) use layline::testing::MockClock;
+    pub(crate) use leyline::testing::MockClock;
 }

@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 
-use layline::types::FixedDecimal;
+use leyline::types::FixedDecimal;
 
 /// Fills added one by one, read back as a single fill: their total size at their volume-weighted
 /// average price.

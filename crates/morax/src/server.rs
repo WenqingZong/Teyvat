@@ -12,11 +12,11 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tracing::{error, info};
 
-use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::provider_api::{CONNECTED_APIS_PATH, ConnectedApis, INFO_PATH};
-use layline::time::server_time;
-use layline::types::{SpeedMode, StrategyName};
-use layline::utils::json_response;
+use leyline::build::{GIT_COMMIT_HASH, build_profile};
+use leyline::provider_api::{CONNECTED_APIS_PATH, ConnectedApis, INFO_PATH};
+use leyline::time::server_time;
+use leyline::types::{SpeedMode, StrategyName};
+use leyline::utils::json_response;
 
 #[derive(Clone)]
 struct ServerState {
@@ -101,7 +101,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use layline::types::{ConnectedApi, Exchange};
+    use leyline::types::{ConnectedApi, Exchange};
 
     static TEST_APIS: &[ConnectedApi] = &[ConnectedApi {
         description: "test API",

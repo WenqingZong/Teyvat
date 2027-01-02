@@ -16,9 +16,9 @@ use tokio::select;
 use tracing::{error, info};
 use tracing_appender::non_blocking::WorkerGuard;
 
-use layline::build::{GIT_COMMIT_HASH, build_profile};
-use layline::celestia::client::{ReporterConfig, spawn_reporting};
-use layline::logging::init_tracing;
+use leyline::build::{GIT_COMMIT_HASH, build_profile};
+use leyline::celestia::client::{ReporterConfig, spawn_reporting};
+use leyline::logging::init_tracing;
 use market_data_provider::config::MarketDataProviderConfig;
 use market_data_provider::exit_reason::ExitReason;
 use market_data_provider::server::run;

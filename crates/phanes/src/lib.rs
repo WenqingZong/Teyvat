@@ -8,7 +8,7 @@
 //!
 //! The server also provides `/info`, an IP allow list in release builds, and optional Bark push
 //! notifications for access decisions and failures. Request and response types are defined in
-//! `layline::gnosis`, `layline::celestia` and `layline::noise`.
+//! `leyline::gnosis`, `leyline::celestia` and `leyline::noise`.
 
 pub mod celestia;
 pub mod client_filter;

@@ -9,14 +9,14 @@ use serde::{Deserialize, Deserializer};
 use strum::IntoEnumIterator;
 use tracing::info;
 
-use layline::affinity::{
+use leyline::affinity::{
     AffinityLayout, CoreId, CpuSet, HotRole, NumaId, Topology, apply_housekeeping, validate_layout,
 };
-use layline::bark::BarkConfig;
-use layline::celestia::client::CelestiaClientConfig;
-use layline::gnosis::client::GnosisClientConfig;
-use layline::secrets::read_secret_toml;
-use layline::types::{Exchange, SpeedMode};
+use leyline::bark::BarkConfig;
+use leyline::celestia::client::CelestiaClientConfig;
+use leyline::gnosis::client::GnosisClientConfig;
+use leyline::secrets::read_secret_toml;
+use leyline::types::{Exchange, SpeedMode};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,7 +181,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
-    use layline::testing::write_secret_file;
+    use leyline::testing::write_secret_file;
 
     const WORLD_READABLE_MODE: u32 = 0o644;
     /// Any 32 bytes, base64-encoded, make a valid X25519 key for parsing.

@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use layline::backoff::exponential_backoff;
-use layline::types::Topic;
-use layline::websocket::{Heartbeat, WebSocketClient, WebSocketConnection};
+use leyline::backoff::exponential_backoff;
+use leyline::types::Topic;
+use leyline::websocket::{Heartbeat, WebSocketClient, WebSocketConnection};
 
 /// A venue's websocket endpoint enum.
 pub(crate) trait EndpointId: Copy + Eq + Ord + Display {
@@ -270,10 +270,10 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::*;
-    use layline::testing::{MockClock, test_instrument, test_topic};
-    use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
-    use layline::websocket::Keepalive;
-    use layline::websocket::testing::MockVenue;
+    use leyline::testing::{MockClock, test_instrument, test_topic};
+    use leyline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
+    use leyline::websocket::Keepalive;
+    use leyline::websocket::testing::MockVenue;
 
     #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
     enum DummyEndpoint {

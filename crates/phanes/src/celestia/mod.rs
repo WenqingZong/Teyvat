@@ -13,7 +13,7 @@ use snow::Error as NoiseError;
 use crate::clients::ClientName;
 
 /// Why a Celestia connection ended. The wire errors (`Noise`, `Payload`) are flattened in, so a
-/// caller never has to unwrap the shared `layline::celestia::CelestiaError`.
+/// caller never has to unwrap the shared `leyline::celestia::CelestiaError`.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConnectionError {
     #[error("websocket: {0}")]

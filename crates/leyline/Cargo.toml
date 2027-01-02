@@ -1,5 +1,5 @@
 [package]
-name = "layline"
+name = "leyline"
 description = "Code shared by every Teyvat crate: domain types, wire protocols, shared memory and service plumbing"
 version.workspace = true
 edition.workspace = true
@@ -39,7 +39,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-layline-testing.workspace = true
+leyline-testing.workspace = true
 # Paused tokio time and a local socket for the rate-limited client's tests.
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 tempfile.workspace = true

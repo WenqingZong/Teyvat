@@ -25,9 +25,9 @@ use crate::order_rate_limit::OrderRateLimiters;
 use crate::protocol::{ExecutionEvent, OrderCommand, VenueMarketKey};
 use crate::spsc::{SpscReceiver, SpscSender};
 use binance::BinanceKeyProvider;
-use layline::affinity::{CoreId, pin_current_thread};
-use layline::provider_api::ConnectedApis;
-use layline::types::{Exchange, SpeedMode};
+use leyline::affinity::{CoreId, pin_current_thread};
+use leyline::provider_api::ConnectedApis;
+use leyline::types::{Exchange, SpeedMode};
 
 const EXECUTION_THREAD_NAME: &str = "execution";
 const BUSY_POLL_EVENT_INTERVAL: u32 = 1;
@@ -341,7 +341,7 @@ mod tests {
     use crate::order::{ClientOrderId, OrderType};
     use crate::protocol::{ExchangeSymbol, PlaceOrderCommand};
     use crate::spsc::{spsc_channel, spsc_channel_with_wakeup};
-    use layline::types::{Side, UnderlyingType};
+    use leyline::types::{Side, UnderlyingType};
 
     fn sample_command(exchange: Exchange, request_number: u64) -> OrderCommand {
         let request_id = NonZeroU64::new(request_number).expect("nonzero");
@@ -407,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn unpinned_execution_worker_spawns_processes_commands_and_shuts_down_cleanly() {
-        use layline::gnosis::binance::BinanceApiKey;
+        use leyline::gnosis::binance::BinanceApiKey;
 
         struct UnusedKeyProvider;
         impl BinanceKeyProvider for UnusedKeyProvider {
@@ -492,7 +492,7 @@ mod tests {
 
     #[tokio::test]
     async fn busy_poll_command_ring_and_binance_shutdown_during_key_fetch_exit_cleanly() {
-        use layline::gnosis::binance::BinanceApiKey;
+        use leyline::gnosis::binance::BinanceApiKey;
 
         struct PendingKeyProvider;
         impl BinanceKeyProvider for PendingKeyProvider {

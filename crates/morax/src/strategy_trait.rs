@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use crate::order_manager::{OrderEvent, OrderManager};
 use crate::position_manager::PositionManager;
 use crate::protocol::PositionUpdate;
-use layline::types::MarketData;
+use leyline::types::MarketData;
 
 /// Read-only market data consumer interface (`latency_analyzer`, `market_data_recorder`).
 ///
@@ -65,9 +65,9 @@ pub trait Strategy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layline::testing::{test_kline, test_order_book, test_price, test_trade};
-    use layline::time::get_current_timestamp_nanoseconds;
-    use layline::types::{
+    use leyline::testing::{test_kline, test_order_book, test_price, test_trade};
+    use leyline::time::get_current_timestamp_nanoseconds;
+    use leyline::types::{
         Bbo, Currency, Exchange, FixedDecimal, Instrument, LatencyMetric, Side, Trade,
         UnderlyingType,
     };

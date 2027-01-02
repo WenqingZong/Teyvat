@@ -15,13 +15,13 @@ use tokio::time::sleep;
 use tracing::{debug, error, warn};
 use url::Url;
 
-use layline::backoff::exponential_backoff;
-use layline::http::{INITIAL_RETRY_DELAY, MAX_RETRY_DELAY, REQUEST_TIMEOUT};
-use layline::provider_api::{
+use leyline::backoff::exponential_backoff;
+use leyline::http::{INITIAL_RETRY_DELAY, MAX_RETRY_DELAY, REQUEST_TIMEOUT};
+use leyline::provider_api::{
     InstrumentSubscription, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, Subscription, SubscriptionRequest,
     SubscriptionResponse, group_by_reason,
 };
-use layline::types::{Instrument, InstrumentRules, SpeedMode, StrategyName, Topic};
+use leyline::types::{Instrument, InstrumentRules, SpeedMode, StrategyName, Topic};
 
 // Far below the provider's lease; a restarted provider gets the topics back within this interval.
 const RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -308,7 +308,7 @@ mod tests {
     use tokio::task::spawn_blocking;
 
     use super::*;
-    use layline::types::{
+    use leyline::types::{
         Currency, Exchange, Instrument, InstrumentRule, InstrumentRules, MarketDataType,
         UnderlyingType,
     };

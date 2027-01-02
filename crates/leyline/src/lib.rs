@@ -1,4 +1,4 @@
-//! Layline is the shared foundation of the Teyvat workspace.
+//! Leyline is the shared foundation of the Teyvat workspace.
 //!
 //! It holds the contracts and utilities used by more than one crate: the market-data model
 //! ([`types`]), the provider HTTP API ([`provider_api`]), the shared-memory ring transport

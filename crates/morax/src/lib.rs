@@ -28,7 +28,7 @@
 //! - [`launch`], [`server`]: process bootstrap and the local control API.
 //!
 //! The market-data types, shared-memory transport and control-plane protocols are in the
-//! workspace's [`layline`] crate.
+//! workspace's [`leyline`] crate.
 
 pub mod config;
 mod exchanges;

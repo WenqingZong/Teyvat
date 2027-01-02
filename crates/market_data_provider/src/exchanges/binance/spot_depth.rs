@@ -10,10 +10,10 @@ use url::Url;
 use crate::exchanges::binance::endpoint::spot_depth;
 use crate::exchanges::binance::venue_stream::venue_symbol;
 use crate::order_book_state::OrderBookSnapshot;
-use layline::rate_limit::FixedWindow;
-use layline::rest::RestClient;
-use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
-use layline::types::{FixedDecimal, Instrument, LatencyMetric, PriceLevel};
+use leyline::rate_limit::FixedWindow;
+use leyline::rest::RestClient;
+use leyline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
+use leyline::types::{FixedDecimal, Instrument, LatencyMetric, PriceLevel};
 
 const SNAPSHOT_LIMIT: u16 = 1000;
 

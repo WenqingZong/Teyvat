@@ -27,14 +27,14 @@ use crate::protocol::VenueMarketKey;
 use crate::server;
 use crate::spsc::{spsc_channel, spsc_channel_with_wakeup};
 use crate::strategy_trait::{MarketDataConsumer, Strategy};
-use layline::affinity::pin_current_thread;
-use layline::celestia::Sample;
-use layline::celestia::client::{ReporterConfig, spawn_reporting};
-use layline::gnosis::client::GnosisClient;
-use layline::provider_api::ConnectedApis;
-use layline::shared_memory::MarketDataReader;
-use layline::time::RealClock;
-use layline::types::{Exchange, InstrumentRules, SpeedMode, Topic};
+use leyline::affinity::pin_current_thread;
+use leyline::celestia::Sample;
+use leyline::celestia::client::{ReporterConfig, spawn_reporting};
+use leyline::gnosis::client::GnosisClient;
+use leyline::provider_api::ConnectedApis;
+use leyline::shared_memory::MarketDataReader;
+use leyline::time::RealClock;
+use leyline::types::{Exchange, InstrumentRules, SpeedMode, Topic};
 
 const NON_HOT_PATH_WORKER_THREADS: usize = 1;
 const NON_HOT_PATH_THREAD_NAME: &str = "non-hot-path";
@@ -304,12 +304,12 @@ mod tests {
 
     use super::*;
     use crate::strategy_trait::ExecutionContext;
-    use layline::provider_api::{
+    use leyline::provider_api::{
         InstrumentSubscription, SubscriptionRequest, SubscriptionResponse,
     };
-    use layline::shared_memory::MarketDataWriter;
-    use layline::testing::{test_bbo, test_instrument, test_topic, write_secret_file};
-    use layline::types::{Currency, Instrument, MarketData, MarketDataType, UnderlyingType};
+    use leyline::shared_memory::MarketDataWriter;
+    use leyline::testing::{test_bbo, test_instrument, test_topic, write_secret_file};
+    use leyline::types::{Currency, Instrument, MarketData, MarketDataType, UnderlyingType};
 
     fn okx_perp() -> Instrument {
         test_instrument(

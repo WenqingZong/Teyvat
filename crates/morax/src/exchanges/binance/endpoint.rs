@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use crate::order_rate_limit::{BucketCost, MarketOrderRateLimiter};
-use layline::rate_limit::{FixedWindow, RequestWeight};
-use layline::types::{ConnectedApi, UnderlyingType};
+use leyline::rate_limit::{FixedWindow, RequestWeight};
+use leyline::types::{ConnectedApi, UnderlyingType};
 
 const TEN_SECONDS: Duration = Duration::from_secs(10);
 const ONE_MINUTE: Duration = Duration::from_secs(60);

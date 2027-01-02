@@ -20,9 +20,9 @@ use crate::gnosis::config::{AnyGnosis, Gnoses};
 use crate::notify::{Notification, ThrottledNotificationSender, enqueue};
 use crate::request_details::{LOG_INDENT, RequestDetails, RequestHead};
 use crate::service::Service;
-use layline::gnosis::{GNOSIS_PATH, NONCE_LENGTH, Request, Responder, Response};
-use layline::noise::StaticKey;
-use layline::time::since_unix_epoch;
+use leyline::gnosis::{GNOSIS_PATH, NONCE_LENGTH, Request, Responder, Response};
+use leyline::noise::StaticKey;
+use leyline::time::since_unix_epoch;
 
 /// Noise message 1 carries a small JSON payload; anything bigger is not a real client.
 const MAX_REQUEST_BODY_BYTES: usize = 4096;
@@ -243,11 +243,11 @@ mod tests {
     use crate::clients::ClientName;
     use crate::clients::tests::test_client;
     use crate::config::DEFAULT_MAX_CLOCK_SKEW_SECONDS;
-    use layline::gnosis::binance::BinanceApiKey;
-    use layline::gnosis::{GNOSIS_PROLOGUE, GnosisId, Initiator};
-    use layline::noise::{build_initiator, decrypt, encrypt};
-    use layline::testing::test_keypair;
-    use layline::time::get_current_timestamp_nanoseconds;
+    use leyline::gnosis::binance::BinanceApiKey;
+    use leyline::gnosis::{GNOSIS_PROLOGUE, GnosisId, Initiator};
+    use leyline::noise::{build_initiator, decrypt, encrypt};
+    use leyline::testing::test_keypair;
+    use leyline::time::get_current_timestamp_nanoseconds;
 
     const CLIENT_NAME: &str = "Alpha";
     const OTHER_CLIENT_NAME: &str = "Beta";

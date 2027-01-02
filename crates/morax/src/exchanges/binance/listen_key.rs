@@ -11,7 +11,7 @@ use tracing::info;
 use url::Url;
 
 use super::endpoint::{FUTURES_LISTEN_KEY_DEMO, FUTURES_LISTEN_KEY_LIVE};
-use layline::http::REQUEST_TIMEOUT;
+use leyline::http::REQUEST_TIMEOUT;
 
 const API_KEY_HEADER_NAME: &str = "x-mbx-apikey";
 
