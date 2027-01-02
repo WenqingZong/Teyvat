@@ -3,6 +3,6 @@
 # the same machine as ClickHouse, so plain http on loopback is enough. The database's tables are
 # created from deploy/clickhouse/market_data_schema.sql.
 url = "http://127.0.0.1:8123"
-database = "market_data"
+database = "MarketData"
 user = "market_data_recorder"
 password = "<password>"

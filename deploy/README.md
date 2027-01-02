@@ -160,8 +160,8 @@ deploy/latency_analyzer/latency_analyzer.sh install
 先在采集主机的 ClickHouse 里由管理员建库建表（表结构在 `deploy/clickhouse/market_data_schema.sql`）：
 
 ```bash
-clickhouse-client -q "CREATE DATABASE IF NOT EXISTS market_data"
-clickhouse-client --multiquery --database market_data < deploy/clickhouse/market_data_schema.sql
+clickhouse-client -q "CREATE DATABASE IF NOT EXISTS MarketData"
+clickhouse-client --multiquery --database MarketData < deploy/clickhouse/market_data_schema.sql
 ```
 
 再以行情服务用户执行：

@@ -1,5 +1,5 @@
 -- Tables of the market data recorder. Apply to the database named in its irminsul config:
---   clickhouse-client --multiquery --database market_data < deploy/clickhouse/market_data_schema.sql
+--   clickhouse-client --multiquery --database MarketData < deploy/clickhouse/market_data_schema.sql
 --
 -- `klines` keeps every completed k line, including the history the recorder fetches through
 -- `/k_line_history` at startup; `ReplacingMergeTree` collapses the rows a restart inserts again. `order_books`
