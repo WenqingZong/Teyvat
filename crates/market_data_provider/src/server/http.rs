@@ -9,6 +9,7 @@ use axum::extract::{Json, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Router, serve as serve_http};
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -19,10 +20,10 @@ use crate::exchanges::{connected_apis, fetch_instrument_rules, fetch_klines, rul
 use layline::backoff::exponential_backoff;
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::provider_api::{
-    CONNECTED_APIS_PATH, ConnectedApis, HEALTH_PATH, INFO_PATH, InstrumentSubscription,
-    KLINE_HISTORY_PATH, KlineHistoryBar, KlineHistoryRequest, KlineHistoryResponse, ProviderInfo,
-    RESUBSCRIBE_PATH, SUBSCRIBE_PATH, SUBSCRIBED_PATH, SubscribedResponse, SubscriptionRequest,
-    SubscriptionResponse, SubscriptionResult, UNSUBSCRIBE_PATH,
+    CONNECTED_APIS_PATH, HEALTH_PATH, INFO_PATH, InstrumentSubscription, KLINE_HISTORY_PATH,
+    KlineHistoryBar, KlineHistoryRequest, KlineHistoryResponse, ProviderInfo, RESUBSCRIBE_PATH,
+    SUBSCRIBE_PATH, SUBSCRIBED_PATH, SubscribedResponse, SubscriptionRequest, SubscriptionResponse,
+    SubscriptionResult, UNSUBSCRIBE_PATH,
 };
 use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
@@ -30,6 +31,7 @@ use layline::time::server_time;
 use layline::types::{
     Instrument, InstrumentRules, MarketDataType, SpeedMode, Topic, UnderlyingType,
 };
+use layline::utils::json_response;
 
 /// How long a fetched rule is trusted. Every strategy resubscribes every ten seconds, so the first
 /// request after this period refreshes every rule the provider holds; the requests in between fetch
@@ -157,9 +159,9 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn provider_info(State(state): State<ServerState>) -> Json<ProviderInfo> {
+async fn provider_info(State(state): State<ServerState>) -> Json<Value> {
     let lease_duration = state.coordinator.lock().await.lease_duration();
-    Json(ProviderInfo {
+    json_response(ProviderInfo {
         server_time: server_time(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         build: build_profile().to_owned(),
@@ -172,7 +174,7 @@ async fn provider_info(State(state): State<ServerState>) -> Json<ProviderInfo> {
 async fn subscribe(
     State(state): State<ServerState>,
     Json(request): Json<SubscriptionRequest>,
-) -> Result<Json<SubscriptionResponse>, Rejection> {
+) -> Result<Json<Value>, Rejection> {
     info!(
         "{} requested subscribe, demo: {}, speed_mode: {}: {}",
         request.strategy_name,
@@ -194,7 +196,7 @@ async fn subscribe(
 async fn resubscribe(
     State(state): State<ServerState>,
     Json(request): Json<SubscriptionRequest>,
-) -> Result<Json<SubscriptionResponse>, Rejection> {
+) -> Result<Json<Value>, Rejection> {
     validate(&request, state.demo, state.speed_mode)?;
     fetch_needed_instrument_rules(&state, &request.topics).await?;
     let results = state
@@ -207,11 +209,8 @@ async fn resubscribe(
 }
 
 /// Attaches each instrument's rule to its outcomes.
-fn respond(
-    state: &ServerState,
-    results: HashMap<Topic, SubscriptionResult>,
-) -> Json<SubscriptionResponse> {
-    Json(SubscriptionResponse {
+fn respond(state: &ServerState, results: HashMap<Topic, SubscriptionResult>) -> Json<Value> {
+    json_response(SubscriptionResponse {
         results: group_subscription_results(results, &state.cached_rules().rules),
     })
 }
@@ -235,8 +234,8 @@ async fn unsubscribe(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn subscribed(State(state): State<ServerState>) -> Json<SubscribedResponse> {
-    Json(SubscribedResponse {
+async fn subscribed(State(state): State<ServerState>) -> Json<Value> {
+    json_response(SubscribedResponse {
         topics: state.coordinator.lock().await.subscribed_topics(),
     })
 }
@@ -244,7 +243,7 @@ async fn subscribed(State(state): State<ServerState>) -> Json<SubscribedResponse
 async fn kline_history(
     State(state): State<ServerState>,
     Json(request): Json<KlineHistoryRequest>,
-) -> Result<Json<KlineHistoryResponse>, Rejection> {
+) -> Result<Json<Value>, Rejection> {
     validate_demo(request.demo, state.demo)?;
     validate_speed_mode(request.speed_mode, state.speed_mode)?;
     let results = fetch_klines(&state.rest_client, state.demo, &request.instruments)
@@ -256,11 +255,11 @@ async fn kline_history(
             (instrument, bars)
         })
         .collect();
-    Ok(Json(KlineHistoryResponse { results }))
+    Ok(json_response(KlineHistoryResponse { results }))
 }
 
-async fn list_connected_apis() -> Json<ConnectedApis> {
-    Json(connected_apis())
+async fn list_connected_apis() -> Json<Value> {
+    json_response(connected_apis())
 }
 
 /// Fetches the rules this request needs: the ones the cache lacks, plus every cached rule when the

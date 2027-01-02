@@ -4,7 +4,7 @@
 //! ([`types`]), the provider HTTP API ([`provider_api`]), the shared-memory ring transport
 //! ([`shared_memory`]), the control-plane protocols ([`gnosis`], [`celestia`], [`noise`]), and
 //! common infrastructure such as logging, configuration helpers, secrets, rate limiting, HTTP and
-//! WebSocket clients, process metrics and CPU affinity.
+//! WebSocket clients, JSON response helpers, process metrics and CPU affinity.
 //!
 //! Only code that at least two crates use belongs here. The top-level modules are acyclic; the
 //! workspace's source checks enforce that. See each module's documentation for the types and
@@ -31,6 +31,7 @@ pub mod shutdown;
 pub mod testing;
 pub mod time;
 pub mod types;
+pub mod utils;
 pub mod websocket;
 
 // Connectors cast venue u64 ids to usize without checking; every supported target is 64-bit.

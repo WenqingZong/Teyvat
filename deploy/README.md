@@ -141,7 +141,7 @@ deploy/latency_analyzer/latency_analyzer.sh install
 - `[celestia_client]`：安装时从行情服务配置拷来，不用手填；上报的进程名就是 `strategy_name`（交易策略另需 `[gnosis_client]`，只读消费者不配）；
 - `[topics.<交易所>]`：每行一个品种（`BTC-USDT-SPOT`、`BTC-USDT-PERP`），值为行情类型列表（如 `["BBO", "TRADE", "ORDER_BOOK", "MARK_PRICE", "INDEX_PRICE"]`），写法与行情服务 HTTP API 相同。
 
-已有 `strategy.toml` 需要补上 `http_port`（重复安装不会改顶层字段）。策略的本地控制 API 只有 `GET /info` 和 `GET /connected_apis`，其中 `/info` 返回 git commit、策略名、demo、UTC 时间和构建类型。
+已有 `strategy.toml` 需要补上 `http_port`（重复安装不会改顶层字段）。策略的本地控制 API 只有 `GET /info` 和 `GET /connected_apis`，其中 `/info` 返回 git commit、策略名、demo、UTC 时间、版本和构建类型。
 
 延迟窗口长度和进程指标的上报间隔是同一个参数：`strategy.toml` 的 `celestia_report_interval_seconds`；进程按这个间隔监控并上报自己，延迟窗口也按这个间隔关闭、打印并上报，所以 unit 的 `ExecStart` 里不再有 `--report-interval-seconds`。`--data-print-interval-seconds`（收到的行情数据：负数不打印、0 每条都打印、正数每个 topic 最多每 N 秒打印一次）只有 **debug** 构建接受，release 构建默认 -1、看到非负值就在启动时报错退出；所以部署到交易主机的 unit 里不要再写这个参数，它的默认值已经是不打印。要人工核对行情数据，在开发机上跑 debug 构建；debug 构建不上报延迟样本，但进程监控仍会照常上报。
 

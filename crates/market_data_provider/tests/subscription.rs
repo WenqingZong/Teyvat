@@ -159,11 +159,30 @@ fn post_request(address: SocketAddr, path: &str, request: &SubscriptionRequest) 
         .expect("request is expected to not fail")
 }
 
-fn accepted_paths(mut response: Response<Body>) -> HashMap<Topic, PathBuf> {
-    let response: SubscriptionResponse = response
+/// A response's raw text must equal the canonical serialization of its parsed value, whose object
+/// keys `serde_json::Value` sorts alphabetically.
+fn assert_sorted_json_keys(json_text: &str) {
+    let value: Value = serde_json::from_str(json_text).expect("response is expected to be json");
+    assert_eq!(
+        serde_json::to_string(&value).expect("a JSON value is expected to serialize"),
+        json_text,
+        "response keys are expected to be sorted"
+    );
+}
+
+fn read_sorted_body(response: &mut Response<Body>) -> String {
+    let json_text = response
         .body_mut()
-        .read_json()
-        .expect("response is expected to be json");
+        .read_to_string()
+        .expect("response is expected to be text");
+    assert_sorted_json_keys(&json_text);
+    json_text
+}
+
+fn accepted_paths(mut response: Response<Body>) -> HashMap<Topic, PathBuf> {
+    let response_text = read_sorted_body(&mut response);
+    let response: SubscriptionResponse =
+        serde_json::from_str(&response_text).expect("response is expected to be json");
     response
         .results
         .into_iter()
@@ -186,12 +205,12 @@ fn accepted_paths(mut response: Response<Body>) -> HashMap<Topic, PathBuf> {
 }
 
 fn subscribed_topics(address: SocketAddr) -> HashSet<Topic> {
-    let response: SubscribedResponse = ureq::get(&url(address, SUBSCRIBED_PATH))
+    let mut response = ureq::get(&url(address, SUBSCRIBED_PATH))
         .call()
-        .expect("request is expected to not fail")
-        .body_mut()
-        .read_json()
-        .expect("response is expected to be json");
+        .expect("request is expected to not fail");
+    let response_text = read_sorted_body(&mut response);
+    let response: SubscribedResponse =
+        serde_json::from_str(&response_text).expect("response is expected to be json");
     response.topics
 }
 
@@ -312,10 +331,9 @@ async fn kline_history_endpoint_answers_without_a_subscription() {
     let mut response = ureq::post(&url(address, KLINE_HISTORY_PATH))
         .send_json(&request)
         .expect("request is expected to not fail");
-    let response: KlineHistoryResponse = response
-        .body_mut()
-        .read_json()
-        .expect("response is expected to be json");
+    let response_text = read_sorted_body(&mut response);
+    let response: KlineHistoryResponse =
+        serde_json::from_str(&response_text).expect("response is expected to be json");
     let history = response
         .results
         .get(&instrument)
@@ -376,12 +394,12 @@ async fn resubscribe_replaces_the_strategy_set() {
 
     spawn_blocking(move || {
         post(address, SUBSCRIBE_PATH, &first_strategy_name, &topics());
-        post(
+        accepted_paths(post(
             address,
             RESUBSCRIBE_PATH,
             &first_strategy_name,
             &HashSet::from([okx_bitcoin_spot_bbo()]),
-        );
+        ));
         assert_eq!(
             HashSet::from([okx_bitcoin_spot_bbo()]),
             subscribed_topics(address)
@@ -433,12 +451,12 @@ async fn health_info_and_validation_endpoints_respond() {
             .expect("health body is expected to be text");
         assert_eq!("ok", health);
 
-        let info: ProviderInfo = ureq::get(&url(address, INFO_PATH))
+        let mut response = ureq::get(&url(address, INFO_PATH))
             .call()
-            .expect("info request is expected to not fail")
-            .body_mut()
-            .read_json()
-            .expect("info is expected to be json");
+            .expect("info request is expected to not fail");
+        let info_text = read_sorted_body(&mut response);
+        let info: ProviderInfo =
+            serde_json::from_str(&info_text).expect("info is expected to be json");
         assert_eq!(env!("CARGO_PKG_VERSION"), info.version);
         assert_eq!("debug", info.build);
         assert_eq!(GIT_COMMIT_HASH, info.git_commit_hash);
@@ -539,12 +557,12 @@ async fn connected_apis_lists_every_exchange() {
     let address = start_provider(directory.path(), LONG_LEASE).await;
 
     spawn_blocking(move || {
-        let connected_apis: Value = ureq::get(&url(address, CONNECTED_APIS_PATH))
+        let mut response = ureq::get(&url(address, CONNECTED_APIS_PATH))
             .call()
-            .expect("connected apis request is expected to not fail")
-            .body_mut()
-            .read_json()
-            .expect("connected apis is expected to be json");
+            .expect("connected apis request is expected to not fail");
+        let response_text = read_sorted_body(&mut response);
+        let connected_apis: Value =
+            serde_json::from_str(&response_text).expect("connected apis is expected to be json");
         assert_eq!(json!([]), connected_apis["OKX"]);
         let binance_apis = connected_apis["Binance"]
             .as_array()

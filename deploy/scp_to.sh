@@ -13,7 +13,7 @@ if (($# == 0)); then
 fi
 readonly HOSTS=("$@")
 # The directory every binary goes to, under the remote home directory.
-readonly DESTINATION_DIRECTORY=teyvat
+readonly DESTINATION_DIRECTORY=Services/Teyvat
 readonly BINARIES=(market_data_provider latency_analyzer market_data_recorder)
 
 succeeded_hosts=()

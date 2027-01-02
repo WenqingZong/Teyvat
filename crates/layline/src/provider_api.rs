@@ -1,6 +1,7 @@
-//! The market data provider's HTTP contract with strategies: JSON over HTTP. Topics nest as
-//! exchange, then instrument, then market data type, spelled as in ring paths. The documents below
-//! are pretty-printed so the field hierarchy is visible at a glance.
+//! The market data provider's HTTP contract with strategies: JSON over HTTP. Every JSON response
+//! sorts the keys of every object alphabetically at every depth; request key order is irrelevant.
+//! Topics nest as exchange, then instrument, then market data type, spelled as in ring paths. The
+//! documents below are pretty-printed so the field hierarchy is visible at a glance.
 //!
 //! ```text
 //! POST /subscribe
@@ -23,18 +24,18 @@
 //!   "results": {
 //!     "Binance": {
 //!       "BTC-USDT-SPOT": {
-//!         "instrument_rule": {
-//!           "exchange_symbol": "BTCUSDT",
-//!           "price_step": "0.01",
-//!           "quantity_step": "0.00001",
-//!           "minimum_quantity": "0.00001",
-//!           "minimum_notional_size": "5"
-//!         },
 //!         "BBO": {
 //!           "Ok": "/dev/shm/market_data_provider/latency_analyzer/Binance/SPOT/BBO.dat"
 //!         },
 //!         "TRADE": {
 //!           "Err": "reason"
+//!         },
+//!         "instrument_rule": {
+//!           "exchange_symbol": "BTCUSDT",
+//!           "minimum_notional_size": "5",
+//!           "minimum_quantity": "0.00001",
+//!           "price_step": "0.01",
+//!           "quantity_step": "0.00001"
 //!         }
 //!       }
 //!     },
@@ -90,8 +91,8 @@
 //! {
 //!   "Binance": [
 //!     {
-//!       "description": "...",
 //!       "api": "wss://...",
+//!       "description": "...",
 //!       "doc": "https://..."
 //!     }
 //!   ],

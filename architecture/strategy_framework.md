@@ -14,7 +14,7 @@
 - `crates/morax/src/poller_hot_core.rs`：Core 1 的 Sans-I/O 状态驱动内核 `ConsumerCore` 与 `TradingCore`。依赖抽象的 `MarketDataSource` 和 `Clock`，可在纯内存单测中按单步 `poll_once` 或 `run_until` 确定性验证全部时序。`high_speed` 模式稳态零系统调用全速自旋；`low_speed` 模式在排空全部 ring 和 SPSC 队列后休眠 `LOW_SPEED_POLL_INTERVAL`（10 ms），且每次排空后都触发 `on_idle`、每轮都检查退出标志。
 - `crates/morax/src/exchanges/`：热核心 2 的执行网关（`mod.rs` 的 `spawn_execution_worker`/`run_execution_worker`）及各交易所实现。`binance/` 下基于 `layline::websocket::WebSocketConnection` 统一实现下单会话（`order_entry.rs`）、无 `BTreeMap` / 无 JSON AST 的固定字母序签名编码器（`signing.rs`，严格先发包、后记脱敏日志）、`listenKey` 管理（`listen_key.rs`）和按实际订阅的 `UnderlyingType` 精确启动的私有流（`user_data.rs`）；`okx/mod.rs` 目前是占位实现。
 - `crates/morax/src/launch.rs`：薄层进程装配与生命周期管理。包含全局 panic hook 日志刷盘守卫 `install_panic_hook`、`StrategyNonHotPathRuntime`、`run_consumer` 与 `run_trading`。
-- `crates/morax/src/server.rs`：本地回环控制 API（`GET /info` 含 `speed_mode`，以及 `GET /connected_apis`）。只读消费者的 `/connected_apis` 返回空表；交易策略按配置的交易所返回实际使用的端点。
+- `crates/morax/src/server.rs`：本地回环控制 API（`GET /info` 含 `speed_mode` 和 `version`，以及 `GET /connected_apis`），JSON 响应体经 `layline::utils::json_response` 转成 `serde_json::Value` 后输出，key 在每一层都按字节序递归排序。只读消费者的 `/connected_apis` 返回空表；交易策略按配置的交易所返回实际使用的端点。
 
 ## 三层线程模型与启动流程
 

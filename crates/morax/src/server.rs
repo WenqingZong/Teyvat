@@ -7,6 +7,7 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router, serve as serve_http};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tracing::{error, info};
@@ -15,6 +16,7 @@ use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::provider_api::{CONNECTED_APIS_PATH, ConnectedApis, INFO_PATH};
 use layline::time::server_time;
 use layline::types::{SpeedMode, StrategyName};
+use layline::utils::json_response;
 
 #[derive(Clone)]
 struct ServerState {
@@ -31,6 +33,7 @@ struct StrategyInfo {
     demo: bool,
     speed_mode: SpeedMode,
     server_time: String,
+    version: &'static str,
     /// `release` or `debug`.
     build: &'static str,
 }
@@ -76,19 +79,20 @@ async fn serve(listener: TcpListener, state: ServerState) -> Result<()> {
         .context("strategy HTTP API failed")
 }
 
-async fn info(State(state): State<ServerState>) -> Json<StrategyInfo> {
-    Json(StrategyInfo {
+async fn info(State(state): State<ServerState>) -> Json<Value> {
+    json_response(StrategyInfo {
         git_commit_hash: GIT_COMMIT_HASH,
         strategy_name: state.strategy_name,
         demo: state.demo,
         speed_mode: state.speed_mode,
         server_time: server_time(),
+        version: env!("CARGO_PKG_VERSION"),
         build: build_profile(),
     })
 }
 
-async fn connected_apis(State(state): State<ServerState>) -> Json<ConnectedApis> {
-    Json(state.connected_apis)
+async fn connected_apis(State(state): State<ServerState>) -> Json<Value> {
+    json_response(state.connected_apis)
 }
 
 #[cfg(test)]
@@ -104,6 +108,16 @@ mod tests {
         api: "wss://example",
         doc: "https://example/docs",
     }];
+
+    /// The raw response must equal the canonical serialization of its value, which sorts every
+    /// object's keys alphabetically.
+    fn assert_sorted_json_keys(raw_body: &str, value: &Value) {
+        assert_eq!(
+            serde_json::to_string(value).expect("a JSON value is expected to serialize"),
+            raw_body,
+            "response keys are expected to be sorted"
+        );
+    }
 
     #[tokio::test]
     async fn serves_info_and_connected_apis() {
@@ -127,18 +141,21 @@ mod tests {
             .build()
             .expect("the test client builds");
 
-        let info: Value = client
+        let raw_info = client
             .get(format!("http://{address}{INFO_PATH}"))
             .send()
             .await
             .expect("the server answers")
-            .json()
+            .text()
             .await
-            .expect("the info response is JSON");
+            .expect("the info response is text");
+        let info: Value = serde_json::from_str(&raw_info).expect("the info response is JSON");
+        assert_sorted_json_keys(&raw_info, &info);
         assert_eq!(Some(GIT_COMMIT_HASH), info["git_commit_hash"].as_str());
         assert_eq!(json!("test_strategy"), info["strategy_name"]);
         assert_eq!(json!(true), info["demo"]);
         assert_eq!(json!("low_speed"), info["speed_mode"]);
+        assert_eq!(json!(env!("CARGO_PKG_VERSION")), info["version"]);
         assert_eq!(json!(build_profile()), info["build"]);
         assert!(
             info.get("server_time")
@@ -147,14 +164,17 @@ mod tests {
             "the server time is in UTC: {info}"
         );
 
-        let connected_apis: Value = client
+        let raw_connected_apis = client
             .get(format!("http://{address}{CONNECTED_APIS_PATH}"))
             .send()
             .await
             .expect("the server answers")
-            .json()
+            .text()
             .await
-            .expect("the connected APIs response is JSON");
+            .expect("the connected APIs response is text");
+        let connected_apis: Value =
+            serde_json::from_str(&raw_connected_apis).expect("the connected APIs response is JSON");
+        assert_sorted_json_keys(&raw_connected_apis, &connected_apis);
         assert_eq!(
             json!({
                 "Binance": [{
