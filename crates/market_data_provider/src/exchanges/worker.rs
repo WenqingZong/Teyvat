@@ -19,7 +19,7 @@ use super::ExchangeConnector;
 use layline::affinity::{CoreId, pin_current_thread};
 use layline::shared_memory::MarketDataWriter;
 use layline::types::{
-    Exchange, MarketData, MarketDataType, RingKey, StrategyName, Topic, UnderlyingType,
+    Exchange, MarketData, MarketDataType, RingKey, SpeedMode, StrategyName, Topic, UnderlyingType,
 };
 
 /// Spot has every type except mark price, so the global writer table needs one fewer slot than
@@ -120,11 +120,17 @@ impl WorkerHandle {
 pub(super) fn spawn_worker<Connector: ExchangeConnector>(
     root_directory: &Path,
     demo: bool,
+    speed_mode: SpeedMode,
     pinned_cpu: Option<CoreId>,
     worker_label: String,
     new_connector: impl FnOnce() -> Connector + Send + 'static,
 ) -> Result<WorkerHandle> {
-    let busy_poll = pinned_cpu.is_some();
+    let busy_poll = speed_mode == SpeedMode::HighSpeed;
+    assert_eq!(
+        busy_poll,
+        pinned_cpu.is_some(),
+        "{worker_label}: high_speed mode requires a pinned CPU and low_speed mode forbids one"
+    );
     let mut runtime_builder = RuntimeBuilder::new_current_thread();
     runtime_builder.enable_all();
     if busy_poll {
@@ -147,6 +153,7 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
                 let worker = ExchangeWorker {
                     connector: new_connector(),
                     root_directory,
+                    speed_mode,
                     strategies: HashMap::new(),
                     writers: from_fn(|_| None),
                 };
@@ -154,7 +161,7 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
             });
             info!("{thread_label} stopped");
         })?;
-    info!("{worker_label} started, demo: {demo}");
+    info!("{worker_label} started, demo: {demo}, speed_mode: {speed_mode}");
     Ok(WorkerHandle {
         exchange: Connector::EXCHANGE,
         commands,
@@ -164,6 +171,7 @@ pub(super) fn spawn_worker<Connector: ExchangeConnector>(
 struct ExchangeWorker<Connector> {
     connector: Connector,
     root_directory: PathBuf,
+    speed_mode: SpeedMode,
     /// Per-strategy topic holdings on this exchange, used only for venue subscription ref-counting.
     strategies: HashMap<StrategyName, HashSet<Topic>>,
     /// Global SPMC writers indexed directly by the valid `(UnderlyingType, MarketDataType)`
@@ -216,7 +224,11 @@ impl<Connector: ExchangeConnector> ExchangeWorker<Connector> {
             bail!("{ring_key} has no ring: spot has no mark price");
         };
         if self.writers[slot].is_none() {
-            self.writers[slot] = Some(MarketDataWriter::open(&self.root_directory, ring_key)?);
+            self.writers[slot] = Some(MarketDataWriter::open(
+                &self.root_directory,
+                ring_key,
+                self.speed_mode,
+            )?);
         }
         Ok(())
     }
@@ -445,6 +457,7 @@ pub(super) mod tests {
         spawn_worker(
             root_directory,
             false,
+            SpeedMode::LowSpeed,
             None,
             format!("{}-worker", Connector::EXCHANGE),
             new_connector,
@@ -458,8 +471,8 @@ pub(super) mod tests {
             .iter()
             .map(|topic| test_subscription(root_directory, *topic))
             .collect();
-        let reader =
-            MarketDataReader::open(&subscriptions).expect("reader open is expected to not fail");
+        let reader = MarketDataReader::open(&subscriptions, SpeedMode::LowSpeed)
+            .expect("reader open is expected to not fail");
         let mut topics = Vec::new();
         timeout(DATA_TIMEOUT, async {
             while topics.len() < SAMPLED_MESSAGE_COUNT {
@@ -625,6 +638,7 @@ pub(super) mod tests {
         let mut worker = ExchangeWorker {
             connector: OkxConnector::new(),
             root_directory: directory.path().to_owned(),
+            speed_mode: SpeedMode::LowSpeed,
             strategies: HashMap::new(),
             writers: from_fn(|_| None),
         };

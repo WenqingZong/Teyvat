@@ -32,7 +32,7 @@ use layline::gnosis::client::GnosisClient;
 use layline::provider_api::ConnectedApis;
 use layline::shared_memory::MarketDataReader;
 use layline::time::RealClock;
-use layline::types::{Exchange, InstrumentRules, Topic};
+use layline::types::{Exchange, InstrumentRules, SpeedMode, Topic};
 
 const NON_HOT_PATH_WORKER_THREADS: usize = 1;
 const NON_HOT_PATH_THREAD_NAME: &str = "non-hot-path";
@@ -83,7 +83,7 @@ pub struct StrategyNonHotPathRuntime {
 impl StrategyNonHotPathRuntime {
     /// Applies the configured housekeeping affinity, creates the `non-hot-path` runtime and starts
     /// process monitoring and the Celestia reporter. When SIGINT/SIGTERM stops the reporter,
-    /// `shutdown_flag` is set so Hot Core 1 exits its loop cleanly.
+    /// `shutdown_flag` is set so Core 1 exits its loop cleanly.
     pub fn start(config: &StrategyConfig) -> Result<Self> {
         config.validate_and_apply_housekeeping_affinity()?;
         let runtime = RuntimeBuilder::new_multi_thread()
@@ -143,6 +143,7 @@ pub fn run_consumer(
     non_hot_path_runtime: StrategyNonHotPathRuntime,
 ) -> Result<()> {
     config.validate_for_read_only_consumer()?;
+    let speed_mode = config.speed_mode();
     let StrategyNonHotPathRuntime {
         runtime,
         sample_sender: _,
@@ -153,6 +154,7 @@ pub fn run_consumer(
         runtime.handle(),
         config.strategy_name.clone(),
         config.demo,
+        speed_mode,
         config.http_port,
         ConnectedApis::new(),
     )?;
@@ -161,22 +163,23 @@ pub fn run_consumer(
     if let Some(cpu) = config.poller_cpu() {
         pin_current_thread(cpu)?;
     }
-    info!("market data consumer running");
+    info!("market data consumer running ({speed_mode} mode)");
     let mut core = ConsumerCore::new(reader, RealClock);
-    core.run_until(consumer, &shutdown_flag)
+    core.run_until(consumer, &shutdown_flag, speed_mode)
 }
 
-/// Runs a trading [`Strategy`] across two hot cores:
-/// - Hot Core 1 (calling thread, `poller`): busy-polls shared-memory market data and drives
-///   `Strategy`, `OrderManager` and `PositionManager` in userspace;
-/// - Hot Core 2 (`execution` thread): runs `OrderEntry` and `UserDataStream` sessions over unified
-///   `layline::websocket` (`TCP_NODELAY`), communicating with Core 1 over lock-free SPSC rings.
+/// Runs a trading [`Strategy`] across Core 1 (`poller`) and Core 2 (`execution`):
+/// - In `high_speed` mode (`[affinity]` configured): both threads are pinned to dedicated CPUs and
+///   busy-poll with zero system calls on Core 1;
+/// - In `low_speed` mode (`[affinity]` omitted): Core 1 drains rings/queues and sleeps 10 ms when
+///   idle, and Core 2 parks on `Notify` and `epoll`.
 pub fn run_trading(
     config: &StrategyConfig,
     strategy: &mut impl Strategy,
     non_hot_path_runtime: StrategyNonHotPathRuntime,
 ) -> Result<()> {
-    let gnosis_client_config = config.require_gnosis_client()?;
+    let gnosis_client_config = config.validate_for_trading()?;
+    let speed_mode = config.speed_mode();
     let StrategyNonHotPathRuntime {
         runtime,
         sample_sender: _,
@@ -188,6 +191,7 @@ pub fn run_trading(
         runtime.handle(),
         config.strategy_name.clone(),
         config.demo,
+        speed_mode,
         config.http_port,
         connected_apis_for(&exchanges),
     )?;
@@ -209,10 +213,9 @@ pub fn run_trading(
     let gnosis_client =
         GnosisClient::new(gnosis_client_config).context("failed to create the Gnosis client")?;
     let execution_cpu_option = config.execution_cpu();
-    let (command_sender, command_receiver) = if execution_cpu_option.is_some() {
-        spsc_channel(ORDER_COMMAND_RING_CAPACITY)
-    } else {
-        spsc_channel_with_wakeup(ORDER_COMMAND_RING_CAPACITY)
+    let (command_sender, command_receiver) = match speed_mode {
+        SpeedMode::HighSpeed => spsc_channel(ORDER_COMMAND_RING_CAPACITY),
+        SpeedMode::LowSpeed => spsc_channel_with_wakeup(ORDER_COMMAND_RING_CAPACITY),
     };
     let (event_sender, event_receiver) = spsc_channel(EXECUTION_EVENT_RING_CAPACITY);
 
@@ -220,6 +223,7 @@ pub fn run_trading(
     let mut execution_worker = spawn_execution_worker(ExecutionWorkerInit {
         venue_market_keys: markets,
         demo: config.demo,
+        speed_mode,
         execution_cpu_option,
         housekeeping_runtime: runtime.handle().clone(),
         key_provider: gnosis_client,
@@ -241,8 +245,8 @@ pub fn run_trading(
     if let Some(cpu) = config.poller_cpu() {
         pin_current_thread(cpu)?;
     }
-    info!("trading execution engine running");
-    let run_result = core.run_until(strategy, &shutdown_flag);
+    info!("trading execution engine running ({speed_mode} mode)");
+    let run_result = core.run_until(strategy, &shutdown_flag, speed_mode);
     execution_worker.shutdown_and_join();
     run_result
 }
@@ -251,16 +255,18 @@ fn subscribe_and_open_reader(
     config: &StrategyConfig,
     runtime: &Runtime,
 ) -> Result<(MarketDataReader, watch::Receiver<InstrumentRules>)> {
+    let speed_mode = config.speed_mode();
     let provider_session = ProviderSession::new(
         config.provider_address,
         config.strategy_name.clone(),
         config.demo,
+        speed_mode,
         config.topics.iter().copied().collect(),
     )?;
     let subscriptions = runtime.block_on(provider_session.subscribe())?;
     let subscription_count = subscriptions.len();
     info!("subscribed to {subscription_count} market data topics");
-    let reader = MarketDataReader::open(&subscriptions)?;
+    let reader = MarketDataReader::open(&subscriptions, speed_mode)?;
     let instrument_rules_receiver = provider_session.instrument_rules();
     runtime.spawn(provider_session.resubscribe_forever(subscriptions));
     Ok((reader, instrument_rules_receiver))
@@ -398,8 +404,9 @@ mod tests {
         let directory = tempdir().expect("tempdir");
         let strategy_name = "test_consumer".to_owned();
         let topic = test_topic(okx_perp(), MarketDataType::Bbo);
-        let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
-            .expect("a fresh temporary ring must accept its test writer");
+        let writer =
+            MarketDataWriter::open(directory.path(), topic.ring_key(), SpeedMode::LowSpeed)
+                .expect("a fresh temporary ring must accept its test writer");
         let ring_path = topic.ring_key().file_path(directory.path());
         let provider_address = spawn_fake_provider(ring_path);
         let http_port = free_port();
@@ -467,8 +474,9 @@ ETH-USDC-PERP = ["BBO"]
         let directory = tempdir().expect("tempdir");
         let strategy_name = "test_trading".to_owned();
         let topic = test_topic(okx_perp(), MarketDataType::Bbo);
-        let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
-            .expect("a fresh temporary ring must accept its test writer");
+        let writer =
+            MarketDataWriter::open(directory.path(), topic.ring_key(), SpeedMode::LowSpeed)
+                .expect("a fresh temporary ring must accept its test writer");
         let ring_path = topic.ring_key().file_path(directory.path());
         let provider_address = spawn_fake_provider(ring_path);
         let http_port = free_port();

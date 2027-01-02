@@ -27,7 +27,9 @@ use layline::provider_api::{
 use layline::rate_limit::FixedWindow;
 use layline::rest::RestClient;
 use layline::time::server_time;
-use layline::types::{Instrument, InstrumentRules, MarketDataType, Topic, UnderlyingType};
+use layline::types::{
+    Instrument, InstrumentRules, MarketDataType, SpeedMode, Topic, UnderlyingType,
+};
 
 /// How long a fetched rule is trusted. Every strategy resubscribes every ten seconds, so the first
 /// request after this period refreshes every rule the provider holds; the requests in between fetch
@@ -101,6 +103,7 @@ impl RulesCache {
 struct ServerState {
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
+    speed_mode: SpeedMode,
     rules: Arc<RwLock<RulesCache>>,
     rest_client: RestClient<FixedWindow>,
 }
@@ -124,11 +127,13 @@ pub(crate) async fn serve(
     listener: TcpListener,
     coordinator: Arc<Mutex<Coordinator>>,
     demo: bool,
+    speed_mode: SpeedMode,
     rest_client: RestClient<FixedWindow>,
 ) -> Result<()> {
     let state = ServerState {
         coordinator,
         demo,
+        speed_mode,
         rules: Arc::new(RwLock::new(RulesCache::default())),
         rest_client,
     };
@@ -160,6 +165,7 @@ async fn provider_info(State(state): State<ServerState>) -> Json<ProviderInfo> {
         build: build_profile().to_owned(),
         git_commit_hash: GIT_COMMIT_HASH.to_owned(),
         lease_duration_seconds: lease_duration.as_secs(),
+        speed_mode: state.speed_mode,
     })
 }
 
@@ -168,12 +174,13 @@ async fn subscribe(
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<Json<SubscriptionResponse>, Rejection> {
     info!(
-        "{} requested subscribe, demo: {}: {}",
+        "{} requested subscribe, demo: {}, speed_mode: {}: {}",
         request.strategy_name,
         request.demo,
+        request.speed_mode,
         format_topics(&request.topics)
     );
-    validate(&request, state.demo)?;
+    validate(&request, state.demo, state.speed_mode)?;
     fetch_needed_instrument_rules(&state, &request.topics).await?;
     let results = state
         .coordinator
@@ -188,7 +195,7 @@ async fn resubscribe(
     State(state): State<ServerState>,
     Json(request): Json<SubscriptionRequest>,
 ) -> Result<Json<SubscriptionResponse>, Rejection> {
-    validate(&request, state.demo)?;
+    validate(&request, state.demo, state.speed_mode)?;
     fetch_needed_instrument_rules(&state, &request.topics).await?;
     let results = state
         .coordinator
@@ -218,7 +225,7 @@ async fn unsubscribe(
         request.strategy_name,
         format_topics(&request.topics)
     );
-    validate(&request, state.demo)?;
+    validate(&request, state.demo, state.speed_mode)?;
     state
         .coordinator
         .lock()
@@ -239,6 +246,7 @@ async fn kline_history(
     Json(request): Json<KlineHistoryRequest>,
 ) -> Result<Json<KlineHistoryResponse>, Rejection> {
     validate_demo(request.demo, state.demo)?;
+    validate_speed_mode(request.speed_mode, state.speed_mode)?;
     let results = fetch_klines(&state.rest_client, state.demo, &request.instruments)
         .await
         .into_iter()
@@ -316,7 +324,11 @@ fn group_subscription_results(
     grouped
 }
 
-fn validate(request: &SubscriptionRequest, demo: bool) -> Result<(), Rejection> {
+fn validate(
+    request: &SubscriptionRequest,
+    demo: bool,
+    speed_mode: SpeedMode,
+) -> Result<(), Rejection> {
     if request.strategy_name.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -344,7 +356,8 @@ fn validate(request: &SubscriptionRequest, demo: bool) -> Result<(), Rejection> 
             ));
         }
     }
-    validate_demo(request.demo, demo)
+    validate_demo(request.demo, demo)?;
+    validate_speed_mode(request.speed_mode, speed_mode)
 }
 
 /// Shared by subscription requests and `/k_line_history`, which has no strategy name.
@@ -357,6 +370,21 @@ fn validate_demo(request_demo: bool, demo: bool) -> Result<(), Rejection> {
                 environment_name(demo),
                 environment_name(request_demo)
             ),
+        ));
+    }
+    Ok(())
+}
+
+/// Shared by subscription requests and `/k_line_history` so mismatched speed modes are always
+/// rejected before touching any state.
+fn validate_speed_mode(
+    request_speed_mode: SpeedMode,
+    speed_mode: SpeedMode,
+) -> Result<(), Rejection> {
+    if request_speed_mode != speed_mode {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("provider runs in {speed_mode} mode, not {request_speed_mode}"),
         ));
     }
     Ok(())
@@ -406,14 +434,36 @@ mod tests {
         let request = SubscriptionRequest {
             strategy_name: "probe".to_owned(),
             demo: false,
+            speed_mode: SpeedMode::LowSpeed,
             topics: HashSet::from([topic(
                 instrument(Exchange::Binance, UnderlyingType::Spot),
                 MarketDataType::MarkPrice,
             )]),
         };
-        let (status, reason) = validate(&request, false).expect_err("spot mark price is invalid");
+        let (status, reason) =
+            validate(&request, false, SpeedMode::LowSpeed).expect_err("spot mark price is invalid");
         assert_eq!(StatusCode::BAD_REQUEST, status);
         assert!(reason.contains("mark price"), "{reason}");
+    }
+
+    #[test]
+    fn validate_rejects_mismatched_speed_mode_with_bad_request() {
+        let request = SubscriptionRequest {
+            strategy_name: "probe".to_owned(),
+            demo: false,
+            speed_mode: SpeedMode::HighSpeed,
+            topics: HashSet::from([topic(
+                instrument(Exchange::Binance, UnderlyingType::Spot),
+                MarketDataType::Bbo,
+            )]),
+        };
+        let (status, reason) = validate(&request, false, SpeedMode::LowSpeed)
+            .expect_err("mismatched speed mode is invalid");
+        assert_eq!(StatusCode::BAD_REQUEST, status);
+        assert!(
+            reason.contains("low_speed") && reason.contains("high_speed"),
+            "{reason}"
+        );
     }
 
     #[test]

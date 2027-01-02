@@ -10,7 +10,7 @@ use super::ring_format::{
     header_matches_spec, lock_exclusive_nonblocking,
 };
 use crate::time::get_monotonic_timestamp_nanoseconds;
-use crate::types::{MarketData, RingKey};
+use crate::types::{MarketData, RingKey, SpeedMode};
 
 /// The single exclusive writer of one global SPMC shared-memory ring.
 pub struct MarketDataWriter {
@@ -22,13 +22,13 @@ pub struct MarketDataWriter {
 }
 
 impl MarketDataWriter {
-    /// Opens or initializes the global ring for `ring_key`.
+    /// Opens or initializes the global ring for `ring_key` in `speed_mode`.
     ///
     /// Acquires a non-blocking exclusive `flock` so two writers can never corrupt the same ring.
     /// Pre-allocates backing pages (`posix_fallocate` + `MAP_POPULATE`) to prevent hot-path
-    /// `SIGBUS` and page-fault spikes. Joins an existing ring if its layout fingerprint matches;
-    /// otherwise resets the ring and increments its epoch.
-    pub fn open(root_directory: &Path, ring_key: RingKey) -> Result<Self> {
+    /// `SIGBUS` and page-fault spikes. Joins an existing ring if its layout fingerprint and speed
+    /// mode match; otherwise resets the ring and increments its epoch.
+    pub fn open(root_directory: &Path, ring_key: RingKey, speed_mode: SpeedMode) -> Result<Self> {
         let path = ring_key.file_path(root_directory);
         if let Some(directory) = path.parent() {
             create_dir_all(directory)
@@ -61,7 +61,7 @@ impl MarketDataWriter {
             .with_context(|| format!("failed to map {}", path.display()))?;
         let header = mapping.header_mut_ptr();
         let reusable = same_length
-            && header_matches_spec(header.cast_const(), &spec).is_ok()
+            && header_matches_spec(header.cast_const(), &spec, speed_mode).is_ok()
             && unsafe { (*header).epoch.load(Ordering::Acquire) } > 0;
 
         let published_sequence = if reusable {
@@ -88,6 +88,9 @@ impl MarketDataWriter {
                     u32::try_from(spec.slot_stride).expect("slot stride fits u32");
                 (*header).slot_count = u32::try_from(spec.slot_count).expect("slot count fits u32");
                 (*header).market_data_type = spec.market_data_type as u8;
+                (*header)
+                    .speed_mode
+                    .store(speed_mode as u8, Ordering::Release);
                 (*header).published_sequence.store(0, Ordering::Relaxed);
                 fence(Ordering::Release);
                 (*header).epoch.store(next_epoch, Ordering::Release);
@@ -231,12 +234,16 @@ mod tests {
     }
 
     fn writer(directory: &TempDir, market_data_type: MarketDataType) -> MarketDataWriter {
-        MarketDataWriter::open(directory.path(), topic(market_data_type).ring_key())
-            .expect("writer open is expected to not fail")
+        MarketDataWriter::open(
+            directory.path(),
+            topic(market_data_type).ring_key(),
+            SpeedMode::LowSpeed,
+        )
+        .expect("writer open is expected to not fail")
     }
 
     fn market_data_reader(subscriptions: &[Subscription]) -> MarketDataReader {
-        MarketDataReader::open(subscriptions)
+        MarketDataReader::open(subscriptions, SpeedMode::LowSpeed)
             .expect("market_data_reader open is expected to not fail")
     }
 
@@ -279,6 +286,7 @@ mod tests {
         market_data_reader
             .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
             .expect("poll is expected to not fail")
+            .handled
     }
 
     fn read_bbo_until_sentinel(
@@ -286,8 +294,9 @@ mod tests {
         ready: Arc<Barrier>,
     ) -> JoinHandle<Vec<u64>> {
         thread::spawn(move || {
-            let market_data_reader = MarketDataReader::open(slice::from_ref(&subscription))
-                .expect("the test reader must open the ring its writer created");
+            let market_data_reader =
+                MarketDataReader::open(slice::from_ref(&subscription), SpeedMode::LowSpeed)
+                    .expect("the test reader must open the ring its writer created");
             ready.wait();
 
             let mut sequences = Vec::new();
@@ -489,8 +498,11 @@ mod tests {
     fn exclusive_flock_refuses_a_second_writer_on_the_same_ring() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
         let _first_writer = writer(&directory, MarketDataType::Bbo);
-        let second_result =
-            MarketDataWriter::open(directory.path(), topic(MarketDataType::Bbo).ring_key());
+        let second_result = MarketDataWriter::open(
+            directory.path(),
+            topic(MarketDataType::Bbo).ring_key(),
+            SpeedMode::LowSpeed,
+        );
         assert!(second_result.is_err());
     }
 
@@ -565,7 +577,98 @@ mod tests {
             topic: topic(MarketDataType::Trade),
             path: bbo_subscription.path,
         };
-        assert!(MarketDataReader::open(&[mismatched]).is_err());
+        assert!(MarketDataReader::open(&[mismatched], SpeedMode::LowSpeed).is_err());
+    }
+
+    #[test]
+    fn reader_rejects_ring_of_another_speed_mode() {
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let bbo_subscription = subscription(&directory, MarketDataType::Bbo);
+        let _writer = MarketDataWriter::open(
+            directory.path(),
+            topic(MarketDataType::Bbo).ring_key(),
+            SpeedMode::HighSpeed,
+        )
+        .expect("writer open is expected to not fail");
+        let error = MarketDataReader::open(&[bbo_subscription], SpeedMode::LowSpeed)
+            .err()
+            .expect("mismatched speed mode must be refused");
+        assert!(format!("{error:#}").contains("high_speed"), "{error:#}");
+    }
+
+    #[test]
+    fn running_reader_fails_when_writer_restarts_in_another_speed_mode() {
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let bbo_subscription = subscription(&directory, MarketDataType::Bbo);
+        let first_writer = MarketDataWriter::open(
+            directory.path(),
+            topic(MarketDataType::Bbo).ring_key(),
+            SpeedMode::LowSpeed,
+        )
+        .expect("writer open is expected to not fail");
+        let market_data_reader =
+            MarketDataReader::open(slice::from_ref(&bbo_subscription), SpeedMode::LowSpeed)
+                .expect("reader open is expected to not fail");
+        first_writer.publish(&bbo(1));
+        let mut collector = Collector::default();
+        assert_eq!(1, poll(&market_data_reader, &mut collector));
+        drop(first_writer);
+
+        let _second_writer = MarketDataWriter::open(
+            directory.path(),
+            topic(MarketDataType::Bbo).ring_key(),
+            SpeedMode::HighSpeed,
+        )
+        .expect("writer reopens in high_speed mode");
+        let error = market_data_reader
+            .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
+            .expect_err("speed mode change must be caught on epoch change");
+        assert!(format!("{error:#}").contains("high_speed"), "{error:#}");
+    }
+
+    #[test]
+    fn poll_reports_has_more_until_subscribed_and_filtered_slots_are_drained() {
+        let directory = tempdir().expect("temp dir creation is expected to not fail");
+        let bitcoin_subscription = subscription(&directory, MarketDataType::Bbo);
+        let bbo_writer = writer(&directory, MarketDataType::Bbo);
+        let reader = market_data_reader(slice::from_ref(&bitcoin_subscription));
+        let mut collector = Collector::default();
+
+        // More than MAX_SLOTS_SCANNED_PER_RING_POLL (256) unsubscribed messages followed by one
+        // subscribed message must report `has_more = true` even when `handled == 0`.
+        for sequence in 0..300 {
+            bbo_writer.publish(&ether_bbo(sequence));
+        }
+        bbo_writer.publish(&bbo(999));
+
+        let first = reader
+            .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
+            .expect("poll succeeds");
+        assert_eq!(0, first.handled);
+        assert!(first.has_more);
+
+        let second = reader
+            .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
+            .expect("poll succeeds");
+        assert_eq!(1, second.handled);
+        assert!(!second.has_more);
+        assert_eq!(vec![999], collector.bbo_sequences);
+
+        // More than MAX_MESSAGES_PER_RING_POLL (64) subscribed messages also set `has_more = true`.
+        for sequence in 1_000..1_070 {
+            bbo_writer.publish(&bbo(sequence));
+        }
+        let batch = reader
+            .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
+            .expect("poll succeeds");
+        assert_eq!(64, batch.handled);
+        assert!(batch.has_more);
+
+        let remainder = reader
+            .poll(|data, received_at_nanoseconds| collector.collect(data, received_at_nanoseconds))
+            .expect("poll succeeds");
+        assert_eq!(6, remainder.handled);
+        assert!(!remainder.has_more);
     }
 
     #[test]

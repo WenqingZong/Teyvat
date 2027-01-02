@@ -20,14 +20,14 @@ phanes_celestia_public_key = "<copied from /etc/market_data_provider/market_data
 # order book of the ten seconds after each live k line close; other market data types are refused
 # at startup.
 
-# Optional CPU placement for bare-metal hosts. Leave it out on a VPS. Every strategy and the
-# provider on one host must use the same numa_node and the same housekeeping set; each process
-# needs its own physical core for its hot thread. Check the combined layout before installing
-# with `affinity_validator`.
+# Optional CPU placement: omitting [affinity] selects low_speed mode (10 ms idle sleep, minimal
+# CPU); configuring [affinity] selects high_speed mode (pinned 100% busy polling) and must match
+# the provider's mode. Every high_speed service on one host must use the same numa_node and
+# housekeeping set with disjoint physical hot cores; check with `affinity_validator`.
 # [affinity]
 # numa_node = 0
 # housekeeping = "0,4-13,28,32-41"   # every thread not named below; excludes all hot CPUs and SMT siblings
-# poller = 3                      # the main thread that polls this strategy's rings
+# poller = 3                      # required in high_speed mode; execution is forbidden for read-only consumers
 
 [topics.Binance]
 AAOI-USDT-PERP = ["K_LINE", "ORDER_BOOK"]

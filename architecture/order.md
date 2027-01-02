@@ -89,8 +89,8 @@ CancelRejected { request_id, reason: PreCheckCancelRejectionReason }
 当前原因类型只有以下值：
 
 - `PreCheckPlaceRejectionReason::{RateLimitExceeds, DuplicateClientOrderId, StatusNotNew, DesiredStateNotLive, OrderIdAlreadyPresent, FilledSizeNotZero, WaitingRequestPresent, NonPositiveSize, NonPositiveLimitPrice, InvalidPriceStep, InvalidQuantityStep, BelowMinimumQuantity, BelowMinimumNotional}`
-- `PreCheckAmendRejectionReason::{RateLimitExceeds, AmendAlreadyInFlight, OrderCanceling}`
-- `PreCheckCancelRejectionReason::{RateLimitExceeds, CancelAlreadyInFlight}`
+- `PreCheckAmendRejectionReason::{RateLimitExceeds, OrderNotFound, AmendAlreadyInFlight, OrderCanceling}`
+- `PreCheckCancelRejectionReason::{RateLimitExceeds, OrderNotFound, CancelAlreadyInFlight}`
 
 `Order::on_pre_check_rejection` 只判断 `Status` 和等待指针，不检查请求表或请求阶段：
 

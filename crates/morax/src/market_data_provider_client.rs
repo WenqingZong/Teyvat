@@ -21,7 +21,7 @@ use layline::provider_api::{
     InstrumentSubscription, RESUBSCRIBE_PATH, SUBSCRIBE_PATH, Subscription, SubscriptionRequest,
     SubscriptionResponse, group_by_reason,
 };
-use layline::types::{Instrument, InstrumentRules, StrategyName, Topic};
+use layline::types::{Instrument, InstrumentRules, SpeedMode, StrategyName, Topic};
 
 // Far below the provider's lease; a restarted provider gets the topics back within this interval.
 const RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -44,12 +44,14 @@ impl ProviderSession {
         provider_address: SocketAddr,
         strategy_name: StrategyName,
         demo: bool,
+        speed_mode: SpeedMode,
         topics: HashSet<Topic>,
     ) -> Result<Self> {
         Self::with_resubscribe_interval(
             provider_address,
             strategy_name,
             demo,
+            speed_mode,
             topics,
             RESUBSCRIBE_INTERVAL,
         )
@@ -59,6 +61,7 @@ impl ProviderSession {
         provider_address: SocketAddr,
         strategy_name: StrategyName,
         demo: bool,
+        speed_mode: SpeedMode,
         topics: HashSet<Topic>,
         resubscribe_interval: Duration,
     ) -> Result<Self> {
@@ -68,6 +71,7 @@ impl ProviderSession {
             request: SubscriptionRequest {
                 strategy_name,
                 demo,
+                speed_mode,
                 topics,
             },
             resubscribe_interval,
@@ -413,6 +417,7 @@ mod tests {
                 .expect("the test address is a socket address"),
             STRATEGY_NAME.to_owned(),
             true,
+            SpeedMode::LowSpeed,
             HashSet::from([topic()]),
         )
         .expect("the session is expected to build");
@@ -440,6 +445,7 @@ mod tests {
             address,
             STRATEGY_NAME.to_owned(),
             true,
+            SpeedMode::LowSpeed,
             HashSet::from([topic()]),
         )
         .expect("the session is expected to build");
@@ -472,6 +478,7 @@ mod tests {
             address,
             STRATEGY_NAME.to_owned(),
             true,
+            SpeedMode::LowSpeed,
             HashSet::from([topic()]),
             TEST_RESUBSCRIBE_INTERVAL,
         )
@@ -491,6 +498,7 @@ mod tests {
         let expected_request = SubscriptionRequest {
             strategy_name: STRATEGY_NAME.to_owned(),
             demo: true,
+            speed_mode: SpeedMode::LowSpeed,
             topics: HashSet::from([topic()]),
         };
         // The fake provider answers on its own thread; waiting for it must not stall the runtime.
@@ -532,6 +540,7 @@ mod tests {
             address,
             STRATEGY_NAME.to_owned(),
             false,
+            SpeedMode::LowSpeed,
             HashSet::from([topic()]),
         )
         .expect("the session is expected to build")
@@ -661,6 +670,7 @@ mod tests {
             address,
             STRATEGY_NAME.to_owned(),
             false,
+            SpeedMode::LowSpeed,
             HashSet::from([topic()]),
         )
         .expect("the session is expected to build")
@@ -696,6 +706,7 @@ mod tests {
             address,
             STRATEGY_NAME.to_owned(),
             true,
+            SpeedMode::LowSpeed,
             HashSet::from([topic()]),
         )
         .expect("the session is expected to build")

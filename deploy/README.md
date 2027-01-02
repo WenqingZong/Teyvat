@@ -186,9 +186,11 @@ deploy/market_data_recorder/market_data_recorder.sh install
 | 彻底删除 | `deploy/market_data_recorder/market_data_recorder.sh uninstall`（ring 文件属于行情服务，保留） |
 | 从零重装 | `deploy/market_data_recorder/market_data_recorder.sh reinstall`（配置恢复为模板） |
 
-## 7. 裸机 CPU 亲和性（可选）
+## 7. 运行模式与裸机 CPU 亲和性
 
-只在裸机上开启；VPS 不写 `[affinity]`，保持默认的睡眠 worker。每台机器上 provider、latency_analyzer 和 market_data_recorder 的 TOML 各自写 `[affinity]`，但要用同一个 `numa_node` 和同一份 `housekeeping`；每个热线程（provider 的每个 worker、策略的 ring poller 和可选的 execution 线程）各占一个不同的物理核，不能和 SMT 兄弟或 housekeeping 重叠。`exchange_workers` 可以写单个 CPU，也可以写最多 3 个 CPU 的列表，把交易所的 topic 按行情类型拆成 BBO、成交/盘口、价格/K 线三组 worker。模板里已有注释掉的示例。
+是否配置 `[affinity]` 决定服务的运行模式：省略 `[affinity]` 为 `low_speed` 模式（适用于低频策略和 VPS，不绑核、不忙轮询）；配置 `[affinity]` 为 `high_speed` 模式（仅在裸机开启，独占物理核全速忙轮询）。**同一台机器上的 provider 和所有策略必须同为 `low_speed` 或同为 `high_speed`**。
+
+在 `high_speed` 模式下，每台机器上 provider 和各策略的 TOML 各自写 `[affinity]`，共用同一个 `numa_node` 和同一份 `housekeeping`；每个热线程（provider 每个受支持交易所的 worker、策略的 `poller` 以及交易策略必填的 `execution`）各占一个不同的物理核，不能和 SMT 兄弟或 housekeeping 重叠。`exchange_workers` 必须为每个受支持的交易所（当前为 `Binance` 和 `OKX`）配置一个 1–3 个 CPU 的数组（如 `[5]`、`[1, 4]`），按顺序对应 BBO、成交/盘口、价格/K 线三组 worker。模板里已有注释掉的示例。
 
 改完配置后先在同一台机器上运行检查，成功再重启服务：
 
@@ -199,4 +201,4 @@ cargo run --release --bin affinity_validator -- \
   --strategy /etc/market_data_recorder/strategy.toml
 ```
 
-检查器读的是实际的服务配置（权限 600，含 key），校验单个服务以及组合后的 node、SMT 兄弟和热核冲突，不会改线程亲和性。配置没有 `[affinity]` 的服务只打印一条 warn。服务的启动日志会再校验一次，配置不合法时拒绝启动。provider 的每个被绑定的 worker 会在存在期间忙轮询并占用一个核；某个 worker 组没有策略订阅、worker 退出后这个占用随之消失。规则见 [`architecture/affinity.md`](../architecture/affinity.md)。
+检查器读的是实际的服务配置（权限 600，含 key），先校验所有服务的运行模式是否一致以及策略角色约束，再在 `high_speed` 模式下校验单个服务及组合后的 node、SMT 兄弟和热核冲突，不会改线程亲和性。全部为 `low_speed` 时直接通过；混搭 `high_speed` 与 `low_speed` 时报错退出。服务的启动日志会再校验一次，配置不合法时拒绝启动。provider 的每个被绑定的 worker 会在存在期间忙轮询并占用一个核；某个 worker 组没有策略订阅、worker 退出后这个占用随之消失。规则见 [`architecture/affinity.md`](../architecture/affinity.md)。

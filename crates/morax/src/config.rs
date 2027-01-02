@@ -16,7 +16,7 @@ use layline::celestia::client::CelestiaClientConfig;
 use layline::gnosis::client::GnosisClientConfig;
 use layline::provider_api::SortedTopics;
 use layline::secrets::read_secret_toml;
-use layline::types::{MarketDataType, StrategyName, UnderlyingType};
+use layline::types::{MarketDataType, SpeedMode, StrategyName, UnderlyingType};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,25 +42,37 @@ pub struct StrategyConfig {
     /// Where the process metrics go: this machine's Celestia key, the same as the provider's.
     #[serde(rename = "celestia_client")]
     pub celestia_client_config: CelestiaClientConfig,
-    /// Optional CPU placement for the hot threads.
+    /// Optional CPU placement for the hot threads; presence selects `high_speed` mode and omission
+    /// selects `low_speed` mode.
     pub affinity: Option<StrategyAffinity>,
 }
 
-/// The strategy's CPU placement: one NUMA node, a CPU set for every non-hot thread, Hot Core 1
-/// (`poller` for market data and strategy logic) and optional Hot Core 2 (`execution` for trading
-/// strategies' order entry and private streams).
+/// The strategy's CPU placement in `high_speed` mode: one NUMA node, a CPU set for every non-hot
+/// thread, Hot Core 1 (`poller` for market data and strategy logic, always required) and Hot Core 2
+/// (`execution` for trading strategies' order entry and private streams; required for trading
+/// strategies and forbidden for read-only consumers).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StrategyAffinity {
     pub numa_node: NumaId,
     pub housekeeping: CpuSet,
-    #[serde(default, deserialize_with = "deserialize_optional_core")]
-    pub poller: Option<CoreId>,
+    #[serde(deserialize_with = "deserialize_core")]
+    pub poller: CoreId,
     #[serde(default, deserialize_with = "deserialize_optional_core")]
     pub execution: Option<CoreId>,
 }
 
 /// `CoreId` is not serde-aware, so TOML integers are converted here.
+fn deserialize_core<'de, DeserializerType>(
+    deserializer: DeserializerType,
+) -> Result<CoreId, DeserializerType::Error>
+where
+    DeserializerType: Deserializer<'de>,
+{
+    let cpu = usize::deserialize(deserializer)?;
+    Ok(CoreId { id: cpu })
+}
+
 fn deserialize_optional_core<'de, DeserializerType>(
     deserializer: DeserializerType,
 ) -> Result<Option<CoreId>, DeserializerType::Error>
@@ -74,10 +86,7 @@ where
 impl StrategyAffinity {
     /// The layout used for validation and for the affinity validator's report.
     pub fn layout(&self, service: &str) -> AffinityLayout {
-        let mut hot_roles = Vec::new();
-        if let Some(cpu_id) = self.poller {
-            hot_roles.push(HotRole::new("poller", cpu_id));
-        }
+        let mut hot_roles = vec![HotRole::new("poller", self.poller)];
         if let Some(cpu_id) = self.execution {
             hot_roles.push(HotRole::new("execution", cpu_id));
         }
@@ -113,8 +122,18 @@ impl StrategyConfig {
             bail!("{topic} is invalid: spot has no mark price");
         }
         let path = path.display();
-        info!("loaded {path}: {config:#?}");
+        let speed_mode = config.speed_mode();
+        info!("loaded {path} ({speed_mode} mode): {config:#?}");
         Ok(config)
+    }
+
+    /// Operating mode determined once from whether `[affinity]` is configured.
+    pub fn speed_mode(&self) -> SpeedMode {
+        if self.affinity.is_some() {
+            SpeedMode::HighSpeed
+        } else {
+            SpeedMode::LowSpeed
+        }
     }
 
     /// Ensures a read-only market data consumer carries neither trading key credentials nor an
@@ -133,16 +152,23 @@ impl StrategyConfig {
         Ok(())
     }
 
-    /// Ensures a trading strategy carries `[gnosis_client]` credentials to claim exchange keys.
-    // AI TODO: 既然require有一个gnosis client, 那么返回值就不应该用Result包裹了, 应该直接返回&GnosisClientConfig
-    // 如果没有的话, 就说明config文件写错了, 应该panic掉
-    pub fn require_gnosis_client(&self) -> Result<&GnosisClientConfig> {
-        self.gnosis_client_config.as_ref().with_context(|| {
+    /// Ensures a trading strategy carries `[gnosis_client]` credentials and, in `high_speed` mode,
+    /// assigns a dedicated `affinity.execution` hot core.
+    pub fn validate_for_trading(&self) -> Result<&GnosisClientConfig> {
+        let gnosis_client_config = self.gnosis_client_config.as_ref().with_context(|| {
             format!(
                 "trading strategy {} requires [gnosis_client] in its config",
                 self.strategy_name
             )
-        })
+        })?;
+        if self.speed_mode() == SpeedMode::HighSpeed {
+            ensure!(
+                self.execution_cpu().is_some(),
+                "trading strategy {} in high_speed mode requires affinity.execution",
+                self.strategy_name
+            );
+        }
+        Ok(gnosis_client_config)
     }
 
     /// Validates the configured affinity against this host and confines all existing threads to
@@ -157,9 +183,10 @@ impl StrategyConfig {
         apply_housekeeping(&affinity.housekeeping)
     }
 
-    /// The CPU for Hot Core 1 (the ring-polling strategy thread), when the config pins it.
+    /// The CPU for Hot Core 1 (the ring-polling strategy thread), when running in `high_speed`
+    /// mode.
     pub fn poller_cpu(&self) -> Option<CoreId> {
-        self.affinity.as_ref().and_then(|affinity| affinity.poller)
+        self.affinity.as_ref().map(|affinity| affinity.poller)
     }
 
     /// The CPU for Hot Core 2 (the execution gateway thread), when the config pins it.
@@ -238,8 +265,9 @@ ETH-USDC-PERP = ["TRADE"]
         assert_eq!(7777, trading.http_port);
         assert!(trading.demo);
         assert_eq!(10, trading.celestia_report_interval_seconds.get());
+        assert_eq!(SpeedMode::LowSpeed, trading.speed_mode());
         let gnosis = trading
-            .require_gnosis_client()
+            .validate_for_trading()
             .expect("trading config has gnosis_client");
         assert_eq!(
             "https://phanes.example/"
@@ -253,7 +281,7 @@ ETH-USDC-PERP = ["TRADE"]
         consumer
             .validate_for_read_only_consumer()
             .expect("consumer config has neither gnosis_client nor execution core");
-        assert!(consumer.require_gnosis_client().is_err());
+        assert!(consumer.validate_for_trading().is_err());
 
         let okx_ether_perpetual_trade = test_topic(
             test_instrument(
@@ -309,6 +337,10 @@ ETH-USDC-PERP = ["TRADE"]
             "{MINIMAL_TRADING_CONFIG}\n[affinity]\nnuma_node = 9999\nhousekeeping = \"4-5,12-13\"\npoller = 1\nexecution = 2\n"
         ))
         .expect("the affinity config is valid");
+        assert_eq!(SpeedMode::HighSpeed, config.speed_mode());
+        config
+            .validate_for_trading()
+            .expect("high_speed trading config with poller and execution is valid");
         assert_eq!(Some(1), config.poller_cpu().map(|cpu| cpu.id));
         assert_eq!(Some(2), config.execution_cpu().map(|cpu| cpu.id));
         config
@@ -324,6 +356,20 @@ ETH-USDC-PERP = ["TRADE"]
         assert_eq!("execution", layout.hot_roles[1].name);
         assert_eq!(2, layout.hot_roles[1].cpu.id);
 
+        let missing_poller = format!(
+            "{MINIMAL_CONSUMER_CONFIG}\n[affinity]\nnuma_node = 0\nhousekeeping = \"4-5,12-13\"\n"
+        );
+        assert!(load(&missing_poller).is_err());
+
+        let trading_without_execution = load(&format!(
+            "{MINIMAL_TRADING_CONFIG}\n[affinity]\nnuma_node = 0\nhousekeeping = \"4-5,12-13\"\npoller = 1\n"
+        ))
+        .expect("TOML parses");
+        let error = trading_without_execution
+            .validate_for_trading()
+            .expect_err("high_speed trading config must specify execution");
+        assert!(error.to_string().contains("execution"), "{error}");
+
         let consumer_with_execution = load(&format!(
             "{MINIMAL_CONSUMER_CONFIG}\n[affinity]\nnuma_node = 0\nhousekeeping = \"4-5,12-13\"\npoller = 1\nexecution = 2\n"
         ))
@@ -334,6 +380,7 @@ ETH-USDC-PERP = ["TRADE"]
                 .is_err()
         );
         let unpinned = load(MINIMAL_CONSUMER_CONFIG).expect("unpinned config parses");
+        assert_eq!(SpeedMode::LowSpeed, unpinned.speed_mode());
         unpinned
             .validate_and_apply_housekeeping_affinity()
             .expect("no affinity table is a no-op");

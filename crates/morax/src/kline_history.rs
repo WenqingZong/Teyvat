@@ -11,7 +11,7 @@ use anyhow::Result;
 use crate::market_data_provider_client::ProviderHttpClient;
 use layline::provider_api::{KLINE_HISTORY_PATH, KlineHistoryRequest, KlineHistoryResponse};
 use layline::time::{get_current_timestamp_nanoseconds, get_monotonic_timestamp_nanoseconds};
-use layline::types::{Instrument, Kline, LatencyMetric};
+use layline::types::{Instrument, Kline, LatencyMetric, SpeedMode};
 
 /// How many instruments one request carries. The provider still fetches their venue histories
 /// concurrently; this bounds one response the strategy decodes at once.
@@ -25,13 +25,15 @@ pub type KlineHistories = HashMap<Instrument, Result<Vec<Kline>, String>>;
 pub struct KlineHistoryClient {
     http: ProviderHttpClient,
     demo: bool,
+    speed_mode: SpeedMode,
 }
 
 impl KlineHistoryClient {
-    pub fn new(provider_address: SocketAddr, demo: bool) -> Result<Self> {
+    pub fn new(provider_address: SocketAddr, demo: bool, speed_mode: SpeedMode) -> Result<Self> {
         Ok(Self {
             http: ProviderHttpClient::new(provider_address)?,
             demo,
+            speed_mode,
         })
     }
 
@@ -56,6 +58,7 @@ impl KlineHistoryClient {
                     KLINE_HISTORY_PATH,
                     &KlineHistoryRequest {
                         demo: self.demo,
+                        speed_mode: self.speed_mode,
                         instruments: batch,
                     },
                     Some(KLINE_HISTORY_TIMEOUT),
@@ -182,7 +185,7 @@ mod tests {
             answer(&listener, "200 OK", &body, &requests);
         });
 
-        let histories = KlineHistoryClient::new(address, true)
+        let histories = KlineHistoryClient::new(address, true, SpeedMode::LowSpeed)
             .expect("the client is expected to build")
             .fetch(&HashSet::from([instrument()]))
             .await
@@ -232,6 +235,7 @@ mod tests {
         assert_eq!(
             KlineHistoryRequest {
                 demo: true,
+                speed_mode: SpeedMode::LowSpeed,
                 instruments: HashSet::from([instrument()]),
             },
             request
@@ -257,7 +261,7 @@ mod tests {
             answer(&listener, "200 OK", &body, &requests);
         });
 
-        let histories = KlineHistoryClient::new(address, false)
+        let histories = KlineHistoryClient::new(address, false, SpeedMode::LowSpeed)
             .expect("the client is expected to build")
             .fetch(&HashSet::from([instrument()]))
             .await
@@ -284,7 +288,7 @@ mod tests {
             );
         });
 
-        let error = KlineHistoryClient::new(address, false)
+        let error = KlineHistoryClient::new(address, false, SpeedMode::LowSpeed)
             .expect("the client is expected to build")
             .fetch(&HashSet::from([instrument()]))
             .await
@@ -309,6 +313,7 @@ mod tests {
                 .parse()
                 .expect("the test address is a socket address"),
             false,
+            SpeedMode::LowSpeed,
         )
         .expect("the client is expected to build");
         let _ = client.fetch(&HashSet::new()).await;

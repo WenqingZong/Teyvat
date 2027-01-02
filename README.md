@@ -20,6 +20,8 @@ flowchart LR
     Phanes -- "writes" --> ClickHouse
 ```
 
+- **Live and demo environments:** each provider and strategy selects live or demo-trading venues via `demo = false | true`; a provider refuses any strategy configured for the opposite environment.
+- **Low-speed and high-speed operating modes:** omitting `[affinity]` runs in `low_speed` mode (event-driven I/O and 10 ms idle sleeps suited for low-frequency strategies on small cloud VMs with minimal CPU usage); configuring `[affinity]` runs in `high_speed` mode (dedicated pinned cores and 100% busy polling for latency-sensitive trading). The provider and every strategy on the same host must use the same mode, or the connection is refused.
 - **Market data:** exchanges → `market_data_provider` → shared-memory rings → strategies.
 - **Trading:** strategies connect directly to exchanges for order entry and private user-data streams; the provider does not send orders.
 - **Control plane:** both the provider and strategies request API keys from Phanes (Gnosis) and send process metrics — and, for latency-measuring strategies, latency reports — to Phanes (Celestia). Phanes writes the received data to ClickHouse.

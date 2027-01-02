@@ -14,12 +14,13 @@ use tracing::{error, info};
 use layline::build::{GIT_COMMIT_HASH, build_profile};
 use layline::provider_api::{CONNECTED_APIS_PATH, ConnectedApis, INFO_PATH};
 use layline::time::server_time;
-use layline::types::StrategyName;
+use layline::types::{SpeedMode, StrategyName};
 
 #[derive(Clone)]
 struct ServerState {
     strategy_name: StrategyName,
     demo: bool,
+    speed_mode: SpeedMode,
     connected_apis: ConnectedApis,
 }
 
@@ -28,6 +29,7 @@ struct StrategyInfo {
     git_commit_hash: &'static str,
     strategy_name: StrategyName,
     demo: bool,
+    speed_mode: SpeedMode,
     server_time: String,
     /// `release` or `debug`.
     build: &'static str,
@@ -38,6 +40,7 @@ pub fn spawn(
     runtime: &Handle,
     strategy_name: StrategyName,
     demo: bool,
+    speed_mode: SpeedMode,
     http_port: u16,
     connected_apis: ConnectedApis,
 ) -> Result<()> {
@@ -51,6 +54,7 @@ pub fn spawn(
     let state = ServerState {
         strategy_name,
         demo,
+        speed_mode,
         connected_apis,
     };
     info!("strategy HTTP API listening on http://{local_address}");
@@ -77,6 +81,7 @@ async fn info(State(state): State<ServerState>) -> Json<StrategyInfo> {
         git_commit_hash: GIT_COMMIT_HASH,
         strategy_name: state.strategy_name,
         demo: state.demo,
+        speed_mode: state.speed_mode,
         server_time: server_time(),
         build: build_profile(),
     })
@@ -113,6 +118,7 @@ mod tests {
             ServerState {
                 strategy_name: "test_strategy".to_owned(),
                 demo: true,
+                speed_mode: SpeedMode::LowSpeed,
                 connected_apis: ConnectedApis::from([(Exchange::Binance, TEST_APIS)]),
             },
         ));
@@ -132,6 +138,7 @@ mod tests {
         assert_eq!(Some(GIT_COMMIT_HASH), info["git_commit_hash"].as_str());
         assert_eq!(json!("test_strategy"), info["strategy_name"]);
         assert_eq!(json!(true), info["demo"]);
+        assert_eq!(json!("low_speed"), info["speed_mode"]);
         assert_eq!(json!(build_profile()), info["build"]);
         assert!(
             info.get("server_time")

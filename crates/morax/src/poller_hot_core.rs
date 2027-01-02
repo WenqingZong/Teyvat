@@ -1,11 +1,16 @@
-//! Deterministic Sans-I/O hot-path engines running on Hot Core 1 (`poller`).
+//! Deterministic Sans-I/O engines running on Core 1 (`poller`).
 //!
 //! Neither `ConsumerCore` nor `TradingCore` touches OS sockets, Tokio runtimes or `/dev/shm`
 //! directly: market data arrives through [`MarketDataSource`] and execution events arrive through
-//! lock-free SPSC rings, keeping the steady-state hot loop 100% userspace and 100% unit-testable.
+//! lock-free SPSC rings, keeping the steady-state loop 100% unit-testable.
+//!
+//! In `high_speed` mode, Core 1 busy-spins with zero system calls. In `low_speed` mode, Core 1
+//! drains all pending rings and queues and sleeps [`LOW_SPEED_POLL_INTERVAL`] when completely idle.
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -14,30 +19,39 @@ use crate::position_manager::PositionManager;
 use crate::protocol::ExecutionEvent;
 use crate::spsc::SpscReceiver;
 use crate::strategy_trait::{ExecutionContext, MarketDataConsumer, Strategy};
-use layline::shared_memory::MarketDataReader;
+use layline::shared_memory::{MarketDataReader, PollOutcome};
 use layline::time::Clock;
-use layline::types::{InstrumentRules, MarketData};
+use layline::types::{InstrumentRules, MarketData, SpeedMode};
 
 /// Bounds how many execution events are drained before checking market data rings so an execution
 /// burst cannot starve ring consumption indefinitely.
 const MAX_EXECUTION_EVENTS_PER_TICK: usize = 64;
-/// Calls `on_idle` once every 1024 empty spins (avoiding a clock read on 1023 of 1024 idle spins).
+/// Calls `on_idle` once every 1024 empty spins in `high_speed` mode (avoiding a clock read on
+/// 1023 of 1024 idle spins).
 const IDLE_CHECK_SPIN_MASK: u64 = 0x3FF;
-/// Checks the cooperative shutdown flag once every 256 spins.
+/// Checks the cooperative shutdown flag once every 256 spins in `high_speed` mode.
 const SHUTDOWN_CHECK_SPIN_MASK: u64 = 0xFF;
+/// Sleep duration between drained idle polls in `low_speed` mode.
+pub const LOW_SPEED_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Source of shared-memory market data for Hot Core 1.
+/// Source of shared-memory market data for Core 1.
 pub trait MarketDataSource {
-    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(&mut self, on_data: OnData) -> Result<usize>;
+    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
+        &mut self,
+        on_data: OnData,
+    ) -> Result<PollOutcome>;
 }
 
 impl MarketDataSource for MarketDataReader {
-    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(&mut self, on_data: OnData) -> Result<usize> {
+    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
+        &mut self,
+        on_data: OnData,
+    ) -> Result<PollOutcome> {
         MarketDataReader::poll(self, on_data)
     }
 }
 
-/// Hot Core 1 loop driver for read-only market data consumers.
+/// Core 1 loop driver for read-only market data consumers.
 pub struct ConsumerCore<Source, TimeSource> {
     market_data_source: Source,
     clock: TimeSource,
@@ -57,18 +71,32 @@ impl<Source: MarketDataSource, TimeSource: Clock> ConsumerCore<Source, TimeSourc
         consumer.on_start();
     }
 
-    /// Executes one deterministic iteration of the consumer loop.
-    pub fn poll_once(&mut self, consumer: &mut impl MarketDataConsumer) -> Result<usize> {
-        let handled = self
-            .market_data_source
+    fn drain_once(&mut self, consumer: &mut impl MarketDataConsumer) -> Result<PollOutcome> {
+        self.market_data_source
             .poll(|data, received_at_nanoseconds| {
                 consumer.on_market_data(data, received_at_nanoseconds);
-            })?;
-        self.spin_count = self.spin_count.wrapping_add(1);
-        if handled > 0 || (self.spin_count & IDLE_CHECK_SPIN_MASK) == 0 {
+            })
+    }
+
+    fn poll_low_speed_once(
+        &mut self,
+        consumer: &mut impl MarketDataConsumer,
+    ) -> Result<PollOutcome> {
+        let outcome = self.drain_once(consumer)?;
+        if outcome.handled > 0 || !outcome.has_more {
             consumer.on_idle(self.clock.now());
         }
-        Ok(handled)
+        Ok(outcome)
+    }
+
+    /// Executes one deterministic iteration of the consumer loop.
+    pub fn poll_once(&mut self, consumer: &mut impl MarketDataConsumer) -> Result<usize> {
+        let outcome = self.drain_once(consumer)?;
+        self.spin_count = self.spin_count.wrapping_add(1);
+        if outcome.handled > 0 || (self.spin_count & IDLE_CHECK_SPIN_MASK) == 0 {
+            consumer.on_idle(self.clock.now());
+        }
+        Ok(outcome.handled)
     }
 
     /// Runs until `shutdown_flag` is set, invoking `on_start` once before polling and one final
@@ -77,16 +105,23 @@ impl<Source: MarketDataSource, TimeSource: Clock> ConsumerCore<Source, TimeSourc
         &mut self,
         consumer: &mut impl MarketDataConsumer,
         shutdown_flag: &AtomicBool,
+        speed_mode: SpeedMode,
     ) -> Result<()> {
         self.start(consumer);
-        if run_hot_loop(|| self.poll_once(consumer), shutdown_flag)? {
+        let needs_final_idle = match speed_mode {
+            SpeedMode::HighSpeed => run_hot_loop(|| self.poll_once(consumer), shutdown_flag)?,
+            SpeedMode::LowSpeed => {
+                run_low_speed_loop(|| self.poll_low_speed_once(consumer), shutdown_flag)?
+            }
+        };
+        if needs_final_idle {
             consumer.on_idle(self.clock.now());
         }
         Ok(())
     }
 }
 
-/// Hot Core 1 loop driver for trading strategies.
+/// Core 1 loop driver for trading strategies.
 ///
 /// Synchronizes `OrderManager` and `PositionManager` from Core 2's SPSC event ring **before**
 /// notifying `Strategy` callbacks or dispatching the next batch of market data.
@@ -140,13 +175,13 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
         }
     }
 
-    /// Executes one deterministic tick on Hot Core 1:
-    /// 1. Applies any updated `InstrumentRules`;
-    /// 2. Drains up to `MAX_EXECUTION_EVENTS_PER_TICK` normalized events from Core 2, updating
-    ///    `OrderManager` / `PositionManager` first and firing `Strategy` notifications second;
-    /// 3. Polls shared-memory market data rings;
-    /// 4. Periodically invokes `Strategy::on_idle`.
-    pub fn poll_once(&mut self, strategy: &mut impl Strategy) -> Result<usize> {
+    fn notify_idle(&mut self, strategy: &mut impl Strategy) {
+        let now = self.clock.now();
+        let mut context = self.context();
+        strategy.on_idle(now, &mut context);
+    }
+
+    fn drain_once(&mut self, strategy: &mut impl Strategy) -> Result<PollOutcome> {
         while let Some(updated_rules) = self.rules_receiver.try_recv() {
             self.order_manager.update_instrument_rules(updated_rules);
         }
@@ -184,7 +219,7 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
             }
         }
 
-        let market_data_handled = {
+        let market_data_outcome = {
             let mut context = ExecutionContext {
                 order_manager: &mut self.order_manager,
                 position_manager: &self.position_manager,
@@ -195,33 +230,58 @@ impl<Source: MarketDataSource, TimeSource: Clock> TradingCore<Source, TimeSource
                 })?
         };
 
-        let total_work = events_processed + market_data_handled;
-        self.spin_count = self.spin_count.wrapping_add(1);
-        if total_work > 0 || (self.spin_count & IDLE_CHECK_SPIN_MASK) == 0 {
-            let now = self.clock.now();
-            let mut context = self.context();
-            strategy.on_idle(now, &mut context);
+        Ok(PollOutcome {
+            handled: events_processed + market_data_outcome.handled,
+            has_more: events_processed >= MAX_EXECUTION_EVENTS_PER_TICK
+                || market_data_outcome.has_more,
+        })
+    }
+
+    fn poll_low_speed_once(&mut self, strategy: &mut impl Strategy) -> Result<PollOutcome> {
+        let outcome = self.drain_once(strategy)?;
+        if outcome.handled > 0 || !outcome.has_more {
+            self.notify_idle(strategy);
         }
-        Ok(total_work)
+        Ok(outcome)
+    }
+
+    /// Executes one deterministic tick on Core 1:
+    /// 1. Applies any updated `InstrumentRules`;
+    /// 2. Drains up to `MAX_EXECUTION_EVENTS_PER_TICK` normalized events from Core 2, updating
+    ///    `OrderManager` / `PositionManager` first and firing `Strategy` notifications second;
+    /// 3. Polls shared-memory market data rings;
+    /// 4. Periodically invokes `Strategy::on_idle`.
+    pub fn poll_once(&mut self, strategy: &mut impl Strategy) -> Result<usize> {
+        let outcome = self.drain_once(strategy)?;
+        self.spin_count = self.spin_count.wrapping_add(1);
+        if outcome.handled > 0 || (self.spin_count & IDLE_CHECK_SPIN_MASK) == 0 {
+            self.notify_idle(strategy);
+        }
+        Ok(outcome.handled)
     }
 
     pub fn run_until(
         &mut self,
         strategy: &mut impl Strategy,
         shutdown_flag: &AtomicBool,
+        speed_mode: SpeedMode,
     ) -> Result<()> {
         self.start(strategy);
-        if run_hot_loop(|| self.poll_once(strategy), shutdown_flag)? {
-            let now = self.clock.now();
-            let mut context = self.context();
-            strategy.on_idle(now, &mut context);
+        let needs_final_idle = match speed_mode {
+            SpeedMode::HighSpeed => run_hot_loop(|| self.poll_once(strategy), shutdown_flag)?,
+            SpeedMode::LowSpeed => {
+                run_low_speed_loop(|| self.poll_low_speed_once(strategy), shutdown_flag)?
+            }
+        };
+        if needs_final_idle {
+            self.notify_idle(strategy);
         }
         Ok(())
     }
 }
 
-/// Drives `poll_once` until `shutdown_flag` is set. Returns `true` when the loop exited at the
-/// periodic shutdown check, where the caller still owes one final idle notification.
+/// Drives `poll_once` at 100% CPU until `shutdown_flag` is set. Returns `true` when the loop
+/// exited at the periodic shutdown check, where the caller still owes one final idle notification.
 #[inline(always)]
 fn run_hot_loop(
     mut poll_once: impl FnMut() -> Result<usize>,
@@ -240,10 +300,34 @@ fn run_hot_loop(
     }
 }
 
+/// Drives `poll_once` in `low_speed` mode: drains without sleeping while work or unread ring
+/// slots remain, and sleeps [`LOW_SPEED_POLL_INTERVAL`] when idle. Returns `true` when the loop
+/// exited before polling, so the caller still owes one final idle notification.
+fn run_low_speed_loop(
+    mut poll_once: impl FnMut() -> Result<PollOutcome>,
+    shutdown_flag: &AtomicBool,
+) -> Result<bool> {
+    loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let outcome = poll_once()?;
+        if outcome.handled > 0 || outcome.has_more {
+            continue;
+        }
+        if shutdown_flag.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        sleep(LOW_SPEED_POLL_INTERVAL);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
 
     use rust_decimal::{Decimal, dec};
 
@@ -261,22 +345,22 @@ mod tests {
         NonZeroU64::new(1_800_000_000_000_000_000).expect("nonzero");
 
     struct QueueMarketDataSource {
-        batches: VecDeque<Vec<(MarketData, NonZeroU64)>>,
+        batches: VecDeque<(Vec<(MarketData, NonZeroU64)>, bool)>,
     }
 
     impl MarketDataSource for QueueMarketDataSource {
         fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
             &mut self,
             mut on_data: OnData,
-        ) -> Result<usize> {
-            let Some(batch) = self.batches.pop_front() else {
-                return Ok(0);
+        ) -> Result<PollOutcome> {
+            let Some((batch, has_more)) = self.batches.pop_front() else {
+                return Ok(PollOutcome::default());
             };
-            let count = batch.len();
+            let handled = batch.len();
             for (data, timestamp) in batch {
                 on_data(&data, timestamp);
             }
-            Ok(count)
+            Ok(PollOutcome { handled, has_more })
         }
     }
 
@@ -334,15 +418,126 @@ mod tests {
         };
         let bbo = MarketData::Bbo(test_bbo(spot_instrument(), 1));
         let source = QueueMarketDataSource {
-            batches: VecDeque::from([vec![(bbo, NOW_NANOSECONDS)]]),
+            batches: VecDeque::from([(vec![(bbo, NOW_NANOSECONDS)], false)]),
         };
         let mut core = ConsumerCore::new(source, MockClock::new(NOW_NANOSECONDS));
-        core.run_until(&mut consumer, &shutdown)
+        core.run_until(&mut consumer, &shutdown, SpeedMode::HighSpeed)
             .expect("consumer core exits cleanly");
 
         assert!(consumer.started);
         assert_eq!(1, consumer.received);
         assert!(consumer.idles >= 2);
+    }
+
+    #[test]
+    fn low_speed_consumer_drains_has_more_and_sleeps_between_idle_passes() {
+        struct LowSpeedProbe {
+            received: usize,
+            idles: usize,
+            shutdown: Arc<AtomicBool>,
+        }
+
+        impl MarketDataConsumer for LowSpeedProbe {
+            fn on_market_data(&mut self, _data: &MarketData, _received_at_nanoseconds: NonZeroU64) {
+                self.received += 1;
+            }
+
+            fn on_idle(&mut self, _now_nanoseconds: NonZeroU64) {
+                self.idles += 1;
+                if self.idles >= 3 {
+                    self.shutdown.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let bbo = MarketData::Bbo(test_bbo(spot_instrument(), 1));
+        // First poll reports `handled = 0, has_more = true` (simulating 256 filtered slots); the
+        // low-speed loop must drain the next batch immediately without sleeping.
+        let source = QueueMarketDataSource {
+            batches: VecDeque::from([(Vec::new(), true), (vec![(bbo, NOW_NANOSECONDS)], false)]),
+        };
+        let mut core = ConsumerCore::new(source, MockClock::new(NOW_NANOSECONDS));
+        let mut consumer = LowSpeedProbe {
+            received: 0,
+            idles: 0,
+            shutdown: Arc::clone(&shutdown),
+        };
+        let start = Instant::now();
+        core.run_until(&mut consumer, &shutdown, SpeedMode::LowSpeed)
+            .expect("low-speed consumer core exits cleanly");
+
+        assert_eq!(1, consumer.received);
+        assert_eq!(3, consumer.idles);
+        assert!(start.elapsed() >= LOW_SPEED_POLL_INTERVAL / 2);
+    }
+
+    #[test]
+    fn low_speed_trading_core_receives_execution_events_and_exits_cleanly() {
+        struct LowSpeedStrategy {
+            saw_position: bool,
+            shutdown: Arc<AtomicBool>,
+        }
+
+        impl Strategy for LowSpeedStrategy {
+            fn on_market_data(
+                &mut self,
+                _data: &MarketData,
+                _received_at_nanoseconds: NonZeroU64,
+                _context: &mut ExecutionContext<'_>,
+            ) {
+            }
+
+            fn on_position_update(
+                &mut self,
+                _update: &PositionUpdate,
+                _context: &mut ExecutionContext<'_>,
+            ) {
+                self.saw_position = true;
+                self.shutdown.store(true, Ordering::Release);
+            }
+        }
+
+        let (command_sender, _command_receiver) = spsc_channel(8);
+        let (mut event_sender, event_receiver) = spsc_channel(8);
+        let (_rules_sender, rules_receiver) = spsc_channel(4);
+
+        let order_manager = OrderManager::new(command_sender, InstrumentRules::new());
+        let position_manager = PositionManager::new();
+        let source = QueueMarketDataSource {
+            batches: VecDeque::new(),
+        };
+        let mut core = TradingCore::new(
+            order_manager,
+            position_manager,
+            event_receiver,
+            rules_receiver,
+            source,
+            MockClock::new(NOW_NANOSECONDS),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut strategy = LowSpeedStrategy {
+            saw_position: false,
+            shutdown: Arc::clone(&shutdown),
+        };
+        let target_instrument = spot_instrument();
+        let producer = thread::spawn(move || {
+            sleep(Duration::from_millis(2));
+            event_sender
+                .try_send(ExecutionEvent::Position(PositionUpdate::Perpetual {
+                    instrument: target_instrument,
+                    size: dec!(1.5),
+                }))
+                .expect("event fits");
+        });
+
+        let start = Instant::now();
+        core.run_until(&mut strategy, &shutdown, SpeedMode::LowSpeed)
+            .expect("low-speed trading core exits cleanly");
+        producer.join().expect("producer finishes");
+
+        assert!(strategy.saw_position);
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
@@ -432,7 +627,7 @@ mod tests {
         let position_manager = PositionManager::new();
         let bbo = MarketData::Bbo(test_bbo(target_instrument, 1));
         let source = QueueMarketDataSource {
-            batches: VecDeque::from([vec![(bbo, NOW_NANOSECONDS)]]),
+            batches: VecDeque::from([(vec![(bbo, NOW_NANOSECONDS)], false)]),
         };
         let mut core = TradingCore::new(
             order_manager,
@@ -493,7 +688,7 @@ mod tests {
             }))
             .expect("event fits");
 
-        core.run_until(&mut strategy, &shutdown)
+        core.run_until(&mut strategy, &shutdown, SpeedMode::HighSpeed)
             .expect("run_until exits once shutdown is set");
 
         assert!(strategy.saw_terminal_removed_in_callback);

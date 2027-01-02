@@ -5,21 +5,31 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tracing::warn;
 
 use super::ring_format::{
     MAX_PAYLOAD_WORDS, RawMmap, RingSpec, SLOT_VERSION_BYTES, decode_market_data,
-    header_matches_spec, pack_instrument,
+    header_matches_spec, header_speed_mode, pack_instrument,
 };
 use crate::time::get_monotonic_timestamp_nanoseconds;
-use crate::types::{Instrument, MarketData, MarketDataType, Subscription};
+use crate::types::{Instrument, MarketData, MarketDataType, SpeedMode, Subscription};
 
 /// Maximum subscribed messages dispatched from one ring in a single `poll` call so a burst on a
 /// high-volume ring (e.g. `TRADE`) cannot starve a higher-priority ring (e.g. `BBO`).
 const MAX_MESSAGES_PER_RING_POLL: usize = 64;
 /// Upper bound on total slots inspected (including unsubscribed instruments) in one `poll` call.
 const MAX_SLOTS_SCANNED_PER_RING_POLL: usize = 256;
+
+/// Outcome of one bounded [`MarketDataReader::poll`] pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PollOutcome {
+    /// Subscribed messages handed to the caller's callback.
+    pub handled: usize,
+    /// `true` when at least one ring stopped at its per-poll batch or scan cap rather than
+    /// catching up to the writer, so a sleeping reader should keep draining before parking.
+    pub has_more: bool,
+}
 
 /// Fast O(1) instrument filter on a global SPMC ring: single-instrument rings compare one packed
 /// `u64` in registers without touching a hash map.
@@ -57,6 +67,7 @@ impl InstrumentFilter {
 struct RingReader {
     path: PathBuf,
     market_data_type: MarketDataType,
+    expected_speed_mode: SpeedMode,
     spec: RingSpec,
     mapping: RawMmap,
     filter: InstrumentFilter,
@@ -69,6 +80,7 @@ impl RingReader {
         path: PathBuf,
         market_data_type: MarketDataType,
         instruments: HashSet<Instrument>,
+        expected_speed_mode: SpeedMode,
     ) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
@@ -86,7 +98,7 @@ impl RingReader {
         let mapping = RawMmap::map_read_only(file, expected_length)
             .with_context(|| format!("failed to map {}", path.display()))?;
         let header = mapping.header_ptr();
-        header_matches_spec(header, &spec)
+        header_matches_spec(header, &spec, expected_speed_mode)
             .with_context(|| format!("{} is not a valid market data ring", path.display()))?;
         let epoch = unsafe { (*header).epoch.load(Ordering::Acquire) };
         ensure!(epoch > 0, "{displayed_path} has not been initialized");
@@ -95,6 +107,7 @@ impl RingReader {
         Ok(Self {
             path,
             market_data_type,
+            expected_speed_mode,
             spec,
             mapping,
             filter: InstrumentFilter::new(instruments),
@@ -112,9 +125,12 @@ impl RingReader {
     }
 
     /// Drains at most `MAX_MESSAGES_PER_RING_POLL` subscribed messages from this ring and returns
-    /// how many were handed to `on_data`; messages for other instruments are skipped and not
-    /// counted.
-    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(&self, on_data: &mut OnData) -> Result<usize> {
+    /// how many were handed to `on_data` plus whether more slots may remain unread; messages for
+    /// other instruments are skipped and not counted.
+    fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
+        &self,
+        on_data: &mut OnData,
+    ) -> Result<PollOutcome> {
         let header = self.mapping.header_ptr();
         // TODO: The epoch is only checked once at the start of each poll and is not part of the
         // slot version. A writer reset while an old reader is live can reuse the sequence numbers,
@@ -123,13 +139,21 @@ impl RingReader {
         let current_epoch = unsafe { (*header).epoch.load(Ordering::Acquire) };
         if current_epoch != self.epoch.get() {
             let path = self.path.display();
+            let actual_speed_mode = header_speed_mode(header)?;
+            if actual_speed_mode != self.expected_speed_mode {
+                let expected_speed_mode = self.expected_speed_mode;
+                bail!(
+                    "{path} switched to {actual_speed_mode} mode, expected {expected_speed_mode}"
+                );
+            }
             let old_epoch = self.epoch.get();
             warn!("{path} epoch changed from {old_epoch} to {current_epoch}; resetting reader");
             self.reset_to_latest();
-            return Ok(0);
+            return Ok(PollOutcome::default());
         }
 
         let mut handled = 0;
+        let mut reached_limit = true;
         let payload_words = self.spec.payload_words;
         let slot_mask = self.spec.slot_mask();
 
@@ -142,12 +166,14 @@ impl RingReader {
             let version_before = unsafe { (*version_ptr).load(Ordering::Acquire) };
 
             if version_before < expected_even {
+                reached_limit = false;
                 break;
             }
             if version_before > expected_even {
                 let path = self.path.display();
                 warn!("{path} overrun at sequence {sequence} (slot version {version_before})");
                 self.reset_to_latest();
+                reached_limit = false;
                 break;
             }
 
@@ -160,6 +186,7 @@ impl RingReader {
                     let path = self.path.display();
                     warn!("{path} torn read at sequence {sequence}; resetting reader");
                     self.reset_to_latest();
+                    reached_limit = false;
                     break;
                 }
                 self.next_sequence.set(sequence + 1);
@@ -180,6 +207,7 @@ impl RingReader {
                 let path = self.path.display();
                 warn!("{path} torn read at sequence {sequence}; resetting reader");
                 self.reset_to_latest();
+                reached_limit = false;
                 break;
             }
 
@@ -193,7 +221,10 @@ impl RingReader {
                 break;
             }
         }
-        Ok(handled)
+        Ok(PollOutcome {
+            handled,
+            has_more: reached_limit,
+        })
     }
 }
 
@@ -204,8 +235,9 @@ pub struct MarketDataReader {
 }
 
 impl MarketDataReader {
-    /// Opens each distinct ring path once and registers every subscribed instrument on it.
-    pub fn open(subscriptions: &[Subscription]) -> Result<Self> {
+    /// Opens each distinct ring path once, verifies its operating mode matches `speed_mode`, and
+    /// registers every subscribed instrument on it.
+    pub fn open(subscriptions: &[Subscription], speed_mode: SpeedMode) -> Result<Self> {
         let mut grouped: HashMap<PathBuf, (MarketDataType, HashSet<Instrument>)> = HashMap::new();
         for subscription in subscriptions {
             let market_data_type = subscription.topic.market_data_type;
@@ -223,7 +255,12 @@ impl MarketDataReader {
 
         let mut readers = Vec::with_capacity(grouped.len());
         for (path, (market_data_type, instruments)) in grouped {
-            readers.push(RingReader::open(path, market_data_type, instruments)?);
+            readers.push(RingReader::open(
+                path,
+                market_data_type,
+                instruments,
+                speed_mode,
+            )?);
         }
         readers.sort_by(|left, right| {
             left.market_data_type
@@ -235,17 +272,19 @@ impl MarketDataReader {
     }
 
     /// Dispatches up to a bounded batch of pending messages across all rings in priority order.
-    /// Returns the number of messages passed to `on_data`; messages for instruments this reader
-    /// does not subscribe to are filtered out and not counted.
+    /// Returns the number of subscribed messages passed to `on_data` and whether any ring stopped
+    /// at its per-poll cap; messages for unsubscribed instruments are filtered out and not counted.
     pub fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
         &self,
         mut on_data: OnData,
-    ) -> Result<usize> {
-        let mut handled = 0;
+    ) -> Result<PollOutcome> {
+        let mut outcome = PollOutcome::default();
         for reader in &self.readers {
-            handled += reader.poll(&mut on_data)?;
+            let ring_outcome = reader.poll(&mut on_data)?;
+            outcome.handled += ring_outcome.handled;
+            outcome.has_more |= ring_outcome.has_more;
         }
-        Ok(handled)
+        Ok(outcome)
     }
 }
 
@@ -276,7 +315,7 @@ mod tests {
     fn reader_rejects_missing_unsized_and_unformatted_files() {
         let directory = tempdir().expect("temp dir creation is expected to not fail");
         let missing = subscription(directory.path().join("missing.dat"));
-        assert!(MarketDataReader::open(&[missing]).is_err());
+        assert!(MarketDataReader::open(&[missing], SpeedMode::LowSpeed).is_err());
 
         let unsized_path = directory.path().join("empty.dat");
         OpenOptions::new()
@@ -285,7 +324,9 @@ mod tests {
             .write(true)
             .open(&unsized_path)
             .expect("file creation is expected to not fail");
-        assert!(MarketDataReader::open(&[subscription(unsized_path)]).is_err());
+        assert!(
+            MarketDataReader::open(&[subscription(unsized_path)], SpeedMode::LowSpeed).is_err()
+        );
 
         let unformatted_path = directory.path().join("zeros.dat");
         OpenOptions::new()
@@ -296,7 +337,7 @@ mod tests {
             .expect("file creation is expected to not fail")
             .set_len(RingSpec::for_type(MarketDataType::Bbo).file_length() as u64)
             .expect("sizing the file is expected to not fail");
-        let error = MarketDataReader::open(&[subscription(unformatted_path)])
+        let error = MarketDataReader::open(&[subscription(unformatted_path)], SpeedMode::LowSpeed)
             .err()
             .expect("a file without ring metadata is expected to be refused");
         assert!(format!("{error:#}").contains("not a valid market data ring"));

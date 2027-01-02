@@ -23,7 +23,8 @@ use layline::provider_api::{
 use layline::shared_memory::{MarketDataReader, MarketDataWriter};
 use layline::testing::{test_kline, write_secret_file};
 use layline::types::{
-    Currency, Exchange, Instrument, MarketData, MarketDataType, StrategyName, Topic, UnderlyingType,
+    Currency, Exchange, Instrument, MarketData, MarketDataType, SpeedMode, StrategyName, Topic,
+    UnderlyingType,
 };
 use market_data_provider::config::MarketDataProviderConfig;
 use market_data_provider::server::{run, serve};
@@ -146,6 +147,7 @@ fn post(
         &SubscriptionRequest {
             strategy_name: strategy_name.clone(),
             demo: false,
+            speed_mode: SpeedMode::LowSpeed,
             topics: topics.clone(),
         },
     )
@@ -212,7 +214,7 @@ fn assert_server_time_is_utc_milliseconds(server_time: &str) {
 }
 
 fn receive_all(subscriptions: &[Subscription]) -> HashSet<Topic> {
-    let market_data_reader = MarketDataReader::open(subscriptions)
+    let market_data_reader = MarketDataReader::open(subscriptions, SpeedMode::LowSpeed)
         .expect("market_data_reader open is expected to not fail");
     let mut received = HashSet::new();
     let deadline = Instant::now() + RECEIVE_TIMEOUT;
@@ -258,7 +260,7 @@ async fn subscribing_to_klines_does_not_replay_an_earlier_bar() {
     let directory = tempdir().expect("temp dir creation is expected to not fail");
     let topic = okx_bitcoin_spot_kline();
     let stale_open_time = NonZeroU64::new(1_000).expect("not zero");
-    let writer = MarketDataWriter::open(directory.path(), topic.ring_key())
+    let writer = MarketDataWriter::open(directory.path(), topic.ring_key(), SpeedMode::LowSpeed)
         .expect("writer open is expected to not fail");
     writer.publish(&MarketData::Kline(test_kline(
         topic.instrument,
@@ -277,7 +279,7 @@ async fn subscribing_to_klines_does_not_replay_an_earlier_bar() {
         .into_iter()
         .map(|(topic, path)| Subscription { topic, path })
         .collect();
-        let market_data_reader = MarketDataReader::open(&subscriptions)
+        let market_data_reader = MarketDataReader::open(&subscriptions, SpeedMode::LowSpeed)
             .expect("market_data_reader open is expected to not fail");
         let mut open_time_option = None;
         let deadline = Instant::now() + RECEIVE_TIMEOUT;
@@ -304,6 +306,7 @@ async fn kline_history_endpoint_answers_without_a_subscription() {
     let instrument = instrument(Exchange::Okx, Currency::Btc, UnderlyingType::Spot);
     let request = KlineHistoryRequest {
         demo: false,
+        speed_mode: SpeedMode::LowSpeed,
         instruments: HashSet::from([instrument]),
     };
     let mut response = ureq::post(&url(address, KLINE_HISTORY_PATH))
@@ -440,6 +443,7 @@ async fn health_info_and_validation_endpoints_respond() {
         assert_eq!("debug", info.build);
         assert_eq!(GIT_COMMIT_HASH, info.git_commit_hash);
         assert_eq!(LONG_LEASE.as_secs(), info.lease_duration_seconds);
+        assert_eq!(SpeedMode::LowSpeed, info.speed_mode);
         assert_server_time_is_utc_milliseconds(&info.server_time);
 
         for strategy_name in [" ", "a.b", "a/b", "a\\b"] {
@@ -447,6 +451,7 @@ async fn health_info_and_validation_endpoints_respond() {
                 ureq::post(&url(address, SUBSCRIBE_PATH)).send_json(SubscriptionRequest {
                     strategy_name: strategy_name.to_owned(),
                     demo: false,
+                    speed_mode: SpeedMode::LowSpeed,
                     topics: topics(),
                 });
             assert!(matches!(rejection_result, Err(Error::StatusCode(400))));
@@ -465,11 +470,45 @@ async fn demo_request_is_refused_while_provider_serves_live() {
         let request = SubscriptionRequest {
             strategy_name: StrategyName::from(FIRST_STRATEGY_NAME),
             demo: true,
+            speed_mode: SpeedMode::LowSpeed,
             topics: HashSet::from([okx_bitcoin_spot_bbo()]),
         };
         let rejection_result = ureq::post(&url(address, SUBSCRIBE_PATH)).send_json(request);
         assert!(matches!(rejection_result, Err(Error::StatusCode(400))));
         assert!(subscribed_topics(address).is_empty());
+    })
+    .await
+    .expect("strategy task is expected to not panic");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn high_speed_requests_are_refused_while_provider_runs_in_low_speed() {
+    let directory = tempdir().expect("temp dir creation is expected to not fail");
+    let address = start_provider(directory.path(), LONG_LEASE).await;
+
+    spawn_blocking(move || {
+        let subscribe_request = SubscriptionRequest {
+            strategy_name: StrategyName::from(FIRST_STRATEGY_NAME),
+            demo: false,
+            speed_mode: SpeedMode::HighSpeed,
+            topics: HashSet::from([okx_bitcoin_spot_bbo()]),
+        };
+        let subscribe_result =
+            ureq::post(&url(address, SUBSCRIBE_PATH)).send_json(subscribe_request);
+        assert!(matches!(subscribe_result, Err(Error::StatusCode(400))));
+        assert!(subscribed_topics(address).is_empty());
+
+        let kline_request = KlineHistoryRequest {
+            demo: false,
+            speed_mode: SpeedMode::HighSpeed,
+            instruments: HashSet::from([instrument(
+                Exchange::Okx,
+                Currency::Btc,
+                UnderlyingType::Spot,
+            )]),
+        };
+        let kline_result = ureq::post(&url(address, KLINE_HISTORY_PATH)).send_json(kline_request);
+        assert!(matches!(kline_result, Err(Error::StatusCode(400))));
     })
     .await
     .expect("strategy task is expected to not panic");
@@ -484,6 +523,7 @@ async fn demo_provider_accepts_demo_requests() {
         let request = SubscriptionRequest {
             strategy_name: StrategyName::from(FIRST_STRATEGY_NAME),
             demo: true,
+            speed_mode: SpeedMode::LowSpeed,
             topics: HashSet::from([okx_bitcoin_spot_bbo()]),
         };
         accepted_paths(post_request(address, SUBSCRIBE_PATH, &request));

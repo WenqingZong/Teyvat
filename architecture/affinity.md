@@ -1,23 +1,34 @@
-# CPU 亲和性与忙轮询
+# 运行模式、CPU 亲和性与忙轮询
 
-裸机上用 CPU 绑定、忙轮询和 NUMA 放置降低唤醒与调度延迟。实现集中在 `layline::affinity`，配置在各服务的 TOML 里，`affinity_validator` 在目标机器上检查组合后的布局。VPS 上不启用：宿主调度造成的长尾不是 guest 内的忙轮询能解决的，实例的 CPU 数量也可能连两个热线程各占一个物理核都做不到。
+系统通过配置文件中是否出现 `[affinity]` 表，在进程启动时静态确定运行模式（`layline::types::SpeedMode`），不支持运行中切换：
+
+- **低速模式（`low_speed`，省略 `[affinity]`）**：面向低频策略与核心紧张的云主机（如 2–4 vCPU VPS）。不绑核、不忙轮询：provider 的交易所 worker 与交易策略的 `execution` 线程在空闲时休眠于 `epoll` / `Notify`，策略主线程（`poller`）排空共享内存 ring 与 SPSC 队列后休眠 `10 ms`（`morax::poller_hot_core::LOW_SPEED_POLL_INTERVAL`），空闲 CPU 占用远低于 1%。
+- **高速模式（`high_speed`，配置 `[affinity]`）**：面向裸机低延迟交易。用 CPU 绑定、忙轮询和 NUMA 放置降低唤醒与调度延迟。VPS 上不启用：宿主调度造成的长尾不是 guest 内的忙轮询能解决的，实例的 CPU 数量也可能连独占热核都做不到。
+
+同一台机器上的 provider 和所有策略**必须处于同一种运行模式**（低速配低速、高速配高速），通过三层防线强制保证：
+1. **部署前**：`affinity_validator` 拒绝高速与低速混搭的配置组合；
+2. **HTTP 契约**：`/subscribe`、`/resubscribe`、`/unsubscribe`、`/k_line_history` 均携带 `speed_mode`，不一致直接返回 `400 Bad Request`（行为与 `demo` 校验一致：首次 `/subscribe` 失败退出，运行中 `/resubscribe` 触发 `panic!`）；
+3. **共享内存头**：每个 ring 的 `RingHeader`（Cache Line 0）写入 `speed_mode: AtomicU8`，`MarketDataReader::open` 及 `epoch` 变化时都会校验，防止热重启切换模式后策略继续读错模式的 ring。
+
+亲和性实现集中在 `layline::affinity`，配置在各服务的 TOML 里，`affinity_validator` 在目标机器上检查组合后的布局。
 
 ## 配置
 
-`market_data_provider.toml` 和每个策略的 `strategy.toml` 都可以有可选的 `[affinity]` 表。没有这张表时行为完全不变。
+`market_data_provider.toml` 和每个策略的 `strategy.toml` 都可以有可选的 `[affinity]` 表。省略这张表时进入 `low_speed` 模式；配置这张表时进入 `high_speed` 模式。
 
 ```toml
-# market_data_provider.toml
+# market_data_provider.toml（high_speed 模式）
 [affinity]
 numa_node = 0
 housekeeping = "0,5-13,28,33-41"
 
 [affinity.exchange_workers]
 Binance = [1, 4]   # two worker groups: BBO, and all other market data
+OKX = [5]          # every supported exchange must have dedicated hot CPU(s)
 ```
 
 ```toml
-# strategy.toml（交易策略；只读消费者仅配置 poller，不配置 execution）
+# strategy.toml（high_speed 模式：只读消费者必填 poller、禁止 execution；交易策略必填 poller 和 execution）
 [affinity]
 numa_node = 0
 housekeeping = "0,5-13,28,33-41"
@@ -27,8 +38,8 @@ execution = 3
 
 - `numa_node` 必填；配置里的全部 CPU（housekeeping 和热线程）必须在这个 node 上。
 - `housekeeping` 必填，语法和 `taskset` 的 CPU 列表相同（`0-3,8,10-12`），不能为空。它是本进程普通线程（tokio 线程、日志线程和 tokio 按需创建的 blocking 线程）的默认集合；配置的 worker、poller 和 execution 会在启动后再收窄到自己的 CPU。首次订阅 SBE 时由 worker 发起的 key HTTP 请求是例外，见下文。
-- provider 的 `exchange_workers` 把交易所名映射到一个逻辑 CPU，或一个 CPU 列表。出现这一项表示这些 worker 绑到各自的 CPU，并且在 worker 线程存在期间忙轮询。单个 CPU 写法和 `[1, 4]` 这样的列表都接受；列表最多 3 个 worker。router 按 `MarketDataType` 把 topic 分到互斥的 worker 组：2 个 worker 是 BBO 一组、其余行情一组；3 个 worker 再拆成 BBO、成交与盘口、价格与 K 线三组，因此每个 ring 仍只有一个写者。没有“只绑不忙”的模式；需要正常睡眠的交易所 worker 不写进 `exchange_workers`，让它留在 housekeeping 里。
-- 策略或消费者的 `poller` 是热核心 1（忙轮询共享内存行情 ring 并运行策略状态机的主线程）独占的逻辑 CPU；交易策略另可配置 `execution` 为热核心 2（运行下单连接与私有回报流并忙轮询 SPSC 命令队列的执行网关线程）独占的逻辑 CPU。只读消费者（`latency_analyzer`、`market_data_recorder`）没有执行网关线程，配置 `execution` 会在启动时被拒绝。未配置 `execution` 时，交易策略的执行线程留在 housekeeping 中并在空闲时挂起等待通知。
+- provider 的 `exchange_workers` 必填，把每个交易所名映射到一个有序的逻辑 CPU 数组（如 `[5]`、`[1, 4]`，不接受裸整数，且不允许重复 CPU）。高速模式下必须为 `layline::types::Exchange` 枚举里的**每一个**受支持交易所分配至少一个热 CPU（缺任一交易所时 `MarketDataProviderConfig::load` 报错，provider 在启动时直接退出），不留未绑核的交易所 worker。每个数组最多 3 个 worker，元素顺序对应分片序号：2 个 worker 时索引 0 为 BBO、索引 1 为其余行情；3 个 worker 时拆成 BBO、成交与盘口、价格与 K 线三组，因此每个 ring 仍只有一个写者。没有“只绑不忙”的模式。
+- 策略或消费者的 `poller` 必填，是热核心 1（忙轮询共享内存行情 ring 并运行策略状态机的主线程）独占的逻辑 CPU；交易策略在高速模式下同时**必填** `execution` 作为热核心 2（运行下单连接与私有回报流并忙轮询 SPSC 命令队列的执行网关线程）独占的逻辑 CPU。只读消费者（`latency_analyzer`、`market_data_recorder`）没有执行网关线程，配置 `execution` 会在启动时被拒绝。
 - 一个热 CPU 不能出现在 `housekeeping` 里，它的 SMT 兄弟也不能；两个热角色不能共享一个物理核；配置的 CPU 必须是该 node 上的在线 CPU，并且在该进程当前允许的 CPU 集合（`sched_getaffinity`）里（例如服务被 systemd 的 `CPUAffinity` 或 `taskset` 收窄后，把热核排除在外就会在这里拒绝启动）。校验在每次服务启动时做，失败时服务拒绝启动。
 - 同一台机器上 provider 和所有策略必须使用同一个 `numa_node`，各自的热 CPU 不能重叠，任何服务的 `housekeeping` 不能包含其它服务热 CPU 的兄弟核。这些跨进程规则单份配置校验不了，由 `affinity_validator` 检查。
 
@@ -57,7 +68,7 @@ cargo run --release --bin affinity_validator -- \
 ```
 
 - 读的是真实的服务 TOML（权限 600，和使用它们的服务一样），因此配置里的 URL、key 等也会被正常解析；`--market-data-provider` 必填，`--strategy` 至少给一个。它检查的在线 CPU 和允许 CPU 集合来自运行校验器的这个进程；服务以更窄的 cpuset 启动时，应以那个 cpuset 运行校验器，或让校验器至少和服务看到同一个集合。
-- 没有 `[affinity]` 的配置只打一条 warn、不参与校验；如果所有输入都没有 `[affinity]`，warn 后返回成功。组合校验通过后打印每个服务的 node、housekeeping 和热角色，以及 `affinity is valid on this host`。
+- 同时校验所有输入配置的 `speed_mode` 一致性与各策略角色约束（只读消费者禁止 `execution`，高速交易策略必填 `execution`）：出现高速与低速混搭时直接报错返回失败；如果所有输入都是 `low_speed`（均无 `[affinity]`），打印提示后返回成功。高速组合校验通过后打印每个服务的 node、housekeeping 和热角色，以及 `affinity is valid on this host`。
 - 校验的规则与启动时相同，外加跨进程检查。它不能发现没有传进来的进程仍可能在热核上运行；宿主机层面的隔离不在它的范围里。
 
 ## 宿主机层面
