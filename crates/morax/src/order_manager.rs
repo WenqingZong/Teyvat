@@ -13,6 +13,7 @@ use crate::order::{
     ClientOrderId, DesiredState, ExchangeReport, Order, OrderStatus, OrderType,
     PreCheckCancelRejectionReason, PreCheckPlaceRejectionReason, PreCheckRejection, RequestId,
 };
+use crate::order_rate_limit::OrderRateLimiters;
 use crate::order_request::{InflightRequestManager, RequestKind, RequestStatus};
 use crate::protocol::{
     CancelOrderCommand, ExchangeSymbol, OrderCommand, OrderUpdate, PlaceOrderCommand,
@@ -67,12 +68,14 @@ pub struct OrderEvent {
     pub kind: OrderEventKind,
 }
 
-/// Owns one strategy's in-flight orders, in-flight requests and outbound command ring on Core 1.
+/// Owns one strategy's in-flight orders, in-flight requests, order rate limiters and outbound
+/// command ring on Core 1.
 pub struct OrderManager {
     orders: HashMap<ClientOrderId, Order>,
     inflight_requests: InflightRequestManager,
     instrument_rules: InstrumentRules,
     ready_markets: HashSet<VenueMarketKey>,
+    rate_limiters: OrderRateLimiters,
     command_sender: SpscSender<OrderCommand>,
 }
 
@@ -80,7 +83,11 @@ impl Default for OrderManager {
     fn default() -> Self {
         let (command_sender, _command_receiver) =
             crate::spsc::spsc_channel(DEFAULT_COMMAND_QUEUE_CAPACITY);
-        Self::new(command_sender, InstrumentRules::new())
+        Self::new(
+            command_sender,
+            InstrumentRules::new(),
+            OrderRateLimiters::default(),
+        )
     }
 }
 
@@ -88,12 +95,14 @@ impl OrderManager {
     pub fn new(
         command_sender: SpscSender<OrderCommand>,
         instrument_rules: InstrumentRules,
+        rate_limiters: OrderRateLimiters,
     ) -> Self {
         Self {
             orders: HashMap::new(),
             inflight_requests: InflightRequestManager::default(),
             instrument_rules,
             ready_markets: HashSet::new(),
+            rate_limiters,
             command_sender,
         }
     }
@@ -134,6 +143,18 @@ impl OrderManager {
         }
         let (venue_market_key, exchange_symbol) =
             self.resolve_ready_market(order.instrument, rule)?;
+        if self.command_sender.is_full() {
+            return Err(OrderCommandError::CommandQueueFull);
+        }
+        if let Err(retry_after) = self
+            .rate_limiters
+            .try_acquire(venue_market_key, RequestKind::Place)
+        {
+            return Err(order_command_error_pre_check_place(
+                request_id,
+                PreCheckPlaceRejectionReason::RateLimitExceeds { retry_after },
+            ));
+        }
 
         let client_order_id = order.client_order_id;
         let command = OrderCommand::Place(PlaceOrderCommand {
@@ -148,9 +169,9 @@ impl OrderManager {
             post_only: order.post_only,
             reduce_only: order.reduce_only,
         });
-        if self.command_sender.try_send(command).is_err() {
-            return Err(OrderCommandError::CommandQueueFull);
-        }
+        self.command_sender
+            .try_send(command)
+            .expect("single-producer command ring had free space");
 
         self.inflight_requests
             .start(request_id, client_order_id, RequestKind::Place);
@@ -191,6 +212,20 @@ impl OrderManager {
             return Err(OrderCommandError::MissingInstrumentRule { instrument });
         };
         let (venue_market_key, exchange_symbol) = self.resolve_ready_market(instrument, rule)?;
+        if self.command_sender.is_full() {
+            return Err(OrderCommandError::CommandQueueFull);
+        }
+        if let Err(retry_after) = self
+            .rate_limiters
+            .try_acquire(venue_market_key, RequestKind::Cancel)
+        {
+            return Err(OrderCommandError::PreCheckRejection(
+                PreCheckRejection::CancelRejected {
+                    request_id,
+                    reason: PreCheckCancelRejectionReason::RateLimitExceeds { retry_after },
+                },
+            ));
+        }
 
         let command = OrderCommand::Cancel(CancelOrderCommand {
             request_id,
@@ -198,9 +233,9 @@ impl OrderManager {
             venue_market_key,
             exchange_symbol,
         });
-        if self.command_sender.try_send(command).is_err() {
-            return Err(OrderCommandError::CommandQueueFull);
-        }
+        self.command_sender
+            .try_send(command)
+            .expect("single-producer command ring had free space");
 
         self.inflight_requests
             .start(request_id, client_order_id, RequestKind::Cancel);
@@ -247,6 +282,10 @@ impl OrderManager {
         let exchange = venue_market_key.exchange;
         let underlying_type = venue_market_key.underlying_type;
         if ready {
+            assert!(
+                self.rate_limiters.contains(venue_market_key),
+                "order entry became ready for {exchange:?} {underlying_type:?} without a configured rate limiter"
+            );
             self.ready_markets.insert(venue_market_key);
             info!("order entry ready for {exchange:?} {underlying_type:?}");
         } else {
@@ -429,14 +468,48 @@ fn new_order_pre_check(
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
 
     use rust_decimal::dec;
 
     use super::*;
     use crate::order::CancelOrigin;
+    use crate::order_rate_limit::{BucketCost, MarketOrderRateLimiter};
     use crate::spsc::{SpscReceiver, spsc_channel};
+    use layline::rate_limit::{FixedWindow, RequestWeight};
     use layline::testing::test_instrument;
     use layline::types::{Currency, Exchange, Side, UnderlyingType};
+
+    const TEST_WINDOW: Duration = Duration::from_secs(10);
+
+    fn weight(value: u32) -> RequestWeight {
+        RequestWeight::new(value).expect("test weight is nonzero")
+    }
+
+    fn generous_rate_limiters(instrument: Instrument) -> OrderRateLimiters {
+        let market = VenueMarketKey::of(instrument);
+        let start = Instant::now();
+        let limiter = MarketOrderRateLimiter::new(
+            vec![FixedWindow::with_next_reset(
+                weight(1000),
+                TEST_WINDOW,
+                start + TEST_WINDOW,
+            )],
+            vec![BucketCost {
+                bucket_index: 0,
+                weight: weight(1),
+            }],
+            vec![BucketCost {
+                bucket_index: 0,
+                weight: weight(1),
+            }],
+            vec![BucketCost {
+                bucket_index: 0,
+                weight: weight(1),
+            }],
+        );
+        OrderRateLimiters::new(HashMap::from([(market, limiter)]))
+    }
 
     fn instrument() -> Instrument {
         test_instrument(
@@ -485,7 +558,8 @@ mod tests {
         let target_instrument = instrument();
         let (sender, receiver) = spsc_channel(capacity);
         let rules = InstrumentRules::from([(target_instrument, rule())]);
-        let mut manager = OrderManager::new(sender, rules);
+        let mut manager =
+            OrderManager::new(sender, rules, generous_rate_limiters(target_instrument));
         manager.on_order_entry_status(VenueMarketKey::of(target_instrument), true);
         (manager, receiver, target_instrument)
     }
@@ -494,7 +568,11 @@ mod tests {
     fn place_without_ready_market_or_rule_leaves_no_state() {
         let target_instrument = instrument();
         let (sender, mut receiver) = spsc_channel(4);
-        let mut manager = OrderManager::new(sender, InstrumentRules::new());
+        let mut manager = OrderManager::new(
+            sender,
+            InstrumentRules::new(),
+            generous_rate_limiters(target_instrument),
+        );
         assert!(!manager.is_market_ready(VenueMarketKey::of(target_instrument)));
         assert!(manager.instrument_rule(target_instrument).is_none());
 
@@ -817,5 +895,131 @@ mod tests {
         assert_eq!(OrderStatus::Canceled, canceled_event.order.status);
         assert!(manager.in_flight_orders().is_empty());
         assert_eq!(None, manager.inflight_requests.status(cancel_request_id));
+    }
+
+    #[test]
+    fn rate_limit_rejects_with_retry_after_preserves_cancel_and_never_charges_failed_prechecks() {
+        let target_instrument = instrument();
+        let market = VenueMarketKey::of(target_instrument);
+        let start = Instant::now();
+        let place_reset = start + TEST_WINDOW;
+        let cancel_reset = start + Duration::from_secs(60);
+        // Bucket 0 (ORDERS): capacity 2 (documented 3 -> 95% = 2), Place only.
+        // Bucket 1 (REQUEST_WEIGHT): capacity 1 (documented 1 -> 95% = 1), Cancel only.
+        let limiter = MarketOrderRateLimiter::new(
+            vec![
+                FixedWindow::with_next_reset(weight(3), TEST_WINDOW, place_reset),
+                FixedWindow::with_next_reset(weight(1), Duration::from_secs(60), cancel_reset),
+            ],
+            vec![BucketCost {
+                bucket_index: 0,
+                weight: weight(1),
+            }],
+            vec![BucketCost {
+                bucket_index: 0,
+                weight: weight(1),
+            }],
+            vec![BucketCost {
+                bucket_index: 1,
+                weight: weight(1),
+            }],
+        );
+        let (sender, mut receiver) = spsc_channel(2);
+        let rules = InstrumentRules::from([(target_instrument, rule())]);
+        let mut manager = OrderManager::new(
+            sender,
+            rules,
+            OrderRateLimiters::new(HashMap::from([(market, limiter)])),
+        );
+
+        // Offline market rejection must not spend quota.
+        assert!(matches!(
+            manager.place(limit_order(target_instrument, "offline")),
+            Err(OrderCommandError::NoOrderEntryConnection { .. })
+        ));
+        manager.on_order_entry_status(market, true);
+
+        // Invalid price step must not spend quota.
+        let mut invalid = limit_order(target_instrument, "invalid-tick");
+        invalid.price = dec!(100.005);
+        assert!(matches!(
+            manager.place(invalid),
+            Err(OrderCommandError::PreCheckRejection(
+                PreCheckRejection::PlaceRejected {
+                    reason: PreCheckPlaceRejectionReason::InvalidPriceStep,
+                    ..
+                }
+            ))
+        ));
+
+        // Fill the 2-slot SPSC queue (spending 2/2 Place quota).
+        manager
+            .place(limit_order(target_instrument, "order-1"))
+            .expect("first place fits");
+        manager
+            .place(limit_order(target_instrument, "order-2"))
+            .expect("second place fits");
+
+        // Full queue returns CommandQueueFull before consulting the rate limiter.
+        assert_eq!(
+            Err(OrderCommandError::CommandQueueFull),
+            manager.place(limit_order(target_instrument, "order-full"))
+        );
+        // Drain one slot so the next Place reaches the rate limiter.
+        assert!(receiver.try_recv().is_some());
+
+        // Third place hits RateLimitExceeds with exact retry_after and leaves zero residual state.
+        let place_error = manager
+            .place(limit_order(target_instrument, "order-3"))
+            .expect_err("place quota exhausted");
+        assert!(matches!(
+            place_error,
+            OrderCommandError::PreCheckRejection(PreCheckRejection::PlaceRejected {
+                reason: PreCheckPlaceRejectionReason::RateLimitExceeds { retry_after },
+                ..
+            }) if retry_after == place_reset
+        ));
+        assert!(
+            !manager
+                .in_flight_orders()
+                .contains_key(&client_id("order-3"))
+        );
+
+        // While Place is rate-limited, Cancel on an in-flight order STILL succeeds.
+        manager
+            .cancel(client_id("order-1"))
+            .expect("cancel uses its separate bucket");
+        assert!(receiver.try_recv().is_some());
+        assert!(receiver.try_recv().is_some());
+
+        // Second cancel hits Cancel's bucket and leaves order-2 untouched so it can retry later.
+        let cancel_error = manager
+            .cancel(client_id("order-2"))
+            .expect_err("cancel quota exhausted");
+        assert!(matches!(
+            cancel_error,
+            OrderCommandError::PreCheckRejection(PreCheckRejection::CancelRejected {
+                reason: PreCheckCancelRejectionReason::RateLimitExceeds { retry_after },
+                ..
+            }) if retry_after == cancel_reset
+        ));
+        assert_eq!(
+            None,
+            manager.in_flight_orders()[&client_id("order-2")].waiting_cancel
+        );
+        assert_eq!(
+            DesiredState::Live,
+            manager.in_flight_orders()[&client_id("order-2")].desired_state
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "without a configured rate limiter")]
+    fn ready_market_without_configured_rate_limiter_panics() {
+        let target_instrument = instrument();
+        let (sender, _receiver) = spsc_channel(4);
+        let mut manager =
+            OrderManager::new(sender, InstrumentRules::new(), OrderRateLimiters::default());
+        manager.on_order_entry_status(VenueMarketKey::of(target_instrument), true);
     }
 }

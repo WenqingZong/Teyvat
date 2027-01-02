@@ -88,9 +88,11 @@ CancelRejected { request_id, reason: PreCheckCancelRejectionReason }
 
 当前原因类型只有以下值：
 
-- `PreCheckPlaceRejectionReason::{RateLimitExceeds, DuplicateClientOrderId, StatusNotNew, DesiredStateNotLive, OrderIdAlreadyPresent, FilledSizeNotZero, WaitingRequestPresent, NonPositiveSize, NonPositiveLimitPrice, InvalidPriceStep, InvalidQuantityStep, BelowMinimumQuantity, BelowMinimumNotional}`
-- `PreCheckAmendRejectionReason::{RateLimitExceeds, OrderNotFound, AmendAlreadyInFlight, OrderCanceling}`
-- `PreCheckCancelRejectionReason::{RateLimitExceeds, OrderNotFound, CancelAlreadyInFlight}`
+- `PreCheckPlaceRejectionReason::{RateLimitExceeds { retry_after: Instant }, DuplicateClientOrderId, StatusNotNew, DesiredStateNotLive, OrderIdAlreadyPresent, FilledSizeNotZero, WaitingRequestPresent, NonPositiveSize, NonPositiveLimitPrice, InvalidPriceStep, InvalidQuantityStep, BelowMinimumQuantity, BelowMinimumNotional}`
+- `PreCheckAmendRejectionReason::{RateLimitExceeds { retry_after: Instant }, OrderNotFound, AmendAlreadyInFlight, OrderCanceling}`
+- `PreCheckCancelRejectionReason::{RateLimitExceeds { retry_after: Instant }, OrderNotFound, CancelAlreadyInFlight}`
+
+其中 `RateLimitExceeds { retry_after }` 携带最早可重试的绝对 `std::time::Instant`，由 `OrderManager` 在核心 1 同步预检查中拒绝时返回给策略自行决定后续动作；当前 `OrderManager` 直接返回 `OrderCommandError::PreCheckRejection`，尚未调用 `Order::on_pre_check_rejection`。
 
 `Order::on_pre_check_rejection` 只判断 `Status` 和等待指针，不检查请求表或请求阶段：
 

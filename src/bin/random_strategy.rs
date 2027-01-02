@@ -282,18 +282,52 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::mem::take;
+    use std::time::Duration;
 
     use anyhow::Result;
     use rust_decimal::dec;
 
     use super::*;
+    use layline::rate_limit::{FixedWindow, RequestWeight};
     use layline::shared_memory::PollOutcome;
     use layline::testing::{MockClock, test_bbo, test_instrument, test_trade};
     use layline::types::{Currency, InstrumentRules};
+    use morax::order_rate_limit::{BucketCost, MarketOrderRateLimiter, OrderRateLimiters};
     use morax::poller_hot_core::{MarketDataSource, TradingCore};
     use morax::position_manager::PositionManager;
     use morax::protocol::{ExecutionEvent, VenueMarketKey};
     use morax::spsc::spsc_channel;
+
+    fn test_rate_limiters(instruments: &[Instrument]) -> OrderRateLimiters {
+        let unit_weight = RequestWeight::new(1).expect("nonzero");
+        let by_market = instruments
+            .iter()
+            .map(|instrument| {
+                (
+                    VenueMarketKey::of(*instrument),
+                    MarketOrderRateLimiter::new(
+                        vec![FixedWindow::new(
+                            RequestWeight::new(100).expect("nonzero"),
+                            Duration::from_secs(10),
+                        )],
+                        vec![BucketCost {
+                            bucket_index: 0,
+                            weight: unit_weight,
+                        }],
+                        vec![BucketCost {
+                            bucket_index: 0,
+                            weight: unit_weight,
+                        }],
+                        vec![BucketCost {
+                            bucket_index: 0,
+                            weight: unit_weight,
+                        }],
+                    ),
+                )
+            })
+            .collect();
+        OrderRateLimiters::new(by_market)
+    }
 
     fn rule() -> InstrumentRule {
         InstrumentRule {
@@ -345,7 +379,8 @@ mod tests {
 
         let (command_sender, mut command_receiver) = spsc_channel(128);
         let rules = InstrumentRules::from([(spot, rule()), (perp, rule())]);
-        let mut order_manager = OrderManager::new(command_sender, rules);
+        let mut order_manager =
+            OrderManager::new(command_sender, rules, test_rate_limiters(&[spot, perp]));
         let position_manager = PositionManager::default();
         let mut strategy = RandomStrategy::default();
 
@@ -425,6 +460,7 @@ mod tests {
         let order_manager_2 = OrderManager::new(
             command_sender_2,
             InstrumentRules::from([(spot, rule()), (perp, rule())]),
+            test_rate_limiters(&[spot, perp]),
         );
         let (mut event_sender_2, event_receiver_2) = spsc_channel(16);
         let (_rules_sender_2, rules_receiver_2) = spsc_channel(4);

@@ -2,9 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
-
-use tokio::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     RateLimiter, RequestWeight, assert_weight_within_capacity, discounted_capacity, validate_window,
@@ -45,34 +43,42 @@ impl SlidingWindow {
         }
     }
 
-    /// Reserves `weight` at `now`; the tests call this with explicit instants so that no window
-    /// boundary depends on when a test ran.
-    fn acquire_at(&self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
+    /// The effective per-window capacity after applying the safety margin.
+    pub fn capacity(&self) -> RequestWeight {
+        self.capacity
+    }
+
+    /// Checks whether `weight` fits at `now` without reserving it, using exclusive access to skip
+    /// mutex locking. Returns the earliest `Instant` at which it fits when over capacity.
+    pub fn check_at(&mut self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
         assert_weight_within_capacity(weight, self.capacity);
-        let mut state = self.lock();
-        state.forget_expired(now, self.window);
-        let used = u64::from(state.used) + u64::from(weight.get());
-        if used <= u64::from(self.capacity.get()) {
-            state.used = u32::try_from(used).expect("a used capacity does not exceed the capacity");
-            state.granted.push_back((now, weight));
-            return Ok(());
-        }
-        // The requests expire in the same order they were granted, so the one that completes the
-        // weight we need is the instant the request would fit again.
-        let needed = used - u64::from(self.capacity.get());
-        let mut expiring = 0;
-        for (granted_at, granted_weight) in &state.granted {
-            expiring += u64::from(granted_weight.get());
-            if expiring >= needed {
-                return Err(*granted_at + self.window);
-            }
-        }
-        unreachable!("a request weight within the capacity leaves enough weight in the window")
+        let capacity = self.capacity;
+        let window = self.window;
+        self.state_mut().check(now, weight, capacity, window)
+    }
+
+    /// Reserves `weight` at `now` using exclusive access to skip mutex locking, or reports the
+    /// earliest `Instant` at which the same request fits.
+    pub fn try_acquire_mut_at(
+        &mut self,
+        now: Instant,
+        weight: RequestWeight,
+    ) -> Result<(), Instant> {
+        assert_weight_within_capacity(weight, self.capacity);
+        let capacity = self.capacity;
+        let window = self.window;
+        self.state_mut().acquire(now, weight, capacity, window)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
+            .expect("the rate limiter mutex is not poisoned")
+    }
+
+    fn state_mut(&mut self) -> &mut State {
+        self.state
+            .get_mut()
             .expect("the rate limiter mutex is not poisoned")
     }
 }
@@ -89,20 +95,60 @@ impl State {
             self.used -= granted_weight.get();
         }
     }
+
+    fn check(
+        &mut self,
+        now: Instant,
+        weight: RequestWeight,
+        capacity: RequestWeight,
+        window: Duration,
+    ) -> Result<(), Instant> {
+        self.forget_expired(now, window);
+        let used = u64::from(self.used) + u64::from(weight.get());
+        if used <= u64::from(capacity.get()) {
+            return Ok(());
+        }
+        // The requests expire in the same order they were granted, so the one that completes the
+        // weight we need is the instant the request would fit again.
+        let needed = used - u64::from(capacity.get());
+        let mut expiring = 0;
+        for (granted_at, granted_weight) in &self.granted {
+            expiring += u64::from(granted_weight.get());
+            if expiring >= needed {
+                return Err(*granted_at + window);
+            }
+        }
+        unreachable!("a request weight within the capacity leaves enough weight in the window")
+    }
+
+    fn acquire(
+        &mut self,
+        now: Instant,
+        weight: RequestWeight,
+        capacity: RequestWeight,
+        window: Duration,
+    ) -> Result<(), Instant> {
+        self.check(now, weight, capacity, window)?;
+        self.used = self
+            .used
+            .checked_add(weight.get())
+            .expect("a used capacity does not exceed the capacity");
+        self.granted.push_back((now, weight));
+        Ok(())
+    }
 }
 
 impl RateLimiter for SlidingWindow {
-    fn try_acquire(&self, weight: RequestWeight) -> Result<(), Instant> {
-        self.acquire_at(Instant::now(), weight)
+    fn try_acquire_at(&self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
+        assert_weight_within_capacity(weight, self.capacity);
+        self.lock().acquire(now, weight, self.capacity, self.window)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
-    use std::time::Duration;
-
-    use tokio::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -123,38 +169,63 @@ mod tests {
     fn the_whole_capacity_is_allowed_then_the_window_is_reported() {
         let start = Instant::now();
         let window = limiter();
+        assert_eq!(nonzero(ALLOWED_CAPACITY), window.capacity());
         assert!(
             window
-                .acquire_at(start, nonzero(ALLOWED_CAPACITY - 1))
+                .try_acquire_at(start, nonzero(ALLOWED_CAPACITY - 1))
                 .is_ok()
         );
-        assert!(window.acquire_at(start, nonzero(1)).is_ok());
-        assert_eq!(Err(start + MINUTE), window.acquire_at(start, nonzero(1)));
+        assert!(window.try_acquire_at(start, nonzero(1)).is_ok());
+        assert_eq!(
+            Err(start + MINUTE),
+            window.try_acquire_at(start, nonzero(1))
+        );
+    }
+
+    #[test]
+    fn check_at_does_not_consume_and_exclusive_acquire_updates_state() {
+        let start = Instant::now();
+        let mut window = limiter();
+        assert_eq!(Ok(()), window.check_at(start, nonzero(ALLOWED_CAPACITY)));
+        assert_eq!(
+            Ok(()),
+            window.try_acquire_mut_at(start, nonzero(ALLOWED_CAPACITY))
+        );
+        assert_eq!(Err(start + MINUTE), window.check_at(start, nonzero(1)));
+        assert_eq!(
+            Err(start + MINUTE),
+            window.try_acquire_mut_at(start, nonzero(1))
+        );
+        assert_eq!(Ok(()), window.check_at(start + MINUTE, nonzero(1)));
+        assert_eq!(
+            Ok(()),
+            window.try_acquire_mut_at(start + MINUTE, nonzero(ALLOWED_CAPACITY))
+        );
     }
 
     #[test]
     fn a_request_leaves_the_window_exactly_at_the_boundary() {
         let start = Instant::now();
         let window = limiter();
-        assert!(window.acquire_at(start, nonzero(1)).is_ok());
+        assert!(window.try_acquire_at(start, nonzero(1)).is_ok());
 
         let almost_expired = start + MINUTE - Duration::from_nanos(1);
         assert!(
             window
-                .acquire_at(almost_expired, nonzero(ALLOWED_CAPACITY - 1))
+                .try_acquire_at(almost_expired, nonzero(ALLOWED_CAPACITY - 1))
                 .is_ok()
         );
         assert_eq!(
             Err(start + MINUTE),
-            window.acquire_at(almost_expired, nonzero(1))
+            window.try_acquire_at(almost_expired, nonzero(1))
         );
 
         // At the boundary the first request has left the window and its weight is available.
-        assert!(window.acquire_at(start + MINUTE, nonzero(1)).is_ok());
+        assert!(window.try_acquire_at(start + MINUTE, nonzero(1)).is_ok());
         // The request granted just before the boundary is the next one to expire.
         assert_eq!(
             Err(start + MINUTE * 2 - Duration::from_nanos(1)),
-            window.acquire_at(start + MINUTE, nonzero(1))
+            window.try_acquire_at(start + MINUTE, nonzero(1))
         );
     }
 
@@ -162,23 +233,23 @@ mod tests {
     fn the_earliest_instant_frees_exactly_enough_weight() {
         let start = Instant::now();
         let window = limiter();
-        assert!(window.acquire_at(start, nonzero(50)).is_ok());
+        assert!(window.try_acquire_at(start, nonzero(50)).is_ok());
         assert!(
             window
-                .acquire_at(start + Duration::from_secs(30), nonzero(45))
+                .try_acquire_at(start + Duration::from_secs(30), nonzero(45))
                 .is_ok()
         );
         // Only the first request leaves the window at the minute.
         assert_eq!(
             Err(start + MINUTE),
-            window.acquire_at(start + Duration::from_secs(31), nonzero(1))
+            window.try_acquire_at(start + Duration::from_secs(31), nonzero(1))
         );
 
-        assert!(window.acquire_at(start + MINUTE, nonzero(50)).is_ok());
+        assert!(window.try_acquire_at(start + MINUTE, nonzero(50)).is_ok());
         // The request granted at thirty seconds is the next one to expire.
         assert_eq!(
             Err(start + Duration::from_secs(90)),
-            window.acquire_at(start + MINUTE, nonzero(1))
+            window.try_acquire_at(start + MINUTE, nonzero(1))
         );
     }
 
@@ -186,30 +257,33 @@ mod tests {
     fn a_long_idle_forgets_every_expired_request() {
         let start = Instant::now();
         let window = limiter();
-        assert!(window.acquire_at(start, nonzero(50)).is_ok());
+        assert!(window.try_acquire_at(start, nonzero(50)).is_ok());
         assert!(
             window
-                .acquire_at(start + Duration::from_secs(30), nonzero(45))
+                .try_acquire_at(start + Duration::from_secs(30), nonzero(45))
                 .is_ok()
         );
 
         let late = start + Duration::from_secs(100);
         assert!(
             window
-                .acquire_at(late, nonzero(ALLOWED_CAPACITY - 1))
+                .try_acquire_at(late, nonzero(ALLOWED_CAPACITY - 1))
                 .is_ok()
         );
-        assert!(window.acquire_at(late, nonzero(1)).is_ok());
-        assert_eq!(Err(late + MINUTE), window.acquire_at(late, nonzero(1)));
+        assert!(window.try_acquire_at(late, nonzero(1)).is_ok());
+        assert_eq!(Err(late + MINUTE), window.try_acquire_at(late, nonzero(1)));
     }
 
     #[test]
     fn a_request_equal_to_capacity_is_allowed_including_capacity_one() {
         let start = Instant::now();
         let window = SlidingWindow::new(nonzero(1), MINUTE);
-        assert!(window.acquire_at(start, nonzero(1)).is_ok());
-        assert_eq!(Err(start + MINUTE), window.acquire_at(start, nonzero(1)));
-        assert!(window.acquire_at(start + MINUTE, nonzero(1)).is_ok());
+        assert!(window.try_acquire_at(start, nonzero(1)).is_ok());
+        assert_eq!(
+            Err(start + MINUTE),
+            window.try_acquire_at(start, nonzero(1))
+        );
+        assert!(window.try_acquire_at(start + MINUTE, nonzero(1)).is_ok());
     }
 
     #[test]
@@ -217,7 +291,7 @@ mod tests {
     fn a_request_exceeding_the_window_capacity_is_a_bug() {
         let start = Instant::now();
         let window = limiter();
-        let _ = window.acquire_at(start, nonzero(ALLOWED_CAPACITY + 1));
+        let _ = window.try_acquire_at(start, nonzero(ALLOWED_CAPACITY + 1));
     }
 
     #[test]

@@ -16,7 +16,9 @@ use tracing::{error, info};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::config::StrategyConfig;
-use crate::exchanges::{ExecutionWorkerInit, connected_apis_for, spawn_execution_worker};
+use crate::exchanges::{
+    ExecutionWorkerInit, connected_apis_for, order_rate_limiters, spawn_execution_worker,
+};
 use crate::market_data_provider_client::ProviderSession;
 use crate::order_manager::OrderManager;
 use crate::poller_hot_core::{ConsumerCore, TradingCore};
@@ -220,6 +222,7 @@ pub fn run_trading(
     let (event_sender, event_receiver) = spsc_channel(EXECUTION_EVENT_RING_CAPACITY);
 
     let markets = configured_markets(&config.topics);
+    let rate_limiters = order_rate_limiters(&markets);
     let mut execution_worker = spawn_execution_worker(ExecutionWorkerInit {
         venue_market_keys: markets,
         demo: config.demo,
@@ -231,7 +234,7 @@ pub fn run_trading(
         event_sender,
     })?;
 
-    let order_manager = OrderManager::new(command_sender, initial_instrument_rules);
+    let order_manager = OrderManager::new(command_sender, initial_instrument_rules, rate_limiters);
     let position_manager = PositionManager::new();
     let mut core = TradingCore::new(
         order_manager,

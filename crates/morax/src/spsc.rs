@@ -76,6 +76,12 @@ impl<T> SpscSender<T> {
         self.producer.buffer().capacity()
     }
 
+    /// Returns `true` when the ring has no free slots. Because this is a single-producer ring,
+    /// `false` guarantees the next [`Self::try_send`] will succeed.
+    pub fn is_full(&self) -> bool {
+        self.producer.is_full()
+    }
+
     /// Enqueues `value` without blocking or allocating.
     pub fn try_send(&mut self, value: T) -> Result<(), FullError<T>> {
         self.producer
@@ -130,12 +136,15 @@ mod tests {
         assert_eq!(4, sender.capacity());
         assert_eq!(None, receiver.try_recv());
 
+        assert!(!sender.is_full());
         for item in 0..4 {
             assert_eq!(Ok(()), sender.try_send(item));
         }
+        assert!(sender.is_full());
         assert_eq!(Err(FullError(99)), sender.try_send(99));
 
         assert_eq!(Some(0), receiver.try_recv());
+        assert!(!sender.is_full());
         assert_eq!(Some(1), receiver.try_recv());
         assert_eq!(Ok(()), sender.try_send(4));
         assert_eq!(Ok(()), sender.try_send(5));

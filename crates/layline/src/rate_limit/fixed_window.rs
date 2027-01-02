@@ -1,9 +1,7 @@
 //! A limiter whose allowance resets on fixed absolute boundaries.
 
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
-
-use tokio::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     RateLimiter, RequestWeight, assert_weight_within_capacity, discounted_capacity, validate_window,
@@ -45,11 +43,18 @@ impl FixedWindow {
     pub fn new(capacity: RequestWeight, window: Duration) -> Self {
         validate_window(window);
         let until_next = offset_to_next_boundary(since_unix_epoch(), window);
-        Self::with_next_reset(capacity, window, Instant::now() + until_next)
+        Self::new_with_next_reset(capacity, window, Instant::now() + until_next)
     }
 
-    /// Builds a limiter whose current window ends at `next_reset`. `window` must be valid.
-    fn with_next_reset(capacity: RequestWeight, window: Duration, next_reset: Instant) -> Self {
+    /// Builds a limiter whose current window ends at `next_reset`, for deterministic tests that
+    /// must not depend on the wall clock.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_next_reset(capacity: RequestWeight, window: Duration, next_reset: Instant) -> Self {
+        validate_window(window);
+        Self::new_with_next_reset(capacity, window, next_reset)
+    }
+
+    fn new_with_next_reset(capacity: RequestWeight, window: Duration, next_reset: Instant) -> Self {
         Self {
             capacity: discounted_capacity(capacity),
             window,
@@ -60,22 +65,31 @@ impl FixedWindow {
         }
     }
 
-    /// Reserves `weight` at `now`; the tests call this with explicit instants so that no window
-    /// boundary depends on when a test ran.
-    fn acquire_at(&self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
+    /// The effective per-window capacity after applying the safety margin.
+    pub fn capacity(&self) -> RequestWeight {
+        self.capacity
+    }
+
+    /// Checks whether `weight` fits at `now` without reserving it, using exclusive access to skip
+    /// mutex locking. Returns the earliest `Instant` at which it fits when over capacity.
+    pub fn check_at(&mut self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
         assert_weight_within_capacity(weight, self.capacity);
-        let mut state = self.lock();
-        if now >= state.next_reset {
-            state.next_reset = next_boundary(now, state.next_reset, self.window);
-            state.used = 0;
-        }
-        let used = u64::from(state.used) + u64::from(weight.get());
-        if used <= u64::from(self.capacity.get()) {
-            state.used = u32::try_from(used).expect("a used capacity does not exceed the capacity");
-            Ok(())
-        } else {
-            Err(state.next_reset)
-        }
+        let capacity = self.capacity;
+        let window = self.window;
+        self.state_mut().check(now, weight, capacity, window)
+    }
+
+    /// Reserves `weight` at `now` using exclusive access to skip mutex locking, or reports the
+    /// earliest `Instant` at which the same request fits.
+    pub fn try_acquire_mut_at(
+        &mut self,
+        now: Instant,
+        weight: RequestWeight,
+    ) -> Result<(), Instant> {
+        assert_weight_within_capacity(weight, self.capacity);
+        let capacity = self.capacity;
+        let window = self.window;
+        self.state_mut().acquire(now, weight, capacity, window)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -83,11 +97,58 @@ impl FixedWindow {
             .lock()
             .expect("the rate limiter mutex is not poisoned")
     }
+
+    fn state_mut(&mut self) -> &mut State {
+        self.state
+            .get_mut()
+            .expect("the rate limiter mutex is not poisoned")
+    }
+}
+
+impl State {
+    fn reset_if_expired(&mut self, now: Instant, window: Duration) {
+        if now >= self.next_reset {
+            self.next_reset = next_boundary(now, self.next_reset, window);
+            self.used = 0;
+        }
+    }
+
+    fn check(
+        &mut self,
+        now: Instant,
+        weight: RequestWeight,
+        capacity: RequestWeight,
+        window: Duration,
+    ) -> Result<(), Instant> {
+        self.reset_if_expired(now, window);
+        let used = u64::from(self.used) + u64::from(weight.get());
+        if used <= u64::from(capacity.get()) {
+            Ok(())
+        } else {
+            Err(self.next_reset)
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        now: Instant,
+        weight: RequestWeight,
+        capacity: RequestWeight,
+        window: Duration,
+    ) -> Result<(), Instant> {
+        self.check(now, weight, capacity, window)?;
+        self.used = self
+            .used
+            .checked_add(weight.get())
+            .expect("a used capacity does not exceed the capacity");
+        Ok(())
+    }
 }
 
 impl RateLimiter for FixedWindow {
-    fn try_acquire(&self, weight: RequestWeight) -> Result<(), Instant> {
-        self.acquire_at(Instant::now(), weight)
+    fn try_acquire_at(&self, now: Instant, weight: RequestWeight) -> Result<(), Instant> {
+        assert_weight_within_capacity(weight, self.capacity);
+        self.lock().acquire(now, weight, self.capacity, self.window)
     }
 }
 
@@ -110,9 +171,7 @@ fn next_boundary(now: Instant, next_reset: Instant, window: Duration) -> Instant
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
-    use std::time::Duration;
-
-    use tokio::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -134,23 +193,48 @@ mod tests {
     fn the_reset_instant_starts_a_fresh_window() {
         let start = Instant::now();
         let window = limiter(start);
+        assert_eq!(nonzero(ALLOWED_CAPACITY), window.capacity());
         assert!(
             window
-                .acquire_at(start, nonzero(ALLOWED_CAPACITY - 1))
+                .try_acquire_at(start, nonzero(ALLOWED_CAPACITY - 1))
                 .is_ok()
         );
-        assert!(window.acquire_at(start, nonzero(1)).is_ok());
-        assert_eq!(Err(start + MINUTE), window.acquire_at(start, nonzero(1)));
+        assert!(window.try_acquire_at(start, nonzero(1)).is_ok());
+        assert_eq!(
+            Err(start + MINUTE),
+            window.try_acquire_at(start, nonzero(1))
+        );
 
         assert!(
             window
-                .acquire_at(start + MINUTE, nonzero(ALLOWED_CAPACITY - 1))
+                .try_acquire_at(start + MINUTE, nonzero(ALLOWED_CAPACITY - 1))
                 .is_ok()
         );
-        assert!(window.acquire_at(start + MINUTE, nonzero(1)).is_ok());
+        assert!(window.try_acquire_at(start + MINUTE, nonzero(1)).is_ok());
         assert_eq!(
             Err(start + MINUTE * 2),
-            window.acquire_at(start + MINUTE, nonzero(1))
+            window.try_acquire_at(start + MINUTE, nonzero(1))
+        );
+    }
+
+    #[test]
+    fn check_at_does_not_consume_and_exclusive_acquire_updates_state() {
+        let start = Instant::now();
+        let mut window = limiter(start);
+        assert_eq!(Ok(()), window.check_at(start, nonzero(ALLOWED_CAPACITY)));
+        assert_eq!(
+            Ok(()),
+            window.try_acquire_mut_at(start, nonzero(ALLOWED_CAPACITY))
+        );
+        assert_eq!(Err(start + MINUTE), window.check_at(start, nonzero(1)));
+        assert_eq!(
+            Err(start + MINUTE),
+            window.try_acquire_mut_at(start, nonzero(1))
+        );
+        assert_eq!(Ok(()), window.check_at(start + MINUTE, nonzero(1)));
+        assert_eq!(
+            Ok(()),
+            window.try_acquire_mut_at(start + MINUTE, nonzero(ALLOWED_CAPACITY))
         );
     }
 
@@ -160,7 +244,7 @@ mod tests {
         let window = limiter(start);
         assert!(
             window
-                .acquire_at(start, nonzero(ALLOWED_CAPACITY - 1))
+                .try_acquire_at(start, nonzero(ALLOWED_CAPACITY - 1))
                 .is_ok()
         );
 
@@ -169,13 +253,13 @@ mod tests {
         let late = start + Duration::from_secs(200);
         assert!(
             window
-                .acquire_at(late, nonzero(ALLOWED_CAPACITY - 1))
+                .try_acquire_at(late, nonzero(ALLOWED_CAPACITY - 1))
                 .is_ok()
         );
-        assert!(window.acquire_at(late, nonzero(1)).is_ok());
+        assert!(window.try_acquire_at(late, nonzero(1)).is_ok());
         assert_eq!(
             Err(start + Duration::from_secs(240)),
-            window.acquire_at(late, nonzero(1))
+            window.try_acquire_at(late, nonzero(1))
         );
     }
 
@@ -212,9 +296,12 @@ mod tests {
     fn a_request_equal_to_capacity_is_allowed_including_capacity_one() {
         let start = Instant::now();
         let window = FixedWindow::with_next_reset(nonzero(1), MINUTE, start + MINUTE);
-        assert!(window.acquire_at(start, nonzero(1)).is_ok());
-        assert_eq!(Err(start + MINUTE), window.acquire_at(start, nonzero(1)));
-        assert!(window.acquire_at(start + MINUTE, nonzero(1)).is_ok());
+        assert!(window.try_acquire_at(start, nonzero(1)).is_ok());
+        assert_eq!(
+            Err(start + MINUTE),
+            window.try_acquire_at(start, nonzero(1))
+        );
+        assert!(window.try_acquire_at(start + MINUTE, nonzero(1)).is_ok());
     }
 
     #[test]
@@ -222,7 +309,7 @@ mod tests {
     fn a_request_exceeding_the_window_capacity_is_a_bug() {
         let start = Instant::now();
         let window = limiter(start);
-        let _ = window.acquire_at(start, nonzero(ALLOWED_CAPACITY + 1));
+        let _ = window.try_acquire_at(start, nonzero(ALLOWED_CAPACITY + 1));
     }
 
     #[test]
