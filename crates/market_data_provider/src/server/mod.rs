@@ -57,6 +57,7 @@ pub async fn serve(
     lease_duration: Duration,
 ) -> Result<()> {
     let rest = RestClient::new(rest_budgets());
+    let speed_mode = config.speed_mode();
     let worker_cpus = config
         .affinity
         .as_ref()
@@ -70,10 +71,16 @@ pub async fn serve(
     };
     create_dir_all(&root_directory)
         .with_context(|| format!("failed to create {}", root_directory.display()))?;
-    let router = ExchangeRouter::new(&root_directory, config.demo, context, worker_cpus);
+    let router = ExchangeRouter::new(
+        &root_directory,
+        config.demo,
+        speed_mode,
+        context,
+        worker_cpus,
+    );
     let coordinator = Arc::new(Mutex::new(Coordinator::new(router, lease_duration)));
     select! {
-        serve_result = http::serve(listener, coordinator.clone(), config.demo, rest) => serve_result,
+        serve_result = http::serve(listener, coordinator.clone(), config.demo, speed_mode, rest) => serve_result,
         () = expire_leases_periodically(coordinator) => Ok(()),
     }
 }

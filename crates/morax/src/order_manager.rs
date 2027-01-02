@@ -29,10 +29,6 @@ const DEFAULT_COMMAND_QUEUE_CAPACITY: usize = 64;
 pub enum OrderCommandError {
     #[error("no order entry connection is ready for {instrument}")]
     NoOrderEntryConnection { instrument: Instrument },
-    // AI TODO: 我感觉, 这里的OrderNotFound其实是PreCheckRejection的一种类型, 而不应该是OrderCommandError层次的一个变体
-    // OrderCommandError, 是一些一些系统层面, 或者说实现层面的检查, PreCheckRejection是数学模型层面的检查.
-    #[error("order {client_order_id} is not known")]
-    OrderNotFound { client_order_id: ClientOrderId },
     #[error("no instrument rule is available for {instrument}")]
     MissingInstrumentRule { instrument: Instrument },
     #[error("exchange symbol {symbol:?} for {instrument} exceeds fixed buffer bounds")]
@@ -170,15 +166,19 @@ impl OrderManager {
         &mut self,
         client_order_id: ClientOrderId,
     ) -> Result<RequestId, OrderCommandError> {
+        let request_id = get_current_timestamp_nanoseconds();
         let Some((instrument, waiting_cancel)) = self
             .orders
             .get(&client_order_id)
             .map(|order| (order.instrument, order.waiting_cancel.is_some()))
         else {
-            // AI TODO: 如前所述, 我感觉这里应该会PreCheckRejection, 把OrderNotFound从OrderCommandError里删掉.
-            return Err(OrderCommandError::OrderNotFound { client_order_id });
+            return Err(OrderCommandError::PreCheckRejection(
+                PreCheckRejection::CancelRejected {
+                    request_id,
+                    reason: PreCheckCancelRejectionReason::OrderNotFound,
+                },
+            ));
         };
-        let request_id = get_current_timestamp_nanoseconds();
         if waiting_cancel {
             return Err(OrderCommandError::PreCheckRejection(
                 PreCheckRejection::CancelRejected {
@@ -514,7 +514,12 @@ mod tests {
 
         assert!(matches!(
             manager.cancel(client_id("missing")),
-            Err(OrderCommandError::OrderNotFound { .. })
+            Err(OrderCommandError::PreCheckRejection(
+                PreCheckRejection::CancelRejected {
+                    reason: PreCheckCancelRejectionReason::OrderNotFound,
+                    ..
+                }
+            ))
         ));
         assert_eq!(
             Err(OrderCommandError::AmendNotImplemented),

@@ -11,10 +11,10 @@
 - `crates/morax/src/order_manager.rs`：运行在热核心 1 的纯内存 `OrderManager`。不碰任何网络 I/O 或 Tokio 原语；在核心 1 同步执行字段预检查与 `InstrumentRule`（价格步长、数量步长、最小数量、最小名义金额）校验，维护在途订单表与 `InflightRequestManager`，向核心 2 的 SPSC 队列写入 `OrderCommand`，并处理核心 2 回传的事件（含 `CommandNotSent` 的无损本地回滚与终态订单自动清理）。
 - `crates/morax/src/position_manager.rs`：运行在热核心 1 的 `PositionManager`，保存各品种最新永续持仓与现货余额。
 - `crates/morax/src/strategy_trait.rs`：只读消费者的 `MarketDataConsumer` trait（`on_start`、`on_market_data`、`on_idle`），以及交易策略的 `ExecutionContext` 和 `Strategy` trait（`on_start`、`on_market_data`、`on_order_event`、`on_position_update`、`on_idle`）。
-- `crates/morax/src/poller_hot_core.rs`：热核心 1 的 Sans-I/O 状态驱动内核 `ConsumerCore` 与 `TradingCore`。依赖抽象的 `MarketDataSource` 和 `Clock`，稳态零系统调用，可在纯内存单测中按单步 `poll_once` 或 `run_until` 确定性验证全部时序。
+- `crates/morax/src/poller_hot_core.rs`：Core 1 的 Sans-I/O 状态驱动内核 `ConsumerCore` 与 `TradingCore`。依赖抽象的 `MarketDataSource` 和 `Clock`，可在纯内存单测中按单步 `poll_once` 或 `run_until` 确定性验证全部时序。`high_speed` 模式稳态零系统调用全速自旋；`low_speed` 模式在排空全部 ring 和 SPSC 队列后休眠 `LOW_SPEED_POLL_INTERVAL`（10 ms），且每次排空后都触发 `on_idle`、每轮都检查退出标志。
 - `crates/morax/src/exchanges/`：热核心 2 的执行网关（`mod.rs` 的 `spawn_execution_worker`/`run_execution_worker`）及各交易所实现。`binance/` 下基于 `layline::websocket::WebSocketConnection` 统一实现下单会话（`order_entry.rs`）、无 `BTreeMap` / 无 JSON AST 的固定字母序签名编码器（`signing.rs`，严格先发包、后记脱敏日志）、`listenKey` 管理（`listen_key.rs`）和按实际订阅的 `UnderlyingType` 精确启动的私有流（`user_data.rs`）；`okx/mod.rs` 目前是占位实现。
 - `crates/morax/src/launch.rs`：薄层进程装配与生命周期管理。包含全局 panic hook 日志刷盘守卫 `install_panic_hook`、`StrategyNonHotPathRuntime`、`run_consumer` 与 `run_trading`。
-- `crates/morax/src/server.rs`：本地回环控制 API（`GET /info` 和 `GET /connected_apis`）。只读消费者的 `/connected_apis` 返回空表；交易策略按配置的交易所返回实际使用的端点。
+- `crates/morax/src/server.rs`：本地回环控制 API（`GET /info` 含 `speed_mode`，以及 `GET /connected_apis`）。只读消费者的 `/connected_apis` 返回空表；交易策略按配置的交易所返回实际使用的端点。
 
 ## 三层线程模型与启动流程
 
@@ -24,18 +24,18 @@
 
 `latency_analyzer` 和 `market_data_recorder` 使用 `run_consumer`：
 
-- 启动时通过 `StrategyConfig::validate_for_read_only_consumer` 强制校验配置中**不含** `[gnosis_client]` 且**不含** `affinity.execution`，确保只读工具绝不持有交易密钥、不启动热核心 2、不打开任何交易所私有连接。
-- 在 `non-hot-path` runtime 上启动控制 API、完成 `ProviderSession::subscribe` 与后台 `/resubscribe`，打开 `MarketDataReader`。
-- 若配置了 `affinity.poller`，将主线程绑到该物理核，随后由 `ConsumerCore` 驱动 `on_start`、忙轮询共享内存行情（`on_market_data`）以及分频触发 `on_idle`（确保无行情到达时延迟窗口仍能按时关闭、历史 K 线拉取在启动时立即发起）。
+- 启动时通过 `StrategyConfig::validate_for_read_only_consumer` 强制校验配置中**不含** `[gnosis_client]` 且**不含** `affinity.execution`，确保只读工具绝不持有交易密钥、不启动 Core 2、不打开任何交易所私有连接。
+- 在 `non-hot-path` runtime 上启动控制 API、完成 `ProviderSession::subscribe`（携带 `speed_mode` 校验）与后台 `/resubscribe`，以当前 `speed_mode` 打开 `MarketDataReader`。
+- `high_speed` 模式（配置了 `[affinity]`，其中 `poller` 必填）将主线程绑到 `poller` 物理核并全速忙轮询；`low_speed` 模式（省略 `[affinity]`）不绑核，排空 ring 后每 10 ms 休眠一次。
 
-### 2. 双热核交易策略（`launch::run_trading`）
+### 2. 交易策略（`launch::run_trading`）
 
-交易策略使用 `run_trading`（要求配置 `[gnosis_client]`）：
+交易策略使用 `run_trading`，通过 `StrategyConfig::validate_for_trading` 强制校验配置含 `[gnosis_client]`，且在 `high_speed` 模式下同时必填 `affinity.poller` 与 `affinity.execution`：
 
-- **热核心 1（调用主线程，`poller`）**：不运行 Tokio runtime，稳态零系统调用。持有 `Strategy`（`&mut self` 保存策略私有状态，如盘口缓存或信号）、`OrderManager` 和 `PositionManager`。每轮 `TradingCore::poll_once` 先非阻塞检查规则变更 SPSC 队列（后台仅在 `InstrumentRules` 实际变化时推送），再批量排空核心 2 发回的 `ExecutionEvent` SPSC 队列——**框架先同步 `OrderManager` 和 `PositionManager` 本地状态，再触发策略的 `on_order_event` / `on_position_update` 通知回调**——随后轮询 `MarketDataReader` 触发 `on_market_data`，最后按分频步进触发 `on_idle` 与退出标志检查。
-- **热核心 2（`execution` 线程）**：运行独立的 `current_thread` Tokio runtime，按配置 `topics` 中实际出现的 `(Exchange, UnderlyingType)` 启动 Binance 的 `OrderEntry` 下单连接和 `UserDataStream` 私有流；OKX 目前只启动占位流（只跑永续时绝不连接现货私有流，反之亦然；启动期失败均按指数退避自动重试）。Binance 的交易 key 获取和 `listenKey` 创建/续期也在这个线程上执行。
-  - 裸机配置了 `affinity.execution` 时：线程绑核并开启 `event_interval = 1` 常驻忙轮询 SPSC 命令队列与 socket I/O，消除跨核休眠唤醒延迟；
-  - VPS 或单测未配置 `affinity.execution` 时：空闲时挂起在 `Notify` 门铃上，核心 1 入队时按需原子唤醒，不空转烧核。
+- **Core 1（调用主线程，`poller`）**：不运行 Tokio runtime，持有 `Strategy`（`&mut self` 保存策略私有状态，如盘口缓存或信号）、`OrderManager` 和 `PositionManager`。每轮先非阻塞检查规则变更 SPSC 队列（后台仅在 `InstrumentRules` 实际变化时推送），再批量排空 Core 2 发回的 `ExecutionEvent` SPSC 队列——**框架先同步 `OrderManager` 和 `PositionManager` 本地状态，再触发策略的 `on_order_event` / `on_position_update` 通知回调**——随后轮询 `MarketDataReader` 触发 `on_market_data`。`high_speed` 模式下绑核零系统调用忙轮询并按分频触发 `on_idle`；`low_speed` 模式下不绑核，排空所有队列和 ring 后触发 `on_idle` 并休眠 10 ms。
+- **Core 2（`execution` 线程）**：运行独立的 `current_thread` Tokio runtime，按配置 `topics` 中实际出现的 `(Exchange, UnderlyingType)` 启动 Binance 的 `OrderEntry` 下单连接和 `UserDataStream` 私有流；OKX 目前只启动占位流（只跑永续时绝不连接现货私有流，反之亦然；启动期失败均按指数退避自动重试）。Binance 的交易 key 获取和 `listenKey` 创建/续期也在这个线程上执行。
+  - `high_speed` 模式：线程绑到必填的 `affinity.execution` 并开启 `event_interval = 1` 常驻忙轮询 SPSC 命令队列与 socket I/O，消除跨核休眠唤醒延迟；
+  - `low_speed` 模式：不绑核，空闲时挂起在 `Notify` 门铃和 `epoll` 上，Core 1 入队时按需原子唤醒，与 Core 1 共享宿主机可用 vCPU、不空转烧核。
 - **慢速控制面（`non-hot-path` housekeeping runtime）**：承担 WebSocket 主机名解析（经 `TungsteniteClient::with_background_runtime` 卸载）、行情 `/subscribe` 与 `/resubscribe`、本地 HTTP 控制 API、进程监控及 Celestia 上报，绝不阻塞热核心 1 或热核心 2 上的其他活跃连接。
 
 ## 双核下单与断连语义

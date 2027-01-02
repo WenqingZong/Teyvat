@@ -10,31 +10,41 @@ use super::{BinanceConnector, ConnectorContext, OkxConnector};
 use crate::config::MAX_WORKERS_PER_EXCHANGE;
 use crate::utils::RealClock;
 use layline::affinity::CoreId;
-use layline::types::{Exchange, MarketDataType, StrategyName, Topic};
+use layline::types::{Exchange, MarketDataType, SpeedMode, StrategyName, Topic};
 use layline::websocket::TungsteniteClient;
+
+/// Zero-based worker shard index within one exchange (`0` = BBO, `1` = trades/order books,
+/// `2` = prices/klines when sharded across three workers).
+type WorkerShardIndex = usize;
 
 /// Routes each topic to the worker shard of its exchange and market data type. A worker starts with
 /// its first topic and stops with its last.
 pub(crate) struct ExchangeRouter {
     root_directory: PathBuf,
     demo: bool,
+    speed_mode: SpeedMode,
     context: ConnectorContext,
-    /// Exchange -> one CPU per worker shard; an exchange without an entry has one unpinned worker.
+    /// Exchange -> ordered CPUs indexed by [`WorkerShardIndex`]; populated for every supported
+    /// exchange in `high_speed` mode (duplicates already rejected at config parse time) and empty
+    /// in `low_speed` mode.
     worker_cpus: BTreeMap<Exchange, Vec<CoreId>>,
-    workers: HashMap<(Exchange, usize), WorkerHandle>,
+    workers: HashMap<(Exchange, WorkerShardIndex), WorkerHandle>,
 }
 
 impl ExchangeRouter {
-    /// `demo` selects the venues' demo-trading data for every worker this router starts.
+    /// `demo` selects the venues' demo-trading data and `speed_mode` determines whether workers
+    /// run pinned and busy-polled or event-driven.
     pub(crate) fn new(
         root_directory: &Path,
         demo: bool,
+        speed_mode: SpeedMode,
         context: ConnectorContext,
         worker_cpus: BTreeMap<Exchange, Vec<CoreId>>,
     ) -> Self {
         Self {
             root_directory: root_directory.to_owned(),
             demo,
+            speed_mode,
             context,
             worker_cpus,
             workers: HashMap::new(),
@@ -98,7 +108,7 @@ impl ExchangeRouter {
     pub(crate) fn ensure_worker(
         &mut self,
         exchange: Exchange,
-        shard_index: usize,
+        shard_index: WorkerShardIndex,
     ) -> Result<&WorkerHandle, String> {
         let key = (exchange, shard_index);
         let running = self
@@ -120,6 +130,7 @@ impl ExchangeRouter {
                 exchange,
                 &self.root_directory,
                 self.demo,
+                self.speed_mode,
                 &self.context,
                 pinned_cpu,
                 worker_label,
@@ -154,7 +165,7 @@ fn group_by_shard(topics: &HashSet<Topic>, shard_count: usize) -> Vec<HashSet<To
     groups
 }
 
-fn worker_shard(market_data_type: MarketDataType, shard_count: usize) -> usize {
+fn worker_shard(market_data_type: MarketDataType, shard_count: usize) -> WorkerShardIndex {
     match shard_count {
         2 => usize::from(market_data_type != MarketDataType::Bbo),
         3 => match market_data_type {
@@ -171,6 +182,7 @@ fn spawn_exchange_worker(
     exchange: Exchange,
     root_directory: &Path,
     demo: bool,
+    speed_mode: SpeedMode,
     context: &ConnectorContext,
     pinned_cpu: Option<CoreId>,
     worker_label: String,
@@ -178,23 +190,31 @@ fn spawn_exchange_worker(
     match exchange {
         Exchange::Binance => {
             let context = context.clone();
-            spawn_worker(root_directory, demo, pinned_cpu, worker_label, move || {
-                let background_runtime = context.background_runtime.clone();
-                let ws_runtime = context.background_runtime;
-                BinanceConnector::new(
-                    demo,
-                    move |_| TungsteniteClient::with_background_runtime(ws_runtime.clone()),
-                    context.gnosis_client,
-                    context.notifier,
-                    RealClock,
-                    HttpDepthSnapshots::new(demo, context.rest_client),
-                    background_runtime,
-                )
-            })
+            spawn_worker(
+                root_directory,
+                demo,
+                speed_mode,
+                pinned_cpu,
+                worker_label,
+                move || {
+                    let background_runtime = context.background_runtime.clone();
+                    let ws_runtime = context.background_runtime;
+                    BinanceConnector::new(
+                        demo,
+                        move |_| TungsteniteClient::with_background_runtime(ws_runtime.clone()),
+                        context.gnosis_client,
+                        context.notifier,
+                        RealClock,
+                        HttpDepthSnapshots::new(demo, context.rest_client),
+                        background_runtime,
+                    )
+                },
+            )
         }
         Exchange::Okx => spawn_worker(
             root_directory,
             demo,
+            speed_mode,
             pinned_cpu,
             worker_label,
             OkxConnector::new,
@@ -314,6 +334,7 @@ mod tests {
         let mut router = ExchangeRouter::new(
             directory.path(),
             false,
+            SpeedMode::LowSpeed,
             test_connector_context(),
             BTreeMap::new(),
         );
@@ -346,6 +367,7 @@ mod tests {
         let mut router = ExchangeRouter::new(
             directory.path(),
             false,
+            SpeedMode::LowSpeed,
             test_connector_context(),
             BTreeMap::new(),
         );
@@ -394,6 +416,7 @@ mod tests {
         let mut router = ExchangeRouter::new(
             directory.path(),
             false,
+            SpeedMode::LowSpeed,
             test_connector_context(),
             BTreeMap::new(),
         );

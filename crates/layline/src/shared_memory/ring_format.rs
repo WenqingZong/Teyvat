@@ -1,15 +1,52 @@
 //! Layout and UB-free word codec of one global SPMC fixed-slot Seqlock ring file.
 //!
 //! ```text
-//! offset 0                64                       128                      128 + slot_count * slot_stride
-//!        +----------------+------------------------+-------------------------------------------------------+
-//!        | RingHeader CL0 | RingHeader CL1         | Slot 0 | Slot 1 | ... | Slot (slot_count - 1)         |
-//!        | magic (8B)     | published_seq(AtomicU64)|  each slot: [version: AtomicU64 | payload words...]  |
-//!        | fingerprint(8B)| padding (56B)          |  cache-line aligned (128B / 256B / 512B)             |
-//!        | epoch(Atomic64)|                        |                                                       |
-//!        | stride/count   |                        |                                                       |
-//!        | type + pad     |                        |                                                       |
-//!        +----------------+------------------------+-------------------------------------------------------+
+//! File layout (total length = 128 + 8 MiB):
+//!
+//! offset 0                64                   128                                    128 + 8 MiB
+//!        +----------------+--------------------+--------------------------------------+
+//!        | RingHeader CL0 | RingHeader CL1     | Slots: RING_DATA_CAPACITY (8 MiB)    |
+//!        | (64 B)         | (64 B)             | slot_count fixed cache-line slots    |
+//!        +----------------+--------------------+--------------------------------------+
+//!        |<-------- HEADER_SIZE (128 B) ------>|
+//!
+//! RingHeader Cache Line 0 (bytes 0..64; metadata + epoch polled by readers):
+//!
+//!        0        8             16          24           28          32     33         34         64
+//!        +--------+-------------+-----------+------------+-----------+------+----------+----------+
+//!        | magic  | layout_     | epoch     | slot_      | slot_     | type | speed_   | _pad0    |
+//!        | [u8;8] | fingerprint | AtomicU64 | stride     | count     | u8   | mode     | [u8;30]  |
+//!        |MDPRING1| u64         |           | u32        | u32       | 1..7 | AtomicU8 |          |
+//!        |        |             |           |            |           |      | 0 low    |          |
+//!        |        |             |           |            |           |      | 1 high   |          |
+//!        +--------+-------------+-----------+------------+-----------+------+----------+----------+
+//!
+//! RingHeader Cache Line 1 (bytes 64..128; isolated from CL0 to prevent false sharing):
+//!
+//!        64                      72                                                               128
+//!        +-----------------------+----------------------------------------------------------------+
+//!        | published_sequence    | _pad1                                                          |
+//!        | AtomicU64             | [u8;56]                                                        |
+//!        +-----------------------+----------------------------------------------------------------+
+//!
+//! Each slot (offset = 128 + slot_index * slot_stride, slot_index = (seq - 1) & (slot_count - 1)):
+//!
+//!        0                    8             16                 24              80                   slot_stride
+//!        +--------------------+-------------+------------------+---------------+--------------------+--------+
+//!        | version: AtomicU64 | word[0]     | word[1]          | word[2..9]    | word[9..N]         | pad to |
+//!        | odd  = writing     | packed      | exchange_time_ns | LatencyMetric | type-specific      | cache  |
+//!        | even = committed   | Instrument  | (0 = None)       | (7 x u64)     | payload words      | line   |
+//!        +--------------------+-------------+------------------+---------------+--------------------+--------+
+//!        |<------ 8 B ------->|<----------------- payload_words * 8 B (AtomicU64) ----------------->|
+//!
+//! Slot geometry by MarketDataType (slot_count = 8 MiB / slot_stride, always a power of two):
+//!        type 1 Bbo            : stride 128 B, 65536 slots, 14 words (112 B)
+//!        type 2 Trade          : stride 128 B, 65536 slots, 13 words (104 B)
+//!        type 3 AggregateTrade : stride 128 B, 65536 slots, 13 words (104 B)
+//!        type 4 OrderBook      : stride 512 B, 16384 slots, 51 words (408 B)
+//!        type 5 MarkPrice      : stride 128 B, 65536 slots, 10 words ( 80 B)
+//!        type 6 IndexPrice     : stride 128 B, 65536 slots, 10 words ( 80 B)
+//!        type 7 Kline          : stride 256 B, 32768 slots, 17 words (136 B)
 //! ```
 //!
 //! All shared-memory accesses go through raw pointers and `AtomicU64` operations; neither the
@@ -22,15 +59,15 @@ use std::mem::{align_of, offset_of, size_of};
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::ptr::{NonNull, null_mut};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow, ensure};
 use strum::EnumCount;
 
 use crate::types::{
     Bbo, Currency, Exchange, FIXED_DECIMAL_SCALE, FixedDecimal, Instrument, Kline, LatencyMetric,
-    MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, Trade,
-    UnderlyingType,
+    MarketData, MarketDataType, ORDER_BOOK_DEPTH, OrderBook, Price, PriceLevel, Side, SpeedMode,
+    Trade, UnderlyingType,
 };
 
 pub(super) const CACHE_LINE_SIZE: usize = 64;
@@ -64,7 +101,8 @@ pub(super) struct RingHeader {
     pub(super) slot_stride: u32,
     pub(super) slot_count: u32,
     pub(super) market_data_type: u8,
-    pub(super) _pad0: [u8; 31],
+    pub(super) speed_mode: AtomicU8,
+    pub(super) _pad0: [u8; 30],
     pub(super) published_sequence: AtomicU64,
     pub(super) _pad1: [u8; 56],
 }
@@ -281,8 +319,20 @@ pub(super) fn lock_exclusive_nonblocking(file: &File) -> IoResult<()> {
     }
 }
 
-/// Validates immutable header fields against `spec` via raw pointer reads (no `&[u8]` slice).
-pub(super) fn header_matches_spec(header: *const RingHeader, spec: &RingSpec) -> Result<()> {
+/// Reads and validates the ring's operating mode from `header`.
+pub(super) fn header_speed_mode(header: *const RingHeader) -> Result<SpeedMode> {
+    let raw_mode = unsafe { (*header).speed_mode.load(Ordering::Acquire) };
+    SpeedMode::from_repr(raw_mode)
+        .ok_or_else(|| anyhow!("ring holds invalid speed mode code {raw_mode}"))
+}
+
+/// Validates immutable header fields and operating mode against `spec` via raw pointer reads (no
+/// `&[u8]` slice).
+pub(super) fn header_matches_spec(
+    header: *const RingHeader,
+    spec: &RingSpec,
+    expected_speed_mode: SpeedMode,
+) -> Result<()> {
     let (magic, fingerprint, slot_stride, slot_count, market_data_type) = unsafe {
         (
             (*header).magic,
@@ -307,6 +357,11 @@ pub(super) fn header_matches_spec(header: *const RingHeader, spec: &RingSpec) ->
     ensure!(
         fingerprint == spec.layout_fingerprint,
         "ring layout fingerprint mismatch (binary ABI changed; restart provider to reinitialize)"
+    );
+    let actual_speed_mode = header_speed_mode(header)?;
+    ensure!(
+        actual_speed_mode == expected_speed_mode,
+        "ring runs in {actual_speed_mode} mode, expected {expected_speed_mode}"
     );
     Ok(())
 }

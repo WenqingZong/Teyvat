@@ -9,5 +9,5 @@ mod reader;
 mod ring_format;
 mod writer;
 
-pub use reader::MarketDataReader;
+pub use reader::{MarketDataReader, PollOutcome};
 pub use writer::MarketDataWriter;

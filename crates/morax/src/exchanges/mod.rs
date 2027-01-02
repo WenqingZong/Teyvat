@@ -26,7 +26,7 @@ use crate::spsc::{SpscReceiver, SpscSender};
 use binance::BinanceKeyProvider;
 use layline::affinity::{CoreId, pin_current_thread};
 use layline::provider_api::ConnectedApis;
-use layline::types::Exchange;
+use layline::types::{Exchange, SpeedMode};
 
 const EXECUTION_THREAD_NAME: &str = "execution";
 const BUSY_POLL_EVENT_INTERVAL: u32 = 1;
@@ -100,10 +100,11 @@ impl CommandRouter {
     }
 }
 
-/// Configuration and channels handed to Hot Core 2 (`execution` thread) on startup.
+/// Configuration and channels handed to Core 2 (`execution` thread) on startup.
 pub(crate) struct ExecutionWorkerInit<Keys> {
     pub venue_market_keys: HashSet<VenueMarketKey>,
     pub demo: bool,
+    pub speed_mode: SpeedMode,
     pub execution_cpu_option: Option<CoreId>,
     pub housekeeping_runtime: Handle,
     pub key_provider: Keys,
@@ -111,12 +112,17 @@ pub(crate) struct ExecutionWorkerInit<Keys> {
     pub event_sender: SpscSender<ExecutionEvent>,
 }
 
-/// Spawns Hot Core 2 (`execution` thread) for the strategy's configured `(Exchange, UnderlyingType)`
+/// Spawns Core 2 (`execution` thread) for the strategy's configured `(Exchange, UnderlyingType)`
 /// market slices.
 pub(crate) fn spawn_execution_worker<Keys: BinanceKeyProvider>(
     init: ExecutionWorkerInit<Keys>,
 ) -> Result<ExecutionWorkerHandle> {
-    let busy_poll = init.execution_cpu_option.is_some();
+    let busy_poll = init.speed_mode == SpeedMode::HighSpeed;
+    assert_eq!(
+        busy_poll,
+        init.execution_cpu_option.is_some(),
+        "high_speed execution requires a pinned CPU and low_speed execution forbids one"
+    );
     let mut runtime_builder = RuntimeBuilder::new_current_thread();
     runtime_builder.enable_all();
     if busy_poll {
@@ -129,6 +135,7 @@ pub(crate) fn spawn_execution_worker<Keys: BinanceKeyProvider>(
     let command_wakeup_option = init.command_receiver.wakeup_notify();
     let execution_cpu_option = init.execution_cpu_option;
     let demo = init.demo;
+    let speed_mode = init.speed_mode;
 
     let thread = thread::Builder::new()
         .name(EXECUTION_THREAD_NAME.to_owned())
@@ -136,7 +143,7 @@ pub(crate) fn spawn_execution_worker<Keys: BinanceKeyProvider>(
             if let Some(cpu_id) = execution_cpu_option {
                 pin_current_thread(cpu_id).expect("the affinity config was validated at startup");
             }
-            info!("execution worker started (busy_poll={busy_poll}, demo={demo})");
+            info!("execution worker started (speed_mode={speed_mode}, demo={demo})");
             runtime.block_on(run_execution_worker(init, shutdown_receiver));
             info!("execution worker stopped");
         })
@@ -156,6 +163,7 @@ async fn run_execution_worker<Keys: BinanceKeyProvider>(
     let ExecutionWorkerInit {
         venue_market_keys,
         demo,
+        speed_mode: _,
         execution_cpu_option: _,
         housekeeping_runtime,
         key_provider,
@@ -403,6 +411,7 @@ mod tests {
         let mut handle = spawn_execution_worker(ExecutionWorkerInit {
             venue_market_keys,
             demo: true,
+            speed_mode: SpeedMode::LowSpeed,
             execution_cpu_option: None,
             housekeeping_runtime: Handle::current(),
             key_provider: UnusedKeyProvider,
@@ -494,6 +503,7 @@ mod tests {
                 underlying_type: UnderlyingType::Perpetual,
             }]),
             demo: true,
+            speed_mode: SpeedMode::LowSpeed,
             execution_cpu_option: None,
             housekeeping_runtime: Handle::current(),
             key_provider: PendingKeyProvider,

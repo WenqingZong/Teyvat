@@ -7,6 +7,7 @@
 //! {
 //!   "strategy_name": "latency_analyzer",
 //!   "demo": false,
+//!   "speed_mode": "low_speed",
 //!   "topics": {
 //!     "Binance": {
 //!       "BTC-USDT-SPOT": ["BBO", "TRADE"]
@@ -66,6 +67,7 @@
 //! POST /k_line_history
 //! {
 //!   "demo": false,
+//!   "speed_mode": "low_speed",
 //!   "instruments": {
 //!     "Binance": ["BTC-USDT-SPOT"]
 //!   }
@@ -107,7 +109,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub use crate::types::{ConnectedApi, ConnectedApis, Subscription};
 use crate::types::{
     Exchange, FixedDecimal, Instrument, InstrumentRule, Kline, LatencyMetric, MarketDataType,
-    StrategyName, Topic,
+    SpeedMode, StrategyName, Topic,
 };
 
 pub const HEALTH_PATH: &str = "/health";
@@ -128,6 +130,8 @@ pub struct SubscriptionRequest {
     pub strategy_name: StrategyName,
     /// The venues' demo-trading data instead of live; each exchange serves one environment at a time.
     pub demo: bool,
+    /// Operating mode (`low_speed` or `high_speed`); must match the provider's mode.
+    pub speed_mode: SpeedMode,
     #[serde(with = "topic_set")]
     pub topics: HashSet<Topic>,
 }
@@ -155,6 +159,8 @@ pub struct SubscriptionResponse {
 pub struct KlineHistoryRequest {
     /// The venues' demo-trading data instead of live; each exchange serves one environment at a time.
     pub demo: bool,
+    /// Operating mode (`low_speed` or `high_speed`); must match the provider's mode.
+    pub speed_mode: SpeedMode,
     #[serde(with = "instrument_set")]
     pub instruments: HashSet<Instrument>,
 }
@@ -341,6 +347,7 @@ pub struct ProviderInfo {
     /// The commit the provider was built from.
     pub git_commit_hash: String,
     pub lease_duration_seconds: u64,
+    pub speed_mode: SpeedMode,
 }
 
 /// The tree every message nests its instruments in: exchange, then instrument key.
@@ -541,6 +548,7 @@ mod tests {
         let request = SubscriptionRequest {
             strategy_name: "latency_analyzer".to_owned(),
             demo: true,
+            speed_mode: SpeedMode::HighSpeed,
             topics: HashSet::from([
                 topic(
                     Exchange::Okx,
@@ -558,6 +566,7 @@ mod tests {
         let expected = json!({
             "strategy_name": "latency_analyzer",
             "demo": true,
+            "speed_mode": "high_speed",
             "topics": {
                 "Binance": {"BTC-USDT-SPOT": ["BBO", "TRADE"]},
                 "OKX": {"BTC-USDT-PERP": ["BBO"]},
@@ -687,10 +696,12 @@ mod tests {
         .instrument;
         let request = KlineHistoryRequest {
             demo: false,
+            speed_mode: SpeedMode::LowSpeed,
             instruments: HashSet::from([instrument]),
         };
         let expected_request = json!({
             "demo": false,
+            "speed_mode": "low_speed",
             "instruments": {"Binance": ["BTC-USDT-PERP"]},
         });
         assert_eq!(expected_request, to_json(&request));
@@ -732,15 +743,29 @@ mod tests {
             json!({"Binance": {"BTC-ZZZ-SPOT": ["BBO"]}}), // ZZZ is not a supported currency
             json!({"Binance": {"BTC-USDT-SPOT": ["bbo"]}}), // market data types are uppercase
         ] {
-            let request =
-                json!({"strategy_name": "latency_analyzer", "demo": false, "topics": topics});
+            let request = json!({
+                "strategy_name": "latency_analyzer",
+                "demo": false,
+                "speed_mode": "low_speed",
+                "topics": topics
+            });
             assert!(serde_json::from_value::<SubscriptionRequest>(request).is_err());
         }
     }
 
     #[test]
-    fn request_without_demo_is_rejected() {
-        let request = json!({"strategy_name": "latency_analyzer", "topics": {}});
-        assert!(serde_json::from_value::<SubscriptionRequest>(request).is_err());
+    fn request_without_demo_or_speed_mode_is_rejected() {
+        let without_demo = json!({
+            "strategy_name": "latency_analyzer",
+            "speed_mode": "low_speed",
+            "topics": {}
+        });
+        assert!(serde_json::from_value::<SubscriptionRequest>(without_demo).is_err());
+        let without_speed_mode = json!({
+            "strategy_name": "latency_analyzer",
+            "demo": false,
+            "topics": {}
+        });
+        assert!(serde_json::from_value::<SubscriptionRequest>(without_speed_mode).is_err());
     }
 }

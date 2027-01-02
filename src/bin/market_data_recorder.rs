@@ -103,6 +103,7 @@ fn run(config_path: &Path, irminsul_config_path: &Path) -> Result<()> {
         Some(KlineHistoryClient::new(
             strategy_config.provider_address,
             strategy_config.demo,
+            strategy_config.speed_mode(),
         )?)
     };
     let (kline_history_sender, kline_history_receiver) = unbounded_channel::<KlineHistories>();

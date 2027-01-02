@@ -1,11 +1,12 @@
 //! The provider's TOML config, read once at startup; see `deploy/market_data_provider/market_data_provider.example.toml`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer};
+use strum::IntoEnumIterator;
 use tracing::info;
 
 use layline::affinity::{
@@ -15,7 +16,7 @@ use layline::bark::BarkConfig;
 use layline::celestia::client::CelestiaClientConfig;
 use layline::gnosis::client::GnosisClientConfig;
 use layline::secrets::read_secret_toml;
-use layline::types::Exchange;
+use layline::types::{Exchange, SpeedMode};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,18 +35,21 @@ pub struct MarketDataProviderConfig {
     pub celestia_client_config: CelestiaClientConfig,
     /// Required by release builds only; debug builds log alerts instead.
     pub(crate) bark: Option<BarkConfig>,
-    /// Optional CPU placement for the worker threads; only bare-metal hosts use it.
+    /// Optional CPU placement for the worker threads; presence enables `high_speed` mode and
+    /// omission selects `low_speed` mode.
     pub affinity: Option<ProviderAffinity>,
 }
 
 /// The provider's CPU placement: one NUMA node, the CPUs for every thread that is not a pinned
-/// worker, and the CPU list of each exchange's pinned worker shards.
+/// worker, and the ordered CPU list of each supported exchange's pinned worker shards.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderAffinity {
     pub numa_node: NumaId,
     pub housekeeping: CpuSet,
-    #[serde(default, deserialize_with = "deserialize_exchange_workers")]
+    /// Ordered per-shard CPUs (`0` = BBO, `1` = trades/order books, `2` = prices/klines). Order is
+    /// significant so a `Vec` is used rather than a set; duplicates are rejected during parsing.
+    #[serde(deserialize_with = "deserialize_exchange_workers")]
     pub exchange_workers: BTreeMap<Exchange, Vec<CoreId>>,
 }
 
@@ -53,27 +57,16 @@ pub struct ProviderAffinity {
 /// BBO, trades/order books, and prices/klines. More CPUs would have no topics to serve.
 pub(crate) const MAX_WORKERS_PER_EXCHANGE: usize = 3;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WorkerCpus {
-    One(usize),
-    Many(Vec<usize>),
-}
-
-/// `CoreId` is not serde-aware, so TOML integers are converted here.
+/// `CoreId` is not serde-aware, so TOML integer arrays are converted and checked here.
 fn deserialize_exchange_workers<'de, DeserializerType>(
     deserializer: DeserializerType,
 ) -> Result<BTreeMap<Exchange, Vec<CoreId>>, DeserializerType::Error>
 where
     DeserializerType: Deserializer<'de>,
 {
-    let workers = BTreeMap::<Exchange, WorkerCpus>::deserialize(deserializer)?;
+    let workers = BTreeMap::<Exchange, Vec<usize>>::deserialize(deserializer)?;
     let mut converted = BTreeMap::new();
-    for (exchange, worker_cpus) in workers {
-        let cpus = match worker_cpus {
-            WorkerCpus::One(cpu) => vec![cpu],
-            WorkerCpus::Many(cpus) => cpus,
-        };
+    for (exchange, cpus) in workers {
         if cpus.is_empty() {
             return Err(serde::de::Error::custom(format!(
                 "{exchange} has no worker CPUs"
@@ -85,12 +78,34 @@ where
                 count = cpus.len()
             )));
         }
+        let mut seen = HashSet::with_capacity(cpus.len());
+        for &cpu in &cpus {
+            if !seen.insert(cpu) {
+                return Err(serde::de::Error::custom(format!(
+                    "{exchange} lists CPU {cpu} more than once"
+                )));
+            }
+        }
         converted.insert(exchange, cpus.into_iter().map(|id| CoreId { id }).collect());
     }
     Ok(converted)
 }
 
 impl ProviderAffinity {
+    /// Ensures every supported exchange has at least one pinned hot CPU so high-speed mode never
+    /// leaves an exchange running unpinned.
+    fn validate_exchange_coverage(&self) -> Result<()> {
+        for exchange in Exchange::iter() {
+            ensure!(
+                self.exchange_workers
+                    .get(&exchange)
+                    .is_some_and(|cpus| !cpus.is_empty()),
+                "high_speed mode requires [affinity.exchange_workers] to assign hot CPUs for {exchange}"
+            );
+        }
+        Ok(())
+    }
+
     /// The layout used for validation and for the affinity validator's report.
     pub fn layout(&self) -> AffinityLayout {
         let hot_roles = self
@@ -125,10 +140,23 @@ impl MarketDataProviderConfig {
         let config: Self = read_secret_toml(path)?;
         config.gnosis_client_config.validate()?;
         config.celestia_client_config.validate()?;
+        if let Some(affinity) = &config.affinity {
+            affinity.validate_exchange_coverage()?;
+        }
         // The keys and the Bark credentials are `secrecy` types, which `Debug` redacts.
         let path = path.display();
-        info!("loaded {path}: {config:#?}");
+        let speed_mode = config.speed_mode();
+        info!("loaded {path} ({speed_mode} mode): {config:#?}");
         Ok(config)
+    }
+
+    /// Operating mode determined once from whether `[affinity]` is configured.
+    pub fn speed_mode(&self) -> SpeedMode {
+        if self.affinity.is_some() {
+            SpeedMode::HighSpeed
+        } else {
+            SpeedMode::LowSpeed
+        }
     }
 
     /// Validates the configured affinity against this host and confines all existing threads to
@@ -259,11 +287,17 @@ mod tests {
     #[test]
     fn affinity_is_parsed_with_typed_exchange_roles() {
         let fixture = ConfigFixture::new();
+        let low_speed = fixture
+            .load(&fixture.valid_text())
+            .expect("config without affinity is valid");
+        assert_eq!(SpeedMode::LowSpeed, low_speed.speed_mode());
+
         let text = format!(
-            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3,10-11\"\n\n[affinity.exchange_workers]\nBinance = 0\n",
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3,10-11\"\n\n[affinity.exchange_workers]\nBinance = [0]\nOKX = [1]\n",
             fixture.valid_text()
         );
         let config = fixture.load(&text).expect("the affinity config is valid");
+        assert_eq!(SpeedMode::HighSpeed, config.speed_mode());
         let affinity = config.affinity.expect("the affinity table is parsed");
         assert_eq!(0, affinity.numa_node);
         assert_eq!("2-3,10-11", affinity.housekeeping.to_string());
@@ -275,10 +309,20 @@ mod tests {
                 .and_then(|cpus| cpus.first())
                 .map(|cpu| cpu.id)
         );
+        assert_eq!(
+            Some(1),
+            affinity
+                .exchange_workers
+                .get(&Exchange::Okx)
+                .and_then(|cpus| cpus.first())
+                .map(|cpu| cpu.id)
+        );
         let layout = affinity.layout();
-        assert_eq!(1, layout.hot_roles.len());
+        assert_eq!(2, layout.hot_roles.len());
         assert_eq!("Binance worker", layout.hot_roles[0].name);
         assert_eq!(0, layout.hot_roles[0].cpu.id);
+        assert_eq!("OKX worker", layout.hot_roles[1].name);
+        assert_eq!(1, layout.hot_roles[1].cpu.id);
         assert!(
             fixture
                 .load(&format!(
@@ -290,18 +334,54 @@ mod tests {
     }
 
     #[test]
+    fn affinity_without_every_supported_exchange_is_refused() {
+        let fixture = ConfigFixture::new();
+        let missing_okx = format!(
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3\"\n\n[affinity.exchange_workers]\nBinance = [0]\n",
+            fixture.valid_text()
+        );
+        let error = fixture
+            .load(&missing_okx)
+            .expect_err("high_speed affinity missing OKX must be refused");
+        assert!(error.to_string().contains("OKX"), "{error}");
+
+        let missing_workers_table = format!(
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3\"\n",
+            fixture.valid_text()
+        );
+        assert!(fixture.load(&missing_workers_table).is_err());
+
+        let scalar_cpu = format!(
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3\"\n\n[affinity.exchange_workers]\nBinance = 0\nOKX = 1\n",
+            fixture.valid_text()
+        );
+        assert!(fixture.load(&scalar_cpu).is_err());
+
+        let duplicate_cpu = format!(
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"2-3\"\n\n[affinity.exchange_workers]\nBinance = [0, 0]\nOKX = [1]\n",
+            fixture.valid_text()
+        );
+        let error = fixture
+            .load(&duplicate_cpu)
+            .expect_err("duplicate worker CPUs must be refused");
+        assert!(error.to_string().contains("more than once"), "{error}");
+    }
+
+    #[test]
     fn affinity_accepts_multiple_worker_cpus() {
         let fixture = ConfigFixture::new();
         let text = format!(
-            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"4-5\"\n\n[affinity.exchange_workers]\nBinance = [0, 1, 2]\n",
+            "{}\n[affinity]\nnuma_node = 0\nhousekeeping = \"4-5\"\n\n[affinity.exchange_workers]\nBinance = [0, 1, 2]\nOKX = [3]\n",
             fixture.valid_text()
         );
         let config = fixture.load(&text).expect("the affinity config is valid");
         let affinity = config.affinity.expect("the affinity table is parsed");
         let layout = affinity.layout();
-        assert_eq!(3, layout.hot_roles.len());
+        assert_eq!(4, layout.hot_roles.len());
         assert_eq!("Binance worker 0", layout.hot_roles[0].name);
         assert_eq!(2, layout.hot_roles[2].cpu.id);
+        assert_eq!("OKX worker", layout.hot_roles[3].name);
+        assert_eq!(3, layout.hot_roles[3].cpu.id);
     }
 
     #[test]

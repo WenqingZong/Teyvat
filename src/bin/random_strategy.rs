@@ -287,6 +287,7 @@ mod tests {
     use rust_decimal::dec;
 
     use super::*;
+    use layline::shared_memory::PollOutcome;
     use layline::testing::{MockClock, test_bbo, test_instrument, test_trade};
     use layline::types::{Currency, InstrumentRules};
     use morax::poller_hot_core::{MarketDataSource, TradingCore};
@@ -402,13 +403,16 @@ mod tests {
             fn poll<OnData: FnMut(&MarketData, NonZeroU64)>(
                 &mut self,
                 mut on_data: OnData,
-            ) -> Result<usize> {
+            ) -> Result<PollOutcome> {
                 let items = take(&mut self.0);
-                let count = items.len();
+                let handled = items.len();
                 for (data, time) in items {
                     on_data(&data, time);
                 }
-                Ok(count)
+                Ok(PollOutcome {
+                    handled,
+                    has_more: false,
+                })
             }
         }
 

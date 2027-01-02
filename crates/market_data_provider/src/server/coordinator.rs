@@ -151,7 +151,7 @@ mod tests {
     use super::*;
     use crate::exchanges::tests::test_connector_context;
     use layline::testing::{test_instrument, test_topic};
-    use layline::types::{Currency, Exchange, MarketDataType, UnderlyingType};
+    use layline::types::{Currency, Exchange, MarketDataType, SpeedMode, UnderlyingType};
 
     #[tokio::test]
     async fn refused_topic_is_not_kept_as_zombie_held_on_next_resubscribe() {
@@ -159,6 +159,7 @@ mod tests {
         let router = ExchangeRouter::new(
             directory.path(),
             false,
+            SpeedMode::LowSpeed,
             test_connector_context(),
             BTreeMap::new(),
         );

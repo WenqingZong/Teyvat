@@ -171,6 +171,7 @@ pub enum PreCheckPlaceRejectionReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheckAmendRejectionReason {
     RateLimitExceeds,
+    OrderNotFound,
     AmendAlreadyInFlight,
     OrderCanceling,
 }
@@ -178,6 +179,7 @@ pub enum PreCheckAmendRejectionReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheckCancelRejectionReason {
     RateLimitExceeds,
+    OrderNotFound,
     CancelAlreadyInFlight,
 }
 
